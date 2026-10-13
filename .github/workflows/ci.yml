@@ -119,6 +119,9 @@ jobs:
           key: ${{ runner.os }}-ci-metrics-${{ hashFiles('ci-metrics/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-ci-metrics-
 
+      - name: Test the remote control package
+        run: swift test --package-path Packages/GanninRemote
+
       - name: Build the Mac app
         run: |
           xcodebuild build \
