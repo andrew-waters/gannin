@@ -9,6 +9,9 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ## [Unreleased]
 
+### Fixed
+- Gannin Remote stays connected when opening a session, fits session snapshots within the frame limit, refreshes permission choices as they draw, and prevents queued actions after a phone is revoked or disconnected
+
 ### Added
 - The Inbox marks a PR that is stacked with another PR in it with a stack icon after its title; hover it for the PRs it merges after and the ones that merge after it. It reads the PR's branches and its "Depends on", "Blocked by" or "Needs" lines, and leaves out a PR it names that isn't in the Inbox, since that one may have merged. The Inbox now asks GitHub for each of its PRs' branches and description once, as it does for their checks
 - A review's button row has **Review Stack**, beside Explain, so a PR already being reviewed can be reviewed with the PRs it's stacked with without going back to its drawer. The review that's open is kept as it is
