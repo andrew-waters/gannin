@@ -74,9 +74,15 @@ public final class DeviceIdentity: @unchecked Sendable {  // SecIdentity is immu
         // ignores the label for identities and returns whichever identity comes first, which is not ours.
         SecIdentityCreateWithCertificate(nil, certificate, &identity)
         #else
-        var result: CFTypeRef?
-        SecItemCopyMatching([kSecClass: kSecClassIdentity, kSecAttrLabel: label, kSecReturnRef: true] as CFDictionary, &result)
-        identity = result as! SecIdentity?
+        identity = copyIdentity(label: label)
+        if let found = identity, !canSign(found) {
+            // A keychain that also holds the public key under this label can pair the certificate
+            // with it, and TLS can't sign with a public key. Removing it leaves the private key,
+            // so the identity and its fingerprint stay the same key and no pairing is lost.
+            try removePublicKeys(label: label)
+            identity = copyIdentity(label: label)
+        }
+        if let found = identity, !canSign(found) { throw IdentityError.keyUnavailable }
         #endif
         // The fingerprint comes from the certificate, which is what a peer sees: a private key read back
         // from the keychain can't always give up its public half. Checking the name and that the key is
@@ -86,12 +92,38 @@ public final class DeviceIdentity: @unchecked Sendable {  // SecIdentity is immu
         return DeviceIdentity(identity: identity, fingerprint: fingerprint)
     }
 
+    #if !os(macOS)
+    private static func copyIdentity(label: String) -> SecIdentity? {
+        var result: CFTypeRef?
+        SecItemCopyMatching([kSecClass: kSecClassIdentity, kSecAttrLabel: label, kSecReturnRef: true] as CFDictionary, &result)
+        return result as! SecIdentity?
+    }
+
+    /// Whether the identity's key is a private key TLS can sign the handshake with.
+    private static func canSign(_ identity: SecIdentity) -> Bool {
+        var key: SecKey?
+        guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, let key else { return false }
+        return SecKeyIsAlgorithmSupported(key, .sign, .ecdsaSignatureMessageX962SHA256)
+    }
+
+    /// Deletes only public-key items under `label`. The key class must stay in the query: without
+    /// it the private key goes too, and every pairing made with it stops working.
+    private static func removePublicKeys(label: String) throws {
+        let status = SecItemDelete([
+            kSecClass: kSecClassKey,
+            kSecAttrKeyClass: kSecAttrKeyClassPublic,
+            kSecAttrLabel: label,
+        ] as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw IdentityError.keychain(status) }
+    }
+    #endif
+
     private static func create(label: String) throws {
-        // P-256 is the only curve `PinnedTLS.fingerprint(of:)` accepts. Permanent, so the key lives in
-        // the keychain and a later launch finds it again; the private half never leaves it.
-        var keyAttributes: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits: 256,
+        // P-256 is the only curve `PinnedTLS.fingerprint(of:)` accepts. Only the private half is kept,
+        // so a later launch finds it again; it never leaves the keychain. The public half is not
+        // stored: on iOS an identity query can pair the certificate with a stored public key, and
+        // TLS then fails to sign with it (`SecKeyCreateSignature` -50). The certificate carries it.
+        var privateKeyAttributes: [CFString: Any] = [
             kSecAttrLabel: label,
             kSecAttrIsPermanent: true,
         ]
@@ -99,9 +131,14 @@ public final class DeviceIdentity: @unchecked Sendable {  // SecIdentity is immu
         #if os(iOS)
         // iOS only: the macOS file-based keychain has no such attribute. Usable only while the phone
         // is unlocked, and never copied to another device or a backup. Unverified on a device.
-        keyAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        privateKeyAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         certificateAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         #endif
+        let keyAttributes: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits: 256,
+            kSecPrivateKeyAttrs: privateKeyAttributes,
+        ]
         var error: Unmanaged<CFError>?
         guard let privateKey = SecKeyCreateRandomKey(keyAttributes as CFDictionary, &error) else {
             throw error!.takeRetainedValue()
