@@ -1,8 +1,9 @@
 # iOS remote control: what to test
 
-Everything on this branch except the Swift-free parts (the docs build and its settings check) was
-written without a Swift toolchain, so **none of it has been compiled or run**. This is the list of
-what to check, in the order that finds problems fastest. It is the checklist for plan task T10
+Most of this branch was first written without a Swift toolchain. Since then the package's tests have
+run on macOS (section 0), and the Mac app and its unit tests compile. The Mac unit tests haven't been
+run, the iPhone app hasn't been compiled outside CI, and **nothing has run on a phone**. This is the
+list of what to check, in the order that finds problems fastest. It is the checklist for plan task T10
 (`plans/2026-10-13-ios-remote-control.md`).
 
 Mark each box as it passes. Anything that fails goes back to the branch as a fix, not a note.
@@ -30,7 +31,7 @@ Not built: Add by address, a test for `RemoteSessionMirror`, and a unit-test tar
 4. Build the iPhone app for the simulator (section 4).
 5. `xcodebuild test -project Gannin.xcodeproj -scheme Gannin -destination 'platform=macOS' -skipPackagePluginValidation` (section 5).
 6. Docs (section 8).
-7. Sections 6 to 9 once TLS exists.
+7. Sections 6 to 9, on a phone paired with the Mac.
 
 CI (`ci.yml`) now runs steps 2 to 5 and the docs job, so a green run covers them. Read the failures
 anyway: the likely trouble is below.
@@ -127,12 +128,10 @@ concurrency errors will show on the first compile.
   renames; revoke removes, persists and calls `onRevoke` once; seen times only for known phones.
 - [ ] The existing suites still pass (the project, `SessionViews.swift` and `GanninApp.swift` changed).
 
-## 6. Needs a real transport (blocked on TLS)
+## 6. Needs a real transport
 
-Suggested way to unblock these before TLS is finished: a `#if DEBUG` pair of implementations of
-`RemoteTransportSecurity` and `ClientTransportSecurity` using plain TCP and a fixed fingerprint, plus a
-`PairingHandshake` that just adds the Mac. It must never be compiled into a release build. It lets all
-of sections 6 and 7 run on a simulator and a Mac on the same network.
+These run over the pinned mutual TLS and the real pairing exchange, so they need a phone paired with
+the Mac and on the same network.
 
 Connection:
 - [ ] Turning the switch on starts listening and advertising; the status reads "On as <name>. 0 connected.".
