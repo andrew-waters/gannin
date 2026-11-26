@@ -29,9 +29,23 @@ private func roundTrip<M: Codable & Equatable>(_ message: M) throws -> M {
         .intent(id: "4", session: "A", promptID: nil, intent: .prompt(text: "run the tests")),
         .intent(id: "5", session: "A", promptID: nil, intent: .interrupt),
         .intent(id: "6", session: "A", promptID: nil, intent: .setMode(mode: .unattended)),
+        .intent(id: "7", session: "A", promptID: nil, intent: .postReview(event: .requestChanges, revision: "ab12")),
+        .intent(id: "8", session: "A", promptID: nil, intent: .dismissFinding(key: "a.swift:3:Rename", dismissed: true)),
+        .reviewPreview(id: "9", session: "A", fresh: true),
+        .fullMessage(id: "10", session: "A"),
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
 }
+
+private let preview = RemoteReviewPreview(
+    revision: "ab12", reference: "acme/app#12", summary: "Looks good apart from naming.", isOwnPullRequest: false,
+    suggested: .approve, outOfDate: "2 new commits", commentCheckFailed: nil,
+    findings: [
+        RemoteFinding(key: "a.swift:3:Rename", path: "a.swift", line: 3, severity: "minor", comment: "Rename this.", placement: .inline),
+        RemoteFinding(key: "b.swift:0:Docs", path: "b.swift", line: nil, severity: nil, comment: "Docs.", placement: .leftOut, saidBy: "sam"),
+    ],
+    ownComments: 1, threads: [RemoteThread(path: "a.swift", line: 9, body: "Why?")]
+)
 
 @Test func serverMessagesRoundTrip() throws {
     let question = RemotePrompt.question(
@@ -40,16 +54,68 @@ private func roundTrip<M: Codable & Equatable>(_ message: M) throws -> M {
     )
     var asking = session
     asking.prompt = question
+    var reviewing = session
+    reviewing.pullRequests = [RemotePullRequest(
+        id: "PR_1", reference: "acme/app#12", title: "Fix login", url: "https://github.com/acme/app/pull/12", state: .open,
+        decision: .changesRequested, conflicting: true, checksFailed: 1, checksPending: 2, checksPassed: 3
+    )]
+    reviewing.review = RemoteReviewSummary(
+        verdict: .requestChanges, headline: "Needs a test", risk: "medium", effort: 2, findings: 4,
+        posted: .comment, postedAt: Date(timeIntervalSince1970: 1_800_000_000), postedLatest: false, canPost: true
+    )
     let messages: [ServerMessage] = [
         .hello(macName: "Studio"),
-        .snapshot(sessions: [session, asking]),
+        .snapshot(sessions: [session, asking, reviewing]),
         .sessionChanged(session: session),
         .sessionRemoved(id: "A"),
         .result(id: "1", result: .ok),
         .result(id: "2", result: .refused(reason: .promptGone)),
+        .result(id: "3", result: .failed(message: "GitHub didn't take it")),
+        .reviewPreview(id: "4", result: .ready(preview: preview)),
+        .reviewPreview(id: "5", result: .refused(reason: .reviewNotReady)),
+        .reviewPreview(id: "6", result: .failed(message: "Offline")),
+        .fullMessage(id: "7", text: "Done.\n\nAll tests pass.", cut: false),
+        .fullMessage(id: "8", text: nil, cut: false),
         .heartbeat,
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
+}
+
+@Test func aPreviewIsCutToFitOneFrame() throws {
+    var large = preview
+    large.summary = String(repeating: "s", count: RemoteReviewPreview.maxSummary * 4)
+    // Four bytes each in UTF-8, so even the 100 findings the cap keeps, cut to 1,000 characters,
+    // are well over a frame: the loop has to drop more.
+    large.findings = (0..<300).map { (index: Int) in
+        RemoteFinding(key: "f\(index)", path: "file\(index).swift", line: index, severity: "nit", comment: String(repeating: "🦉", count: 5000), placement: .inline)
+    }
+    let fitted = large.fitted()
+    #expect(fitted.summary.count == RemoteReviewPreview.maxSummary)
+    #expect(fitted.findings.count < RemoteReviewPreview.maxFindings)
+    #expect(!fitted.findings.isEmpty)
+    #expect(fitted.findings.allSatisfy { $0.comment.count <= RemoteReviewPreview.maxComment })
+    #expect(fitted.findings.count + fitted.findingsNotShown == 300)
+    #expect(!fitted.isComplete)
+    // It must encode: the Mac closes the connection on a message too large to send.
+    _ = try FrameCodec.encode(ServerMessage.reviewPreview(id: UUID().uuidString, result: .ready(preview: fitted)))
+    #expect(preview.fitted() == preview)
+}
+
+@Test func aReplyTooLongForAFrameIsCutToFit() throws {
+    let short = "Done."
+    #expect(RemoteFullMessage.fitting(short) == (short, false))
+    // Control characters are six bytes each once escaped, so this is far over a frame encoded.
+    let long = String(repeating: "\u{01}", count: RemoteProtocol.maxFrameBytes)
+    let fitted = RemoteFullMessage.fitting(long)
+    #expect(fitted.cut && !fitted.text.isEmpty && long.hasPrefix(fitted.text))
+    _ = try FrameCodec.encode(ServerMessage.fullMessage(id: UUID().uuidString, text: fitted.text, cut: true))
+}
+
+@Test func reviewIntentsNameNoPromptAndNeedTheirFields() {
+    let post = RemoteIntent.postReview(event: .approve, revision: "ab12")
+    #expect(!post.answersPrompt && post.invalidReason == nil)
+    #expect(RemoteIntent.postReview(event: .approve, revision: "").invalidReason == .invalid)
+    #expect(RemoteIntent.dismissFinding(key: "", dismissed: true).invalidReason == .invalid)
 }
 
 @Test func framesSplitAcrossReadsAreReassembled() throws {

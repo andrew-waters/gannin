@@ -21,7 +21,7 @@ public struct RemoteSessionsState: Sendable, Equatable {
             }
         case .sessionRemoved(let id):
             sessions.removeAll { $0.id == id }
-        case .result, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
+        case .result, .reviewPreview, .fullMessage, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
             break
         }
     }
@@ -83,6 +83,12 @@ extension RemoteRefusal {
         case .rateLimited: "Too many requests. Wait a moment."
         case .busy: "Answer the prompt first, then change the mode."
         case .modeNotChanged: "Claude didn't change mode. The Mac has the details."
+        case .reviewChanged: "The review changed since you looked: a commit was pushed, a comment already says one of its findings, or a finding was dismissed. Check it again, then post."
+        case .notAReview: "That session isn't a pull request review."
+        case .reviewNotReady: "The review isn't finished yet."
+        case .ownPullRequest: "It's your own pull request, so GitHub only takes a comment."
+        case .posting: "This review is already being posted."
+        case .alreadyPosted: "You've already posted this review to GitHub."
         }
     }
 }

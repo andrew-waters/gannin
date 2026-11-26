@@ -117,6 +117,23 @@ final class RemoteConnection {
                 let result = await handler.handle(session: session, promptID: promptID, intent: intent)
                 self.send(.result(id: id, result: result))
             }
+        case .fullMessage(let id, let session):
+            // Up to a whole frame each, so it counts against the limit as an intent does. Over
+            // the limit the phone gets nothing, and says so.
+            let reply = limiter.allow() ? handler.fullMessage(session: session) : (text: nil, cut: false)
+            send(.fullMessage(id: id, text: reply.text, cut: reply.cut))
+        case .reviewPreview(let id, let session, let fresh):
+            // A fresh preview reads the PR from GitHub, so it counts against the limit as an intent does.
+            guard limiter.allow() else {
+                send(.reviewPreview(id: id, result: .refused(reason: .rateLimited)))
+                return
+            }
+            Task { [handler] in
+                guard !self.isClosed else { return }
+                guard self.phones.isPaired(self.fingerprint) else { return self.close() }
+                let result = await handler.preview(session: session, fresh: fresh)
+                self.send(.reviewPreview(id: id, result: result))
+            }
         }
     }
 

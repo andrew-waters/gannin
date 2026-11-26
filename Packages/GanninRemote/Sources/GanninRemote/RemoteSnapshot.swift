@@ -1,5 +1,21 @@
 import Foundation
 
+/// A whole reply for the phone, as long as one frame can carry.
+public enum RemoteFullMessage {
+    /// `text`, or as much of it as fits in a `fullMessage` frame, and whether it was cut. JSON
+    /// escaping can make the encoded text several times its length (a control character is
+    /// six bytes), so the fit is measured on the encoded message, not the text.
+    public static func fitting(_ text: String) -> (text: String, cut: Bool) {
+        var kept = Substring(text)
+        while !kept.isEmpty {
+            let message = ServerMessage.fullMessage(id: String(repeating: "0", count: 36), text: String(kept), cut: kept.count < text.count)
+            if (try? FrameCodec.encode(message)) != nil { return (String(kept), kept.count < text.count) }
+            kept = kept.prefix(kept.count / 2)
+        }
+        return ("", !text.isEmpty)
+    }
+}
+
 /// Keeps the caller's priority order while fitting both snapshots and individual updates.
 public enum RemoteSnapshot {
     public static let maxSessions = 60

@@ -19,6 +19,10 @@ final class RemoteClient {
     /// Silence this long means the Mac has gone, whatever TCP says (it heartbeats every 15 seconds).
     static let silenceSeconds: TimeInterval = 40
     static let answerSeconds = 15
+    /// Posting a review or previewing it reads the PR from GitHub first (its files, comments
+    /// and reviews), which can take far longer than answering a prompt. Giving up too soon
+    /// would invite a second tap while the first post is still going.
+    static let gitHubSeconds = 120
 
     let mac: PairedMac
     private(set) var phase: Phase = .idle
@@ -29,6 +33,8 @@ final class RemoteClient {
     @ObservationIgnored private var connection: NWConnection?
     @ObservationIgnored private var decoder = FrameDecoder()
     @ObservationIgnored private var waiting: [String: CheckedContinuation<RemoteResult, Error>] = [:]
+    @ObservationIgnored private var waitingPreviews: [String: CheckedContinuation<RemoteReviewPreviewResult, Error>] = [:]
+    @ObservationIgnored private var waitingMessages: [String: CheckedContinuation<(text: String?, cut: Bool), Error>] = [:]
     @ObservationIgnored private var closeSignal: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
@@ -66,12 +72,42 @@ final class RemoteClient {
     func perform(_ intent: RemoteIntent, session: String, promptID: String? = nil) async throws -> RemoteResult {
         guard phase == .connected else { throw PhoneError.notConnected }
         let id = UUID().uuidString
+        let seconds = if case .postReview = intent { Self.gitHubSeconds } else { Self.answerSeconds }
         return try await withCheckedThrowingContinuation { continuation in
             waiting[id] = continuation
             send(.intent(id: id, session: session, promptID: promptID, intent: intent))
             Task { [self] in
-                try? await Task.sleep(for: .seconds(Self.answerSeconds))
+                try? await Task.sleep(for: .seconds(seconds))
                 waiting.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
+            }
+        }
+    }
+
+    /// Asks the Mac for the whole of the session's last reply, which sessions carry only the start of.
+    func fullMessage(session: String) async throws -> (text: String?, cut: Bool) {
+        guard phase == .connected else { throw PhoneError.notConnected }
+        let id = UUID().uuidString
+        return try await withCheckedThrowingContinuation { continuation in
+            waitingMessages[id] = continuation
+            send(.fullMessage(id: id, session: session))
+            Task { [self] in
+                try? await Task.sleep(for: .seconds(Self.answerSeconds))
+                waitingMessages.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
+            }
+        }
+    }
+
+    /// Asks the Mac what posting the session's review would send. `fresh` has it read the PR
+    /// from GitHub again; otherwise it rebuilds from its last read.
+    func reviewPreview(session: String, fresh: Bool) async throws -> RemoteReviewPreviewResult {
+        guard phase == .connected else { throw PhoneError.notConnected }
+        let id = UUID().uuidString
+        return try await withCheckedThrowingContinuation { continuation in
+            waitingPreviews[id] = continuation
+            send(.reviewPreview(id: id, session: session, fresh: fresh))
+            Task { [self] in
+                try? await Task.sleep(for: .seconds(Self.gitHubSeconds))
+                waitingPreviews.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
             }
         }
     }
@@ -86,7 +122,7 @@ final class RemoteClient {
                 attempts += 1
                 try? await Task.sleep(for: .seconds(min(30, 1 << min(attempts, 5))))
             } else {
-                phase = .offline("Can't find \(mac.name) on this network.")
+                phase = .offline("Can't find \(mac.name) on this network. To reach it over a VPN, swipe it in the list of Macs and give it an address.")
                 try? await Task.sleep(for: .seconds(3))
             }
         }
@@ -173,6 +209,10 @@ final class RemoteClient {
                     attempts = 0
                 case .result(let id, let result):
                     waiting.removeValue(forKey: id)?.resume(returning: result)
+                case .reviewPreview(let id, let result):
+                    waitingPreviews.removeValue(forKey: id)?.resume(returning: result)
+                case .fullMessage(let id, let text, let cut):
+                    waitingMessages.removeValue(forKey: id)?.resume(returning: (text, cut))
                 default:
                     break
                 }
@@ -195,6 +235,12 @@ final class RemoteClient {
         let pending = waiting
         waiting = [:]
         for continuation in pending.values { continuation.resume(throwing: PhoneError.notConnected) }
+        let previews = waitingPreviews
+        waitingPreviews = [:]
+        for continuation in previews.values { continuation.resume(throwing: PhoneError.notConnected) }
+        let messages = waitingMessages
+        waitingMessages = [:]
+        for continuation in messages.values { continuation.resume(throwing: PhoneError.notConnected) }
     }
 
     private func watchSilence() async {

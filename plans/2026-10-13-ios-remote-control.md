@@ -34,9 +34,10 @@ requirement keeps it that way.
 
 - **Transport: direct, local network only.** The Mac advertises over Bonjour (`_gannin._tcp`) and
   listens with `Network.framework` (`NWListener`) on a TLS port. The phone browses with
-  `NWBrowser`. No relay, no APNs. An away-from-home path (Tailscale or another VPN) works with no
-  code, since the phone then reaches the Mac's address by name; a Bonjour-less "Add by address" is
-  offered for it.
+  `NWBrowser`. No relay, no APNs. Bonjour's multicast doesn't cross a VPN from a mobile network,
+  so away from home the phone can't find the Mac by itself: the Mac listens on a fixed port
+  (Settings › Remote › Port, 52417 by default) and the phone keeps an optional address for each
+  paired Mac, used when Bonjour can't see it. The key pin still decides who the Mac is.
 - **Trust: pair once, pin keys.** The Mac makes a self-signed identity at first enabling and keeps
   it in the keychain (`dev.andon.gannin.remote`). The phone makes its own. Pairing shows a 128-bit
   one-time secret on the Mac, as a QR code (carrying the Mac's key fingerprint too) and as a typed
@@ -191,6 +192,11 @@ requirement keeps it that way.
       reconnection. Satisfies: HLR3, HLR4.
 - [x] T9. Docs page `remote/iphone.md`, Settings reference entry, CHANGELOG line, the app's
       background limitation stated. Satisfies: docs criterion.
+- [x] T11. PR state and review posting from the phone: each session's PRs (`pullRequestInfo`) and a
+      review's result in `RemoteSession`; a `reviewPreview` request the Mac answers from a fresh read of
+      the PR; `postReview` (naming the preview's `revision`) and `dismissFinding` intents. Posting moved
+      out of `PostReviewSheet` into `SessionStore.submitReview` (`ReviewPosting.swift`), which the sheet
+      and the phone share. Protocol version 3. Satisfies: the posting decisions below.
 - [ ] T10. Manual pass (`docs/ios-remote-control-testing.md` is its checklist), on a real phone and Mac: pair, approve, deny, answer, stale prompt, revoke,
       Mac sleep, Wi-Fi change.
 
@@ -214,8 +220,8 @@ requirement keeps it that way.
 
 ## Not built yet
 
-- **Add by address** for a Mac Bonjour can't see (a VPN). The listener's port is dynamic and isn't
-  shown anywhere, so it needs the port in Settings › Remote and a host and port form on the phone.
+- Pairing by address: a phone pairs on the same network as the Mac (the typed code picks the Mac
+  from Bonjour), then is given the Mac's address for use over a VPN.
 - A test for `RemoteSessionMirror`, and a unit-test target for `GanninPhone`.
 
 ## Later
@@ -223,8 +229,9 @@ requirement keeps it that way.
 - Relay plus APNs for Needs you alerts and reach from anywhere, with end-to-end encrypted payloads
   (the relay sees only that a session needs attention). The `GanninRemote` frames stay the same;
   only the carrier changes.
-- Approve PRs and plans from the phone (`ApprovalQueue`, `postReview`, the plan buttons), start
-  Work on This and Run Now, read the activity summary, Live Activities.
+- Approve plans from the phone (the plan buttons), the approval queue as its own list, edit a
+  finding's text or add comments, start Work on This and Run Now, read the activity summary, Live
+  Activities.
 
 ## Decisions on the open questions
 
@@ -237,3 +244,13 @@ requirement keeps it that way.
    found over Bonjour or added by address; the phone shows one Mac's sessions at a time with a
    switcher, and a Mac that's unreachable shows as offline rather than disappearing. The Mac side
    already supports many phones, so only the iOS app and T3's storage change.
+4. **The phone shows every session's PRs** (state, review decision, checks, conflicts) from what the
+   Mac already watches, and a review's result.
+5. **The phone posts a finished review** as Comment, Approve or Request Changes, with findings
+   dismissed on the phone. Confirming on the phone, behind the Face ID gate, is the user's
+   confirmation of the GitHub write; the Mac doesn't ask again.
+6. **One way to post.** The write half of Post Review (the already-posted check, the post, the draft,
+   the workload, threads and the record) is `SessionStore.submitReview`, shared by the sheet and the
+   phone. The phone's equivalent of the sheet's "the findings left out changed" stop is the
+   `revision`: the Mac reads the PR afresh at post and refuses `reviewChanged` if what it would send
+   differs from what the phone was shown.

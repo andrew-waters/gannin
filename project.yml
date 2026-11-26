@@ -75,6 +75,9 @@ targets:
       - GanninPhone
     dependencies:
       - package: GanninRemote
+    # A scheme of its own, which `ci.yml` builds: building the target alone doesn't build the
+    # GanninRemote package product it imports.
+    scheme: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.andon.gannin.remote

@@ -34,6 +34,7 @@ struct RemoteSessionMirror {
         let state = Self.state(store.state(id))
         // Read from what each poll recorded, not the terminal's screen, as this runs for every session.
         let mode = store.modes[id]
+        let reply = store.transcripts[id]?.lastReply
         return RemoteSession(
             id: id.uuidString,
             reference: kind.reference ?? session.shortReference,
@@ -44,7 +45,51 @@ struct RemoteSessionMirror {
             modeLabel: mode?.label ?? "Unknown",
             canGoUnattended: store.remoteCanGoUnattended(id),
             prompt: store.remotePrompt(for: id),
-            lastMessage: store.transcripts[id]?.lastReply.map { String($0.prefix(Self.maxMessage)) }
+            lastMessage: reply.map { String($0.prefix(Self.maxMessage)) },
+            lastMessageCut: (reply?.count ?? 0) > Self.maxMessage,
+            // A helper's PRs are its parent's, as the Mac's session list shows them.
+            pullRequests: (store.pullRequestInfo[session.parentID ?? id] ?? [])
+                .prefix(RemotePullRequest.maxPerSession)
+                .map(Self.pullRequest),
+            review: reviewSummary(session)
+        )
+    }
+
+    static func pullRequest(_ pr: SessionPullRequest) -> RemotePullRequest {
+        let state: RemotePullRequest.State = switch pr.state {
+        case "MERGED": .merged
+        case "CLOSED": .closed
+        default: pr.isDraft ? .draft : .open
+        }
+        let decision: RemotePullRequest.Decision? = switch pr.reviewDecision {
+        // GitHub keeps APPROVED through a re-request; the Mac says it no longer stands.
+        case "APPROVED": pr.approvalStands == false ? .reviewRequired : .approved
+        case "CHANGES_REQUESTED": .changesRequested
+        case "REVIEW_REQUIRED": .reviewRequired
+        default: nil
+        }
+        return RemotePullRequest(
+            id: pr.id, reference: "\(pr.repo)#\(pr.number)", title: String(pr.title.prefix(maxTitle)), url: pr.url.absoluteString,
+            state: state, decision: decision, conflicting: pr.mergeable == "CONFLICTING",
+            checksFailed: pr.failed.count, checksPending: pr.pending.count,
+            checksPassed: pr.checks.filter { $0.state == .passed }.count
+        )
+    }
+
+    /// The result the review tab would post (`currentReview(of:)`) and what has gone to GitHub.
+    private func reviewSummary(_ session: CodeSession) -> RemoteReviewSummary? {
+        guard session.reviewOf != nil, let result = store.currentReview(of: session.id) else { return nil }
+        let draft = store.reviewDraft(for: session.id)
+        return RemoteReviewSummary(
+            verdict: result.verdict.flatMap(RemoteReviewEvent.init(verdict:)),
+            headline: result.headline.map { String($0.prefix(Self.maxTitle)) },
+            risk: result.risk,
+            effort: result.effort,
+            findings: result.findings.count,
+            posted: draft.posted == nil ? nil : draft.postedEvent.flatMap(RemoteReviewEvent.init(gitHubEvent:)) ?? .comment,
+            postedAt: draft.posted == nil ? nil : draft.postedAt,
+            postedLatest: draft.postedLatest,
+            canPost: store.reviewIsFinal(session.id)
         )
     }
 

@@ -30,15 +30,37 @@ struct PermissionCard: View {
             if choices.isEmpty {
                 ProgressView("Waiting for the prompt…")
             }
-            ForEach(choices, id: \.number) { choice in
-                Button(choice.label) { choose(choice.number) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy)
+            // Side by side, Deny last. A choice can name the command it allows from now on, too
+            // long for a row of three on a phone, so they stack when the labels don't fit across.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { buttons }
+                VStack(spacing: 8) { buttons }
             }
-            Button("Deny", role: .destructive, action: deny)
-                .buttonStyle(.bordered)
-                .disabled(busy)
         }
+    }
+
+    @ViewBuilder
+    private var buttons: some View {
+        ForEach(shownChoices, id: \.number) { choice in
+            Button { choose(choice.number) } label: {
+                Text(choice.label).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(busy)
+        }
+        Button(role: .destructive, action: deny) {
+            Text("Deny").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .disabled(busy)
+    }
+
+    /// The prompt's choices less its last when that is a "No" (Claude Code's "No, and tell Claude
+    /// what to do differently"): Deny sends Esc, which does the same, so showing both offers two
+    /// ways to say no. The Mac's notifications leave it out for the same reason (`quickReplies`).
+    private var shownChoices: [RemoteChoice] {
+        guard choices.count > 1, let last = choices.last, last.label.lowercased().hasPrefix("no") else { return choices }
+        return Array(choices.dropLast())
     }
 }
 

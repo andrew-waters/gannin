@@ -29,6 +29,25 @@ final class FakeControl: RemoteSessionControl {
         calls.append("mode:\(mode.rawValue)")
         return modeLands
     }
+    var lastReply: String?
+    func remoteLastReply(_ id: UUID) -> String? { lastReply }
+    var isReview = true
+    var findingKeys: Set<String> = ["a.swift:3:Rename"]
+    var postResult: RemoteResult = .ok
+    func remoteIsReview(_ id: UUID) -> Bool { isReview }
+    func remoteSetFindingDismissed(_ key: String, dismissed: Bool, for id: UUID) -> Bool {
+        guard findingKeys.contains(key) else { return false }
+        calls.append("dismiss:\(key):\(dismissed)")
+        return true
+    }
+    func remoteReviewPreview(_ id: UUID, fresh: Bool) async -> RemoteReviewPreviewResult {
+        calls.append("preview:\(fresh)")
+        return .refused(reason: .reviewNotReady)
+    }
+    func remotePostReview(_ id: UUID, event: RemoteReviewEvent, revision: String) async -> RemoteResult {
+        calls.append("post:\(event.rawValue):\(revision)")
+        return postResult
+    }
 }
 
 private let sessionID = UUID().uuidString
@@ -132,6 +151,54 @@ private func run(_ control: FakeControl, _ intent: RemoteIntent, promptID: Strin
     #expect(await run(control, .setMode(mode: .unattended)) == .ok)
     #expect(await run(control, .setMode(mode: .attended)) == .ok)
     #expect(control.calls == ["mode:auto", "mode:default"])
+}
+
+@Test @MainActor func aReviewIsPostedAfterItsReviewerHasExited() async {
+    let control = FakeControl()
+    control.running = false
+    // A prompt pending in the session doesn't stand in the way: posting names its preview, not a prompt.
+    control.prompt = permission
+    #expect(await run(control, .postReview(event: .approve, revision: "abc")) == .ok)
+    #expect(await run(control, .dismissFinding(key: "a.swift:3:Rename", dismissed: true)) == .ok)
+    #expect(control.calls == ["post:approve:abc", "dismiss:a.swift:3:Rename:true"])
+}
+
+@Test @MainActor func reviewIntentsAreRefusedOutsideAReview() async {
+    let control = FakeControl()
+    control.isReview = false
+    #expect(await run(control, .dismissFinding(key: "a.swift:3:Rename", dismissed: true)) == .refused(reason: .notAReview))
+    control.isReview = true
+    #expect(await run(control, .dismissFinding(key: "other", dismissed: true)) == .refused(reason: .invalid))
+    #expect(await run(control, .postReview(event: .comment, revision: "")) == .refused(reason: .invalid))
+    control.exists = false
+    #expect(await run(control, .postReview(event: .comment, revision: "abc")) == .refused(reason: .unknownSession))
+    #expect(control.calls.isEmpty)
+}
+
+@Test @MainActor func aPostsRefusalOrFailureReachesThePhone() async {
+    let control = FakeControl()
+    control.postResult = .refused(reason: .reviewChanged)
+    #expect(await run(control, .postReview(event: .comment, revision: "abc")) == .refused(reason: .reviewChanged))
+    control.postResult = .failed(message: "GitHub didn't take it")
+    #expect(await run(control, .postReview(event: .comment, revision: "abc")) == .failed(message: "GitHub didn't take it"))
+}
+
+@Test @MainActor func aPreviewIsAskedOnlyForAKnownSession() async {
+    let control = FakeControl()
+    let handler = RemoteIntentHandler(control: control)
+    #expect(await handler.preview(session: "not-a-uuid", fresh: true) == .refused(reason: .unknownSession))
+    #expect(await handler.preview(session: sessionID, fresh: false) == .refused(reason: .reviewNotReady))
+    #expect(control.calls == ["preview:false"])
+}
+
+@Test @MainActor func theWholeReplyIsSentWhenItFits() {
+    let control = FakeControl()
+    let handler = RemoteIntentHandler(control: control)
+    #expect(handler.fullMessage(session: sessionID) == (nil, false))
+    let reply = String(repeating: "All the tests pass. ", count: 500)
+    control.lastReply = reply
+    #expect(handler.fullMessage(session: sessionID) == (reply, false))
+    #expect(handler.fullMessage(session: "not-a-uuid") == (nil, false))
 }
 
 @Test @MainActor func modeSwitchesFollowTheMacsRefusals() async {

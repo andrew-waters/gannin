@@ -109,6 +109,21 @@ struct GanninApp: App {
         EditorFontStore.shared.onChange = { [weak sessions] font in sessions?.applyEditorFont(font) }
         sessions.api = { [weak auth] in auth?.api }
         sessions.viewerLogin = { [weak auth] in auth?.viewer?.login }
+        // GitHub drops you from a PR's requested reviewers once you review it. The workload's
+        // copy says so now, and review requests are fetched again, so the Inbox doesn't keep
+        // the PR as waiting on you until the next refresh.
+        sessions.onReviewPosted = { [weak auth, weak orgs] reference, event in
+            if let me = auth?.viewer?.login {
+                let state = ["APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"][event] ?? "COMMENTED"
+                orgs?.updatePullRequest(reference.id, org: reference.org) { pr in
+                    pr.requestedReviewers.removeAll { $0.login == me }
+                    pr.reviewRequestedAt[me] = nil
+                    pr.reviewStates = (pr.reviewStates ?? [:]).merging([me: state]) { _, new in new }
+                    pr.reviewedAt = (pr.reviewedAt ?? [:]).merging([me: .now]) { _, new in new }
+                }
+            }
+            Task { await EngineerWatch.shared.check() }
+        }
         sessions.extraReviewers = { [weak orgConfigs] session in
             guard let repo = session.harnessRepo else { return [] }
             return orgConfigs?.harnesses(for: session.org).first { $0.repo == repo }?.enabledExtraReviewers ?? []
