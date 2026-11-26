@@ -22,6 +22,14 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.sessions.count == 2)
 }
 
+@Test func noSessionsMeansNoneOnlyOnceTheSnapshotHasCome() {
+    var state = RemoteSessionsState()
+    state.apply(.hello(macName: "Studio"))
+    #expect(!state.hasSnapshot && state.sessions.isEmpty)
+    state.apply(.snapshot(sessions: []))
+    #expect(state.hasSnapshot && state.sessions.isEmpty)
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))

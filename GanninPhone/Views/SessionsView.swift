@@ -54,7 +54,9 @@ struct SessionList: View {
         default:
             EmptyView()
         }
-        if client.phase == .connected, client.state.sessions.isEmpty {
+        if client.phase == .connected, !client.state.hasSnapshot {
+            Section { ProgressView("Loading sessions…") }
+        } else if client.state.hasSnapshot, client.state.sessions.isEmpty {
             ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Sessions on this Mac appear here."))
         }
         ForEach(client.state.ordered) { session in
