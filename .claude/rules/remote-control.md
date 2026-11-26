@@ -39,4 +39,5 @@ An iPhone app that answers Claude Code sessions on this Mac over the local netwo
 ## Phone app
 - There is no push: iOS suspends the app soon after it leaves the screen, so "Needs you" shows only while it's open. Don't claim background alerts.
 - Built in Swift 6 with main-actor default isolation, as the Mac app. Models and the security seams are `nonisolated` so they cross into `Network` callbacks.
+- Keep the open Mac, the open session and the `RemoteClient` in `MacsView`, above its two layouts (three columns when the horizontal size class is regular, a stack otherwise), and push a Mac or session only by `PhoneRoute` value: folding, unfolding or turning the phone swaps the layout, and state kept inside either one, or a push by destination, is lost.
 - The app asks for Face ID or the passcode at launch and after a minute away (`AppLockPolicy`), and stays locked on a phone with no passcode.

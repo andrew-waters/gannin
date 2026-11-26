@@ -23,68 +23,47 @@ extension RemoteSessionState {
     }
 }
 
-/// One Mac's sessions, the ones waiting on you first.
-struct SessionsView: View {
-    @Environment(\.phoneServices) private var services
-    @Environment(MacBrowser.self) private var browser
-    @Environment(PairedMacs.self) private var macs
-    let mac: PairedMac
-    var onClientCreated: (RemoteClient) -> Void
-    @State private var client: RemoteClient?
+/// One Mac's sessions, the ones waiting on you first. With `selection`, as a column beside the
+/// open session (wide screens); without, each row pushes its session.
+struct SessionList: View {
+    let client: RemoteClient
+    let selection: Binding<String?>?
 
     var body: some View {
         Group {
-            if let client {
-                SessionList(client: client)
+            if let selection {
+                List(selection: selection) { rows(link: false) }
             } else {
-                ProgressView()
-            }
-        }
-        .navigationTitle(mac.name)
-        .onAppear {
-            browser.start()
-            if client == nil {
-                // On the same network Bonjour finds it; elsewhere, its address. Read each time, so
-                // an address set or changed while connecting is used on the next try.
-                client = RemoteClient(mac: mac, security: services.security, endpoint: { [browser, macs] in
-                    browser.endpoint(for: mac.name) ?? macs.mac(id: mac.id)?.addressEndpoint
-                })
-                if let client { onClientCreated(client) }
-            }
-            client?.start()
-        }
-    }
-}
-
-private struct SessionList: View {
-    let client: RemoteClient
-
-    var body: some View {
-        List {
-            switch client.phase {
-            case .connecting:
-                Section { ProgressView("Connecting…") }
-            case .offline(let reason):
-                Section { Label(reason, systemImage: "wifi.slash").foregroundStyle(.secondary) }
-            default:
-                EmptyView()
-            }
-            if client.phase == .connected, client.state.sessions.isEmpty {
-                ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Sessions on this Mac appear here."))
-            }
-            let ordered = client.state.ordered
-            ForEach(ordered) { session in
-                NavigationLink {
-                    SessionView(client: client, sessionID: session.id)
-                } label: {
-                    SessionRow(session: session)
-                }
+                List { rows(link: true) }
             }
         }
         // A new "Needs you" is a tap on the wrist while the app is open. There's no push: iOS
         // suspends the app soon after it leaves the screen.
         .onChange(of: client.state.needsYou.count) { old, new in
             if new > old { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+        }
+    }
+
+    @ViewBuilder
+    private func rows(link: Bool) -> some View {
+        switch client.phase {
+        case .connecting:
+            Section { ProgressView("Connecting…") }
+        case .offline(let reason):
+            Section { Label(reason, systemImage: "wifi.slash").foregroundStyle(.secondary) }
+        default:
+            EmptyView()
+        }
+        if client.phase == .connected, client.state.sessions.isEmpty {
+            ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Sessions on this Mac appear here."))
+        }
+        ForEach(client.state.ordered) { session in
+            if link {
+                // By value, so the open session is part of the path `MacsView` keeps across layouts.
+                NavigationLink(value: PhoneRoute.session(session.id)) { SessionRow(session: session) }
+            } else {
+                SessionRow(session: session).tag(session.id)
+            }
         }
     }
 }
