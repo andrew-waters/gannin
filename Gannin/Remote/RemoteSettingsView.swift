@@ -8,6 +8,7 @@ struct RemoteSettingsView: View {
     @Environment(RemoteHost.self) private var host
     @AppStorage(RemoteHost.enabledKey) private var enabled = false
     @AppStorage(RemoteHost.nameKey) private var name = ""
+    @AppStorage(RemoteHost.portKey) private var port = RemoteHost.defaultPort
     @State private var invite: PairingInvite?
     @State private var revoking: RemotePhone?
 
@@ -18,11 +19,13 @@ struct RemoteSettingsView: View {
                     .disabled(!host.isAvailable)
                 TextField("Name on the network", text: $name, prompt: Text(RemoteHost.defaultName))
                     .disabled(!host.isAvailable)
+                TextField("Port", value: $port, format: .number.grouping(.never))
+                    .disabled(!host.isAvailable)
                 statusRow
             } header: {
                 Text("Remote control")
             } footer: {
-                Text("A paired iPhone on the same network, or one reaching this Mac over a VPN you run, can see your sessions and answer what Claude asks. Nothing goes through a Gannin server.")
+                Text("A paired iPhone on the same network finds this Mac by itself. One reaching it over a VPN you run, from a mobile network say, can't: on the phone, give this Mac its address on the VPN and this port. Nothing goes through a Gannin server.")
             }
             Section {
                 if host.phones.phones.isEmpty {
@@ -47,6 +50,7 @@ struct RemoteSettingsView: View {
         .formStyle(.grouped)
         .onChange(of: enabled) { host.apply() }
         .onChange(of: name) { if enabled { host.apply() } }
+        .onChange(of: port) { if enabled { host.apply() } }
         // A phone paired while the code was showing: the code is spent, so close the sheet.
         .onChange(of: host.phones.phones.count) { invite = nil }
         .sheet(item: $invite, onDismiss: { host.cancelPairing() }) { invite in
@@ -67,7 +71,7 @@ struct RemoteSettingsView: View {
         case .starting:
             Text("Starting…").font(.caption).foregroundStyle(.secondary)
         case .listening:
-            Text("On as \(host.macName). \(host.connectionCount) connected.").font(.caption).foregroundStyle(.secondary)
+            Text("On as \(host.macName), port \(String(host.port)). \(host.connectionCount) connected.").font(.caption).foregroundStyle(.secondary)
         case .failed(let message):
             Text(message).font(.caption).foregroundStyle(.red)
         }

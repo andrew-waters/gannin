@@ -27,6 +27,7 @@ extension RemoteSessionState {
 struct SessionsView: View {
     @Environment(\.phoneServices) private var services
     @Environment(MacBrowser.self) private var browser
+    @Environment(PairedMacs.self) private var macs
     let mac: PairedMac
     var onClientCreated: (RemoteClient) -> Void
     @State private var client: RemoteClient?
@@ -43,7 +44,11 @@ struct SessionsView: View {
         .onAppear {
             browser.start()
             if client == nil {
-                client = RemoteClient(mac: mac, security: services.security, endpoint: { [browser] in browser.endpoint(for: mac.name) })
+                // On the same network Bonjour finds it; elsewhere, its address. Read each time, so
+                // an address set or changed while connecting is used on the next try.
+                client = RemoteClient(mac: mac, security: services.security, endpoint: { [browser, macs] in
+                    browser.endpoint(for: mac.name) ?? macs.mac(id: mac.id)?.addressEndpoint
+                })
                 if let client { onClientCreated(client) }
             }
             client?.start()
@@ -93,6 +98,9 @@ struct SessionRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.title).font(.headline).lineLimit(2)
                 Text("\(session.kind) · \(session.reference)").font(.caption).foregroundStyle(.secondary)
+                if let status = session.statusLine {
+                    Text(status).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             Spacer()
             if session.mode == .unattended {

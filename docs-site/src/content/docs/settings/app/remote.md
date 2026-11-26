@@ -13,8 +13,9 @@ Settings › Remote is where you let an iPhone running Gannin Remote see this Ma
 | --- | --- | --- | --- |
 | Allow iPhones to control sessions | Off | Starts listening on the local network for paired phones, and advertises this Mac to them. Turning it off disconnects every phone. | This Mac |
 | Name on the network | This Mac's name | The name phones see and find this Mac by. Changing it restarts listening. | This Mac |
+| Port | 52417 | The port Gannin listens on. A phone on the same network finds it by itself; one reaching this Mac over a VPN needs it with the Mac's address. Changing it restarts listening, and phones given the old port by address need the new one. | This Mac |
 
-Below them a line says whether Gannin is off, starting, or on and how many phones are connected.
+Below them a line says whether Gannin is off, starting, or on with its port and how many phones are connected. If another app is using the port, it says so: choose another.
 
 ## Paired phones
 

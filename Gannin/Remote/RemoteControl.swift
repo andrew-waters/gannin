@@ -12,6 +12,8 @@ protocol RemoteSessionControl: AnyObject {
     /// What the session is waiting on, as the phone is shown it.
     func remotePrompt(for id: UUID) -> RemotePrompt?
     func remoteCanGoUnattended(_ id: UUID) -> Bool
+    /// The whole of Claude's last reply in the session.
+    func remoteLastReply(_ id: UUID) -> String?
     func remoteAnswer(_ answers: [(question: String, answer: String)], to id: UUID)
     func remoteChoose(_ number: Int, for id: UUID)
     func remoteDeny(_ id: UUID)
@@ -19,6 +21,13 @@ protocol RemoteSessionControl: AnyObject {
     func remoteInterrupt(_ id: UUID)
     /// True once claude is in `mode`.
     func remoteSetMode(_ id: UUID, to mode: ClaudeMode) async -> Bool
+    func remoteIsReview(_ id: UUID) -> Bool
+    /// False when the finding isn't one of the review's.
+    func remoteSetFindingDismissed(_ key: String, dismissed: Bool, for id: UUID) -> Bool
+    /// What posting the review would send. `fresh` reads the PR from GitHub again.
+    func remoteReviewPreview(_ id: UUID, fresh: Bool) async -> RemoteReviewPreviewResult
+    /// Posts the review if what it would send is still `revision`.
+    func remotePostReview(_ id: UUID, event: RemoteReviewEvent, revision: String) async -> RemoteResult
 }
 
 extension SessionStore: RemoteSessionControl {
@@ -27,6 +36,8 @@ extension SessionStore: RemoteSessionControl {
     func remoteIsRunning(_ id: UUID) -> Bool { isClaudeRunning(id) }
 
     func remoteCanGoUnattended(_ id: UUID) -> Bool { !autoUnavailable(id) }
+
+    func remoteLastReply(_ id: UUID) -> String? { transcripts[id]?.lastReply }
 
     /// A question names itself. A permission prompt is named by the tool it asks to run;
     /// one with no tool in the transcript (a dialog) is named by when it was flagged,

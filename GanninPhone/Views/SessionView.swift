@@ -33,11 +33,28 @@ struct SessionView: View {
                         .foregroundStyle(session.state.color)
                 }
                 if let last = session.lastMessage, session.prompt == nil {
-                    Text(last).font(.callout).foregroundStyle(.secondary)
+                    NavigationLink {
+                        MessageView(client: client, sessionID: sessionID)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(last).font(.callout).foregroundStyle(.secondary).lineLimit(6)
+                            if session.lastMessageCut {
+                                Text("Read all").font(.caption.weight(.medium)).foregroundStyle(.tint)
+                            }
+                        }
+                    }
+                    .accessibilityHint("Shows Claude's whole reply")
                 }
             }
 
             promptSection(session)
+
+            if let review = session.review {
+                ReviewSection(client: client, session: session, review: review)
+            }
+            if !session.pullRequests.isEmpty {
+                PullRequestsSection(pullRequests: session.pullRequests)
+            }
 
             if let notice {
                 Section { Label(notice, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
@@ -137,6 +154,8 @@ struct SessionView: View {
                     onOK()
                 case .refused(let reason):
                     notice = reason.explanation
+                case .failed(let message):
+                    notice = message
                 }
             } catch {
                 notice = error.localizedDescription

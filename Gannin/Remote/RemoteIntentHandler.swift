@@ -11,6 +11,19 @@ struct RemoteIntentHandler {
     func handle(session: String, promptID: String?, intent: RemoteIntent) async -> RemoteResult {
         if let reason = intent.invalidReason { return .refused(reason: reason) }
         guard let id = UUID(uuidString: session), control.remoteExists(id) else { return .refused(reason: .unknownSession) }
+
+        // A review's result is posted after its reviewer has usually exited, and names the
+        // preview it posts (`revision`) rather than a prompt.
+        switch intent {
+        case .postReview(let event, let revision):
+            return await control.remotePostReview(id, event: event, revision: revision)
+        case .dismissFinding(let key, let dismissed):
+            guard control.remoteIsReview(id) else { return .refused(reason: .notAReview) }
+            return control.remoteSetFindingDismissed(key, dismissed: dismissed, for: id) ? .ok : .refused(reason: .invalid)
+        default:
+            break
+        }
+
         guard control.remoteIsRunning(id) else { return .refused(reason: .notRunning) }
 
         let prompt = control.remotePrompt(for: id)
@@ -44,7 +57,21 @@ struct RemoteIntentHandler {
             if mode == .unattended, !control.remoteCanGoUnattended(id) { return .refused(reason: .autoUnavailable) }
             let landed = await control.remoteSetMode(id, to: mode == .unattended ? .auto : .default)
             guard landed else { return .refused(reason: .modeNotChanged) }
+        case .postReview, .dismissFinding:
+            break
         }
         return .ok
+    }
+
+    /// The session's last reply, cut only as far as one frame needs; nil for a session that's gone or has none.
+    func fullMessage(session: String) -> (text: String?, cut: Bool) {
+        guard let id = UUID(uuidString: session), control.remoteExists(id), let reply = control.remoteLastReply(id) else { return (nil, false) }
+        let fitted = RemoteFullMessage.fitting(reply)
+        return (fitted.text, fitted.cut)
+    }
+
+    func preview(session: String, fresh: Bool) async -> RemoteReviewPreviewResult {
+        guard let id = UUID(uuidString: session), control.remoteExists(id) else { return .refused(reason: .unknownSession) }
+        return await control.remoteReviewPreview(id, fresh: fresh)
     }
 }

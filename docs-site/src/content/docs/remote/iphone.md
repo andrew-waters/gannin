@@ -1,24 +1,38 @@
 ---
 title: Control sessions from your iPhone
-description: Answer Claude's questions and permission prompts, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
+description: Answer Claude's questions and permission prompts, see each session's pull requests, post PR reviews, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
 sidebar:
   order: 1
 ---
 
-Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, send a message, stop a session, or switch it between Attended and Unattended. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
+Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, post a finished PR review, send a message, stop a session, or switch it between Attended and Unattended. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
 
 ## What it does
 
-- Lists your Mac's sessions with the ones that need you first.
-- Shows a permission prompt with the tool and the whole command, so you can read what you are allowing. A command cut short for the phone says so.
+- Lists your Mac's sessions with the ones that need you first, and under each one its review or its pull request's state.
+- Shows the start of Claude's last reply in each session. Tap it to read the whole reply.
+- Shows a permission prompt with the tool and the whole command, so you can read what you are allowing, and the prompt's own choices, such as Yes and Yes, and don't ask again. Deny tells Claude no and waits for what you say next, so the prompt's own No isn't shown again beside it. A command cut short for the phone says so.
 - Answers Claude's questions with their options, or an answer of your own.
+- Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
+- Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
 
-It does not approve PRs, approve plans, start sessions or show diffs. For those, use Gannin on your Mac.
+It does not approve plans, start sessions, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
+
+## Post a review
+
+Once a PR review has finished, its session on the phone has a Review section with Post Review.
+
+1. Choose Post Review. Your Mac reads the pull request from GitHub again and shows what posting would send: the summary, the findings that go as inline comments, those that go in the review's text, those left out because the pull request already says much the same, and the threads it resolves. Comments you wrote on the Mac go too.
+2. Pick Comment, Approve or Request Changes. It starts on what Claude would do, or on Comment when the review is older than the pull request's latest commits. On your own pull request only Comment is offered, as GitHub takes nothing else.
+3. Swipe a finding to dismiss it, or swipe a dismissed one to bring it back. This is the same as Dismiss in the review's tab on the Mac.
+4. Choose Post to GitHub, then confirm. The review is posted under your GitHub account, as from Post Review on the Mac, and recorded in the harness if Record it in the harness is on there.
+
+If a commit is pushed between the preview and your confirmation, or someone comments with what one of the findings says, nothing is posted: the phone says the review changed and shows it again, with that finding now left out. Other comments don't stop it, as on the Mac. A review you have already posted with the same kind and text isn't posted twice. A review with more findings than fit on the phone has to be posted from the Mac.
 
 ## What you need
 
-- Gannin on your Mac and Gannin Remote on your iPhone, on the same Wi-Fi network. A Mac you reach over a VPN you run works too, if the phone can find it.
+- Gannin on your Mac and Gannin Remote on your iPhone, on the same Wi-Fi network. Away from it, a Mac you reach over a VPN you run works too, once you give the phone its address. See [Reach your Mac over a VPN](#reach-your-mac-over-a-vpn).
 - A passcode set on the iPhone. The app asks for Face ID or the passcode when it opens, and again after it has been away for a minute.
 
 ## Pair your iPhone with your Mac
@@ -31,6 +45,16 @@ It does not approve PRs, approve plans, start sessions or show diffs. For those,
 You pair once. After that the phone reconnects by itself whenever it is on the same network. You can pair several Macs with one phone, and several phones with one Mac.
 
 Each device has its own key, and pairing ties the two together. If you reinstall Gannin Remote, or reset the key Gannin keeps in your Mac's keychain, the pairing is lost and you pair again.
+
+## Reach your Mac over a VPN
+
+On the same Wi-Fi, the phone finds your Mac by itself. Over a VPN from a mobile network it can't, and the Mac shows as Not on this network, so give the phone its address:
+
+1. Pair the phone at home first, on the same network as the Mac.
+2. On the Mac, note the Port in Settings › Remote (52417 unless you changed it).
+3. On the phone, swipe right on the Mac in the list of Macs, or touch and hold it, and choose Address. Enter the name or IP address your VPN gives the Mac and the port, and choose Save.
+
+The Mac's row then says By address. The phone still finds the Mac by itself whenever it's on the same network, and uses the address otherwise. The connection is checked against the Mac's key either way, so an address that leads somewhere else fails rather than connecting.
 
 ## Lose a phone
 
@@ -51,11 +75,14 @@ A paired phone can approve commands that run as you, so treat it like your logge
 | What you see | What to do |
 | --- | --- |
 | "Can't look for Macs" | Allow Local Network for Gannin Remote in the iPhone's Settings. |
-| "Can't find your Mac on this network" | Check both are on the same Wi-Fi and that Allow iPhones to control sessions is on. |
+| "Can't find your Mac on this network" | Check both are on the same Wi-Fi and that Allow iPhones to control sessions is on, then pull down on the list of Macs to look again. Over a VPN, give the Mac an address: see [Reach your Mac over a VPN](#reach-your-mac-over-a-vpn). |
+| Stuck on Connecting by address | Check the VPN is connected on the phone, that the address is the Mac's on the VPN, and that the port matches Settings › Remote on the Mac. |
 | "That code has expired or been used" | A code works once, for two minutes. On the Mac, close the window and choose Pair a Phone again. |
 | "That code isn't right" | Check what you typed. The attempt used up the code, so start again on the Mac. |
 | "That isn't the Mac whose code you scanned" | Another Mac answered. Scan the code from the Mac you meant, or check which network you are on. |
 | "The Mac didn't prove it knows the code" | Something between the phone and the Mac interfered, or the code was wrong. Use your own network and start again. |
 | "The Mac declined" | You chose Don't Pair on the Mac. |
 | "Runs a different version of Gannin" | Update Gannin on whichever of the Mac and the iPhone is older. |
+| "The review changed since you looked" | A commit was pushed, someone commented with what one of the findings says, or a finding was dismissed on the Mac. Read the review again, then post. |
+| "The Mac didn't answer in time" after Post to GitHub | The review may have gone anyway. Check the session's Review section, which says whether it is on GitHub, before posting again. |
 | "Set a passcode on this iPhone" | The app needs a passcode to unlock. Set one in the iPhone's Settings. |

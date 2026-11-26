@@ -18,6 +18,12 @@ final class RemoteHost {
 
     static let enabledKey = "remote.enabled"
     static let nameKey = "remote.macName"
+    static let portKey = "remote.port"
+    /// A fixed port, so a phone that can't see this Mac's Bonjour advert (over a VPN from a
+    /// mobile network, say) can still reach it by address. In the dynamic range (49152 to
+    /// 65535), which IANA assigns to no service; the system also picks outgoing ports from it,
+    /// so it can occasionally be taken, which `listenerChanged` reports.
+    static let defaultPort = 52417
     static let maxConnections = 8
     static let heartbeatSeconds = 15
     /// Sessions change many times a second while claude works; the phone is told at most this often.
@@ -62,6 +68,12 @@ final class RemoteHost {
         return name.isEmpty ? Self.defaultName : name
     }
 
+    /// The port in Settings › Remote, or the default for anything outside 1024 to 65535.
+    var port: Int {
+        let port = defaults.integer(forKey: Self.portKey)
+        return (1024...65535).contains(port) ? port : Self.defaultPort
+    }
+
     /// Starts or stops to match the setting. Called at launch and when it changes.
     func apply() {
         stop()
@@ -75,7 +87,7 @@ final class RemoteHost {
             return
         }
         do {
-            let listener = try NWListener(using: try security.listenerParameters())
+            let listener = try NWListener(using: try security.listenerParameters(), on: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
             listener.service = NWListener.Service(name: macName, type: RemoteProtocol.serviceType)
             listener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.listenerChanged(state) }
@@ -203,7 +215,11 @@ final class RemoteHost {
         switch state {
         case .ready: status = .listening
         case .failed(let error):
-            let message = error.localizedDescription
+            let message = if case .posix(.EADDRINUSE) = error {
+                "Another app is using port \(port). Choose another Port, and give phones that reach this Mac by address the new one."
+            } else {
+                error.localizedDescription
+            }
             stop()
             status = .failed(message)
         default: break

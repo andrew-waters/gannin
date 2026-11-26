@@ -13,7 +13,9 @@ Mark each box as it passes. Anything that fails goes back to the branch as a fix
 Built: the wire package, the Mac host and connection logic, the intent handler, the session mirror,
 paired phones, Settings › Remote, the iPhone app, pinned mutual TLS (`PinnedTLS`, `DeviceIdentity`),
 the pairing exchange (`PairingResponder`, `PairingInitiator`, `PairingClient`, `PairingConnection`),
-the Mac's "Pair <phone>?" confirmation (`PairingConfirmation`), docs, CI steps.
+the Mac's "Pair <phone>?" confirmation (`PairingConfirmation`), each session's PR state and review
+result, posting a review from the phone (`RemoteReviews.swift`, through the store's
+`submitReview`, which Post Review on the Mac now shares), docs, CI steps.
 
 Checked on macOS by `swift test --package-path Packages/GanninRemote`, which makes identities in the
 login keychain and runs real TLS handshakes and pairing exchanges over localhost, and by the Mac
@@ -21,7 +23,10 @@ tests (the Mac's pairing connection). **Not checked on a device:** anything iOS-
 keychain path in `DeviceIdentity`, the phone's accessibility class, Local Network), and all of
 sections 6 and 7.
 
-Not built: Add by address, a test for `RemoteSessionMirror`, and a unit-test target for `GanninPhone`.
+Not built: pairing by address (a phone pairs on the Mac's network, then is given its address), a
+test for `RemoteSessionMirror`, a test of `submitReview` and the
+preview against a real `SessionStore` (the handler's review intents are tested with a fake), and a
+unit-test target for `GanninPhone`.
 
 ## 1. Order of work after pulling
 
@@ -187,6 +192,40 @@ Pairing (after the real handshake exists):
 - [ ] Revoking while the phone is in the middle of an intent: the result is dropped or refused, never half-applied.
 - [ ] A phone paired to two Macs can switch between them; one offline doesn't affect the other.
 
+By address:
+- [ ] Settings › Remote shows Port 52417 and the status line names it; `lsof -iTCP:52417 -sTCP:LISTEN` shows
+  Gannin. Change the port: listening restarts on the new one. Take the port with another process first
+  (`nc -l 52417`): the status says another app is using it.
+- [ ] On a mobile network with the VPN on, the Mac shows Not on this network until given an address;
+  then By address, and opening it connects and shows sessions.
+- [ ] Back on the Mac's Wi-Fi with the address still set: it shows On this network and connects through
+  Bonjour. With the VPN off away from home: it stays on Connecting and recovers when the VPN returns.
+- [ ] An address that reaches another machine running Gannin fails with "This isn't the Mac you paired with".
+- [ ] Clearing the host and saving removes the address.
+
+Pull requests and reviews:
+- [ ] A Code session with an open PR shows it under the session in the list and in a Pull request
+  section: state, review decision, checks (failed, running, passed) and conflicts. Push a failing
+  commit and check the phone follows within a watch tick. A merged PR shows Merged.
+- [ ] An approval followed by a re-request shows Review required, not Approved, as the Mac does.
+- [ ] A PR review still running shows "Reviewing" and no Post; a workflow run with several steps
+  offers Post only once the run has finished.
+- [ ] Post Review shows the same inline, body and left-out findings as the Mac's Post Review sheet for
+  the same review. Dismiss one on the phone: the Mac's review tab shows it dismissed. Restore it.
+- [ ] Post as Comment, Approve and Request Changes on someone else's PR: each lands on GitHub with the
+  same body and inline comments the Mac's sheet would send, the Mac's tab says Posted, the Inbox drops
+  the request, and the harness record is written (with Record it in the harness on).
+- [ ] On your own PR only Comment is offered, and an Approve sent anyway (edit the build) is refused.
+- [ ] Open the preview, comment on a finding's line on GitHub with what the finding says, then post:
+  refused with "The review changed", and the new preview lists the finding as left out. The same
+  after pushing a commit. An unrelated comment doesn't stop the post.
+- [ ] Post the same review twice (Post Again): the second is refused as already posted, not duplicated.
+- [ ] Tap Post twice quickly, or post from the phone while the Mac's sheet posts: one review lands.
+- [ ] A review with resolvable threads resolves them after posting; one GitHub refuses is reported.
+- [ ] A review with more than 100 findings, or very long ones, says it didn't fit and won't post.
+- [ ] Turn Wi-Fi off just after confirming: the phone says the Mac didn't answer and the session's
+  Review section later shows whether it was posted.
+
 ## 7. Security
 
 - [ ] An unpaired device (not pinned) can't read a session list or send an intent. Try `nc`/a script
@@ -271,5 +310,5 @@ follows is what's still to be proved in this code, on a device.
   Mac shows on the phone after the Mac's next poll (about a second).
 - The service name is the Mac's name, which Bonjour suffixes (`Studio (2)`) on a clash. The phone finds a
   Mac by that name, so a rename would lose it until the phone's pairing is updated. Consider matching on fingerprint.
-- Add by address (for a VPN where Bonjour doesn't cross) isn't built; the listener's port isn't shown.
+- A Mac reached by address over a VPN can only be paired on its own network first.
 - The phone has no asset catalog or app icon, no unit-test target and no TestFlight pipeline.

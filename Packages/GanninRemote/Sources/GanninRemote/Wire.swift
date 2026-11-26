@@ -3,7 +3,7 @@ import Foundation
 /// What the Mac and the phone agree on before they say anything else.
 public enum RemoteProtocol {
     /// Bumped when a message changes in a way an older side can't read.
-    public static let version = 2
+    public static let version = 3
     /// The Bonjour service the Mac advertises.
     public static let serviceType = "_gannin._tcp"
     /// The largest frame either side accepts, length prefix excluded.
@@ -97,6 +97,94 @@ public enum RemotePrompt: Codable, Sendable, Equatable {
     }
 }
 
+/// A pull request a session opened, or the one a review is of, as the Mac last read it from GitHub.
+public struct RemotePullRequest: Codable, Sendable, Equatable, Identifiable {
+    public enum State: String, Codable, Sendable, Equatable {
+        case open, draft, merged, closed
+    }
+
+    /// GitHub's review decision. `approved` only while the approval stands: the Mac drops it
+    /// once the approver has been asked to review again.
+    public enum Decision: String, Codable, Sendable, Equatable {
+        case approved
+        case changesRequested = "changes-requested"
+        case reviewRequired = "review-required"
+    }
+
+    /// The most a session sends: a session's branch rarely has more.
+    public static let maxPerSession = 5
+
+    public var id: String
+    /// `owner/repo#123`.
+    public var reference: String
+    public var title: String
+    public var url: String
+    public var state: State
+    public var decision: Decision?
+    /// It conflicts with its base branch.
+    public var conflicting: Bool
+    public var checksFailed: Int
+    public var checksPending: Int
+    public var checksPassed: Int
+
+    public init(
+        id: String, reference: String, title: String, url: String, state: State, decision: Decision?,
+        conflicting: Bool, checksFailed: Int, checksPending: Int, checksPassed: Int
+    ) {
+        self.id = id
+        self.reference = reference
+        self.title = title
+        self.url = url
+        self.state = state
+        self.decision = decision
+        self.conflicting = conflicting
+        self.checksFailed = checksFailed
+        self.checksPending = checksPending
+        self.checksPassed = checksPassed
+    }
+}
+
+/// The kind of review GitHub is sent.
+public enum RemoteReviewEvent: String, Codable, Sendable, Equatable, CaseIterable {
+    case comment
+    case approve
+    case requestChanges = "request-changes"
+}
+
+/// A review's own result, and whether it has gone to GitHub.
+public struct RemoteReviewSummary: Codable, Sendable, Equatable {
+    /// What Claude would do: approve, comment or request changes. Nil when it gave no verdict.
+    public var verdict: RemoteReviewEvent?
+    public var headline: String?
+    /// `low`, `medium` or `high`.
+    public var risk: String?
+    /// 1 to 5.
+    public var effort: Int?
+    public var findings: Int
+    /// What was posted, nil until it has been.
+    public var posted: RemoteReviewEvent?
+    public var postedAt: Date?
+    /// Whether what was posted is this result, not an earlier round's.
+    public var postedLatest: Bool
+    /// Whether the phone may offer Post: the result is final (a workflow run has finished).
+    public var canPost: Bool
+
+    public init(
+        verdict: RemoteReviewEvent?, headline: String?, risk: String?, effort: Int?, findings: Int,
+        posted: RemoteReviewEvent?, postedAt: Date?, postedLatest: Bool, canPost: Bool
+    ) {
+        self.verdict = verdict
+        self.headline = headline
+        self.risk = risk
+        self.effort = effort
+        self.findings = findings
+        self.posted = posted
+        self.postedAt = postedAt
+        self.postedLatest = postedLatest
+        self.canPost = canPost
+    }
+}
+
 /// A session as the phone sees it.
 public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -111,7 +199,14 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
     /// False once the Mac has found auto mode unavailable on this session's box.
     public var canGoUnattended: Bool
     public var prompt: RemotePrompt?
+    /// The start of Claude's last reply. The whole of it is asked for with `ClientMessage.fullMessage`.
     public var lastMessage: String?
+    /// Whether `lastMessage` is only the start of the reply.
+    public var lastMessageCut: Bool
+    /// The session's pull requests, or the one a review is of; at most `RemotePullRequest.maxPerSession`.
+    public var pullRequests: [RemotePullRequest]
+    /// For a PR review with a result.
+    public var review: RemoteReviewSummary?
 
     public init(
         id: String,
@@ -123,7 +218,10 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         modeLabel: String,
         canGoUnattended: Bool,
         prompt: RemotePrompt? = nil,
-        lastMessage: String? = nil
+        lastMessage: String? = nil,
+        lastMessageCut: Bool = false,
+        pullRequests: [RemotePullRequest] = [],
+        review: RemoteReviewSummary? = nil
     ) {
         self.id = id
         self.reference = reference
@@ -135,7 +233,147 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         self.canGoUnattended = canGoUnattended
         self.prompt = prompt
         self.lastMessage = lastMessage
+        self.lastMessageCut = lastMessageCut
+        self.pullRequests = pullRequests
+        self.review = review
     }
+}
+
+/// One of a review's findings, and where posting would put it.
+public struct RemoteFinding: Codable, Sendable, Equatable, Identifiable {
+    public enum Placement: String, Codable, Sendable, Equatable {
+        /// An inline comment on its line.
+        case inline
+        /// Its line isn't in the diff, so it goes in the review's body.
+        case body
+        /// The PR already says much the same, so it isn't posted.
+        case leftOut = "left-out"
+        /// Dismissed by the reviewer, on the Mac or the phone.
+        case dismissed
+    }
+
+    /// The Mac's key for the finding (`Finding.key`), which dismissing names.
+    public var key: String
+    public var path: String
+    public var line: Int?
+    /// `blocker`, `major`, `minor` or `nit`.
+    public var severity: String?
+    public var comment: String
+    public var placement: Placement
+    /// For one left out: who already said it.
+    public var saidBy: String?
+
+    public var id: String { key }
+
+    public init(key: String, path: String, line: Int?, severity: String?, comment: String, placement: Placement, saidBy: String? = nil) {
+        self.key = key
+        self.path = path
+        self.line = line
+        self.severity = severity
+        self.comment = comment
+        self.placement = placement
+        self.saidBy = saidBy
+    }
+}
+
+/// A review thread of the viewer's that posting resolves.
+public struct RemoteThread: Codable, Sendable, Equatable {
+    public var path: String
+    public var line: Int?
+    public var body: String
+
+    public init(path: String, line: Int?, body: String) {
+        self.path = path
+        self.line = line
+        self.body = body
+    }
+}
+
+/// What posting a review would send to GitHub now, built by the Mac from a fresh read of the PR.
+public struct RemoteReviewPreview: Codable, Sendable, Equatable {
+    public static let maxFindings = 100
+    public static let maxComment = 1000
+    public static let maxSummary = 8 * 1024
+    public static let maxThreads = 20
+
+    /// Names exactly what would be posted (the comments, the body and the commit). Posting
+    /// sends it back, and the Mac refuses with `reviewChanged` if its own differs by then.
+    public var revision: String
+    /// `owner/repo#123`.
+    public var reference: String
+    public var summary: String
+    /// GitHub takes only a comment on the viewer's own PR.
+    public var isOwnPullRequest: Bool
+    /// What the Mac's Post Review would pick: Claude's verdict, or Comment when the review
+    /// is older than the PR's latest commits or the PR is the viewer's.
+    public var suggested: RemoteReviewEvent
+    /// Why the review may not match the PR now, if the Mac knows.
+    public var outOfDate: String?
+    /// The PR's comments couldn't be read, so findings it already has may be posted again.
+    public var commentCheckFailed: String?
+    public var findings: [RemoteFinding]
+    /// Inline comments the reviewer wrote on the Mac, which go too.
+    public var ownComments: Int
+    public var threads: [RemoteThread]
+    /// Findings that didn't fit in one message. The phone doesn't post a review it can't show in full.
+    public var findingsNotShown: Int
+
+    public init(
+        revision: String, reference: String, summary: String, isOwnPullRequest: Bool, suggested: RemoteReviewEvent,
+        outOfDate: String?, commentCheckFailed: String?, findings: [RemoteFinding], ownComments: Int,
+        threads: [RemoteThread], findingsNotShown: Int = 0
+    ) {
+        self.revision = revision
+        self.reference = reference
+        self.summary = summary
+        self.isOwnPullRequest = isOwnPullRequest
+        self.suggested = suggested
+        self.outOfDate = outOfDate
+        self.commentCheckFailed = commentCheckFailed
+        self.findings = findings
+        self.ownComments = ownComments
+        self.threads = threads
+        self.findingsNotShown = findingsNotShown
+    }
+
+    /// Whether everything that would be posted is in this preview.
+    public var isComplete: Bool { findingsNotShown == 0 }
+
+    /// Cut to fit one frame. Text is shortened to the caps; then, while it's still too big,
+    /// findings go from the end (dismissed ones are last) and are counted in `findingsNotShown`.
+    public func fitted() -> RemoteReviewPreview {
+        var preview = self
+        preview.summary = String(summary.prefix(Self.maxSummary))
+        preview.threads = threads.prefix(Self.maxThreads).map {
+            RemoteThread(path: $0.path, line: $0.line, body: String($0.body.prefix(Self.maxComment)))
+        }
+        let kept = findings.prefix(Self.maxFindings).map { finding in
+            var finding = finding
+            finding.comment = String(finding.comment.prefix(Self.maxComment))
+            return finding
+        }
+        preview.findings = Array(kept)
+        preview.findingsNotShown = findingsNotShown + findings.count - kept.count
+        while preview.encodedSize() > RemoteProtocol.maxFrameBytes, !preview.findings.isEmpty {
+            preview.findings.removeLast()
+            preview.findingsNotShown += 1
+        }
+        return preview
+    }
+
+    private func encodedSize() -> Int {
+        let message = ServerMessage.reviewPreview(id: String(repeating: "0", count: 36), result: .ready(preview: self))
+        guard let data = try? JSONEncoder().encode(Frame(v: RemoteProtocol.version, m: message)) else { return .max }
+        return data.count
+    }
+}
+
+/// The Mac's answer to a preview request.
+public enum RemoteReviewPreviewResult: Codable, Sendable, Equatable {
+    case ready(preview: RemoteReviewPreview)
+    case refused(reason: RemoteRefusal)
+    /// GitHub couldn't be read.
+    case failed(message: String)
 }
 
 public struct RemoteAnswer: Codable, Sendable, Equatable {
@@ -156,6 +394,11 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     case prompt(text: String)
     case interrupt
     case setMode(mode: RemoteMode)
+    /// Posts a review's result to GitHub. `revision` is the preview's: the Mac posts only if
+    /// what it would post now is still exactly that.
+    case postReview(event: RemoteReviewEvent, revision: String)
+    /// Dismisses one of a review's findings, or brings it back, as the Mac's review tab does.
+    case dismissFinding(key: String, dismissed: Bool)
 
     /// The reason the Mac would refuse this intent whatever the session's state, if any.
     public var invalidReason: RemoteRefusal? {
@@ -169,6 +412,10 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
             return number < 1 ? .invalid : nil
         case .setMode(let mode):
             return mode == .other ? .invalid : nil
+        case .postReview(_, let revision):
+            return revision.isEmpty ? .invalid : nil
+        case .dismissFinding(let key, _):
+            return key.isEmpty ? .invalid : nil
         case .deny, .interrupt:
             return nil
         }
@@ -178,7 +425,7 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     public var answersPrompt: Bool {
         switch self {
         case .answer, .choose, .deny: true
-        case .prompt, .interrupt, .setMode: false
+        case .prompt, .interrupt, .setMode, .postReview, .dismissFinding: false
         }
     }
 }
@@ -196,11 +443,27 @@ public enum RemoteRefusal: String, Codable, Sendable, Equatable {
     case busy
     /// claude didn't land in the mode asked for.
     case modeNotChanged
+    /// What posting would send has changed since the preview: a commit was pushed, a comment
+    /// already says one of the findings, or a finding was dismissed elsewhere. The phone shows
+    /// the new preview.
+    case reviewChanged
+    /// The session isn't a PR review.
+    case notAReview
+    /// The review has no result to post yet, or its workflow run is still going.
+    case reviewNotReady
+    /// GitHub takes only a comment on the viewer's own pull request.
+    case ownPullRequest
+    /// This review is being posted already.
+    case posting
+    /// The same review is already on GitHub.
+    case alreadyPosted
 }
 
 public enum RemoteResult: Codable, Sendable, Equatable {
     case ok
     case refused(reason: RemoteRefusal)
+    /// The Mac tried and GitHub didn't take all of it; says what happened.
+    case failed(message: String)
 }
 
 public enum ClientMessage: Codable, Sendable, Equatable {
@@ -208,6 +471,12 @@ public enum ClientMessage: Codable, Sendable, Equatable {
     case subscribe
     /// `promptID` is required when `intent.answersPrompt`.
     case intent(id: String, session: String, promptID: String?, intent: RemoteIntent)
+    /// Asks what posting a review would send now; answered by `ServerMessage.reviewPreview` with
+    /// the same `id`. `fresh` reads the PR from GitHub again; otherwise the Mac rebuilds the
+    /// preview from its last read, as after dismissing a finding.
+    case reviewPreview(id: String, session: String, fresh: Bool)
+    /// Asks for the whole of a session's last reply; answered by `ServerMessage.fullMessage` with the same `id`.
+    case fullMessage(id: String, session: String)
     /// First message of pairing, the only one an unpaired phone may send. `nonce` is `PairingNonce.byteCount` random bytes.
     case pairRequest(name: String, nonce: Data)
     /// The phone's `PairingProof` (role phone), answering `ServerMessage.pairChallenge`.
@@ -220,6 +489,10 @@ public enum ServerMessage: Codable, Sendable, Equatable {
     case sessionChanged(session: RemoteSession)
     case sessionRemoved(id: String)
     case result(id: String, result: RemoteResult)
+    case reviewPreview(id: String, result: RemoteReviewPreviewResult)
+    /// The session's last reply, nil when it has none or is gone. `cut` when even this had to be
+    /// shortened to fit one frame (`RemoteFullMessage.fitting`).
+    case fullMessage(id: String, text: String?, cut: Bool)
     case heartbeat
     /// The Mac's nonce, once the pairing secret has been spent on this connection.
     case pairChallenge(nonce: Data)
