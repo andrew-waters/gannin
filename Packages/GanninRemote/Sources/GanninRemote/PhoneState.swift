@@ -4,6 +4,9 @@ import Foundation
 public struct RemoteSessionsState: Sendable, Equatable {
     public private(set) var macName: String?
     public private(set) var sessions: [RemoteSession] = []
+    /// Whether the Mac has sent its sessions yet. It says hello first, so until then an empty
+    /// `sessions` means not loaded, not that there are none.
+    public private(set) var hasSnapshot = false
 
     public init() {}
 
@@ -13,6 +16,7 @@ public struct RemoteSessionsState: Sendable, Equatable {
             macName = name
         case .snapshot(let list):
             sessions = list
+            hasSnapshot = true
         case .sessionChanged(let session):
             if let index = sessions.firstIndex(where: { $0.id == session.id }) {
                 sessions[index] = session
