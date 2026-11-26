@@ -192,6 +192,16 @@ Pairing (after the real handshake exists):
 - [ ] Revoking while the phone is in the middle of an intent: the result is dropped or refused, never half-applied.
 - [ ] A phone paired to two Macs can switch between them; one offline doesn't affect the other.
 
+Wide screens:
+- [ ] On a Pro Max in landscape (and a foldable opened out, if one is to hand): Macs, sessions and the
+  open session show as three columns. Choosing a Mac connects to it; choosing another Mac drops the
+  first connection (the Mac's Settings › Remote count goes back to one).
+- [ ] With a session open, turn the phone to portrait (or fold it): the same session is open, pushed
+  over the Mac's list, and Back returns to that list. Turn it back: still the same session.
+- [ ] Post Review and a reply's full text open inside the session's column, and a new session chosen
+  in the middle column starts on its own screen, not on the last one's pushed view.
+- [ ] Removing the open Mac (swipe to delete in the list) closes its sessions.
+
 By address:
 - [ ] Settings › Remote shows Port 52417 and the status line names it; `lsof -iTCP:52417 -sTCP:LISTEN` shows
   Gannin. Change the port: listening restarts on the new one. Take the port with another process first

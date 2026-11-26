@@ -16,6 +16,7 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
 - Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
+- On a wide screen, such as a foldable iPhone opened out or a large iPhone turned sideways, shows your Macs, a Mac's sessions and the open session side by side. Folding, unfolding or turning the phone keeps the Mac and session you have open.
 
 It does not approve plans, start sessions, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
 
