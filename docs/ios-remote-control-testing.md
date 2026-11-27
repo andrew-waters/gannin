@@ -197,6 +197,9 @@ Tabs:
   tabs. A review's helper (a workflow step) is under Reviews. The tab chosen is kept after a relaunch.
 - [ ] A session that needs you puts a count badge on its tab, whichever tab is showing; the badge goes
   once it's answered. VoiceOver reads the tab as selected and how many need you. Check light and dark.
+- [ ] A work session's reviewer (Review in its activity, or pair review) isn't listed while it works. If
+  it asks permission it shows under Work with the prompt; once answered it goes, and its open screen
+  says nothing is waiting.
 - [ ] Posting a review's latest result moves it to Awaiting author, in the Reviews tab; a new round
   (Look Again) brings it back.
 

@@ -16,7 +16,8 @@ struct SessionView: View {
             if let session = client.state.session(id: sessionID) {
                 content(session)
             } else {
-                ContentUnavailableView("This session has ended", systemImage: "checkmark.circle")
+                // Gone from the Mac's list: ended, or a work session's reviewer once nothing of its waits on you.
+                ContentUnavailableView("Nothing waiting here", systemImage: "checkmark.circle", description: Text("The session has ended, or it was a reviewer whose prompt you answered."))
             }
         }
         .navigationBarTitleDisplayMode(.inline)
