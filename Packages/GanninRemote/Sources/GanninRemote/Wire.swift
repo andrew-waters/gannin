@@ -3,7 +3,7 @@ import Foundation
 /// What the Mac and the phone agree on before they say anything else.
 public enum RemoteProtocol {
     /// Bumped when a message changes in a way an older side can't read.
-    public static let version = 3
+    public static let version = 4
     /// The Bonjour service the Mac advertises.
     public static let serviceType = "_gannin._tcp"
     /// The largest frame either side accepts, length prefix excluded.
@@ -95,6 +95,16 @@ public enum RemotePrompt: Codable, Sendable, Equatable {
         }
         return (text, true)
     }
+}
+
+/// Which section a session is listed under, as the Mac's session grid groups them.
+public enum RemoteSessionGroup: String, Codable, Sendable, Equatable, CaseIterable {
+    /// Everything that isn't a PR review: coding, plans, asks, routines.
+    case work
+    /// A PR review, and its helpers, with a result still to post or still running.
+    case review
+    /// A PR review whose latest result is on GitHub: nothing is left for the reviewer to post.
+    case awaitingAuthor = "awaiting-author"
 }
 
 /// A pull request a session opened, or the one a review is of, as the Mac last read it from GitHub.
@@ -191,8 +201,9 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
     /// `owner/repo#123` or the like, as the Mac's tabs show it.
     public var reference: String
     public var title: String
-    /// Plan, Review, Code, Ask and so on.
+    /// Plan, Review, Code, Ask and so on: for showing, not for deciding anything.
     public var kind: String
+    public var group: RemoteSessionGroup
     public var state: RemoteSessionState
     public var mode: RemoteMode
     public var modeLabel: String
@@ -213,6 +224,7 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         reference: String,
         title: String,
         kind: String,
+        group: RemoteSessionGroup = .work,
         state: RemoteSessionState,
         mode: RemoteMode,
         modeLabel: String,
@@ -227,6 +239,7 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         self.reference = reference
         self.title = title
         self.kind = kind
+        self.group = group
         self.state = state
         self.mode = mode
         self.modeLabel = modeLabel

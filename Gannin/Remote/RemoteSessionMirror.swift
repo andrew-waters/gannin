@@ -40,6 +40,7 @@ struct RemoteSessionMirror {
             reference: kind.reference ?? session.shortReference,
             title: String(kind.title.prefix(Self.maxTitle)),
             kind: kind.name,
+            group: Self.group(session, in: store),
             state: state,
             mode: Self.mode(mode),
             modeLabel: mode?.label ?? "Unknown",
@@ -53,6 +54,14 @@ struct RemoteSessionMirror {
                 .map(Self.pullRequest),
             review: reviewSummary(session)
         )
+    }
+
+    /// The section the Mac's session grid puts it in: a review's helper with its review, and a
+    /// review whose latest result is posted under Awaiting author.
+    static func group(_ session: CodeSession, in store: SessionStore) -> RemoteSessionGroup {
+        guard store.isReviewTab(session.id) else { return .work }
+        let owner = store.sessions[store.tabOwner(session.id)] ?? session
+        return store.awaitsAuthor(owner) ? .awaitingAuthor : .review
     }
 
     static func pullRequest(_ pr: SessionPullRequest) -> RemotePullRequest {

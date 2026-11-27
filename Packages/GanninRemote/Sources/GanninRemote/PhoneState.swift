@@ -48,6 +48,15 @@ public struct RemoteSessionsState: Sendable, Equatable {
             .map(\.element)
     }
 
+    /// `ordered`, split into Work, Reviews and Awaiting author in that order, leaving out an empty group.
+    public var grouped: [(group: RemoteSessionGroup, sessions: [RemoteSession])] {
+        let ordered = ordered
+        return RemoteSessionGroup.allCases.compactMap { group in
+            let members = ordered.filter { $0.group == group }
+            return members.isEmpty ? nil : (group, members)
+        }
+    }
+
     private static func rank(_ state: RemoteSessionState) -> Int {
         switch state {
         case .needsYou: 0

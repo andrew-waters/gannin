@@ -59,13 +59,31 @@ struct SessionList: View {
         } else if client.state.hasSnapshot, client.state.sessions.isEmpty {
             ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Sessions on this Mac appear here."))
         }
-        ForEach(client.state.ordered) { session in
-            if link {
-                // By value, so the open session is part of the path `MacsView` keeps across layouts.
-                NavigationLink(value: PhoneRoute.session(session.id)) { SessionRow(session: session) }
-            } else {
-                SessionRow(session: session).tag(session.id)
+        let groups = client.state.grouped
+        ForEach(groups, id: \.group) { group in
+            Section {
+                ForEach(group.sessions) { session in
+                    if link {
+                        // By value, so the open session is part of the path `MacsView` keeps across layouts.
+                        NavigationLink(value: PhoneRoute.session(session.id)) { SessionRow(session: session) }
+                    } else {
+                        SessionRow(session: session).tag(session.id)
+                    }
+                }
+            } header: {
+                // As on the Mac's session grid: headed only once there's more than one kind to tell apart.
+                if groups.count > 1 { Text(group.group.title) }
             }
+        }
+    }
+}
+
+extension RemoteSessionGroup {
+    var title: String {
+        switch self {
+        case .work: "Work"
+        case .review: "Reviews"
+        case .awaitingAuthor: "Awaiting author"
         }
     }
 }
