@@ -30,6 +30,21 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.hasSnapshot && state.sessions.isEmpty)
 }
 
+@Test func sessionsAreGroupedAsTheMacsGridIs() {
+    var review = make("R", .idle)
+    review.group = .review
+    var posted = make("P", .needsYou)
+    posted.group = .awaitingAuthor
+    var state = RemoteSessionsState()
+    state.apply(.snapshot(sessions: [posted, make("W1", .idle), review, make("W2", .needsYou)]))
+    let grouped = state.grouped
+    #expect(grouped.map(\.group) == [.work, .review, .awaitingAuthor])
+    // Within a group, waiting on you first, as in the whole list.
+    #expect(grouped[0].sessions.map(\.id) == ["W2", "W1"])
+    state.apply(.snapshot(sessions: [make("W1", .idle)]))
+    #expect(state.grouped.map(\.group) == [.work])
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))

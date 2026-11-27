@@ -192,6 +192,11 @@ Pairing (after the real handshake exists):
 - [ ] Revoking while the phone is in the middle of an intent: the result is dropped or refused, never half-applied.
 - [ ] A phone paired to two Macs can switch between them; one offline doesn't affect the other.
 
+Sections:
+- [ ] With work sessions and PR reviews open, the list has Work then Reviews, matching the Mac's session
+  grid; with only one kind, no headers. A review's helper (a workflow step) is under Reviews.
+- [ ] Posting a review's latest result moves it to Awaiting author; a new round (Look Again) brings it back.
+
 Wide screens:
 - [ ] On a Pro Max in landscape (and a foldable opened out, if one is to hand): Macs, sessions and the
   open session show as three columns. Choosing a Mac connects to it; choosing another Mac drops the
