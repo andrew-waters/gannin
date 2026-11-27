@@ -21,6 +21,9 @@ struct MacsView: View {
     @State private var macID: String?
     @State private var sessionID: String?
     @State private var client: RemoteClient?
+    /// The Mac open when the app was last left, reopened at launch; empty for the list of Macs.
+    /// Not the session: it may have ended on the Mac since.
+    @AppStorage("phone.openMac") private var lastMacID = ""
 
     var body: some View {
         Group {
@@ -32,8 +35,14 @@ struct MacsView: View {
         }
         .sheet(isPresented: $adding) { AddMacView() }
         .sheet(item: $addressing) { mac in MacAddressView(mac: mac) }
-        .onAppear { browser.start() }
-        .onChange(of: macID) { _, id in connect(to: id) }
+        .onAppear {
+            browser.start()
+            if macID == nil, macs.mac(id: lastMacID) != nil { macID = lastMacID }
+        }
+        .onChange(of: macID) { _, id in
+            lastMacID = id ?? ""
+            connect(to: id)
+        }
         .onChange(of: macs.macs) { _, list in
             // A Mac removed while open closes with it.
             if let macID, !list.contains(where: { $0.id == macID }) { self.macID = nil }
