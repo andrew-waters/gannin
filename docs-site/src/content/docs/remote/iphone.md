@@ -43,7 +43,7 @@ If a commit is pushed between the preview and your confirmation, or someone comm
 3. On your iPhone, open Gannin Remote, choose Add a Mac, and scan the code. To type it instead, pick your Mac from the list and enter the code.
 4. Gannin on the Mac asks "Pair" followed by the phone's name. Choose Pair only for a phone you just set up yourself. Don't Pair is the default button.
 
-You pair once. After that the phone reconnects by itself whenever it is on the same network. You can pair several Macs with one phone, and several phones with one Mac.
+You pair once. After that the phone reconnects by itself whenever it is on the same network, and the app opens on the Mac you last had open. You can pair several Macs with one phone, and several phones with one Mac.
 
 Each device has its own key, and pairing ties the two together. If you reinstall Gannin Remote, or reset the key Gannin keeps in your Mac's keychain, the pairing is lost and you pair again.
 
