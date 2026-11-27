@@ -57,12 +57,40 @@ public struct RemoteSessionsState: Sendable, Equatable {
         }
     }
 
+    /// `grouped`, keeping only the groups listed under `tab`.
+    public func grouped(in tab: RemoteSessionTab) -> [(group: RemoteSessionGroup, sessions: [RemoteSession])] {
+        grouped.filter { tab.groups.contains($0.group) }
+    }
+
+    /// The tabs with at least one session, in order.
+    public var tabs: [RemoteSessionTab] {
+        RemoteSessionTab.allCases.filter { tab in sessions.contains { tab.groups.contains($0.group) } }
+    }
+
+    /// The sessions under `tab` that are waiting on you.
+    public func needsYou(in tab: RemoteSessionTab) -> [RemoteSession] {
+        needsYou.filter { tab.groups.contains($0.group) }
+    }
+
     private static func rank(_ state: RemoteSessionState) -> Int {
         switch state {
         case .needsYou: 0
         case .working, .starting: 1
         case .idle: 2
         case .exited, .stopped: 3
+        }
+    }
+}
+
+/// The phone's tabs of sessions. Awaiting author is a kind of review, so it shares the Reviews tab.
+public enum RemoteSessionTab: String, CaseIterable, Sendable {
+    case work
+    case reviews
+
+    public var groups: [RemoteSessionGroup] {
+        switch self {
+        case .work: [.work]
+        case .reviews: [.review, .awaitingAuthor]
         }
     }
 }

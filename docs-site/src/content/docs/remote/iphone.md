@@ -9,7 +9,7 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 
 ## What it does
 
-- Lists your Mac's sessions in Work, Reviews and Awaiting author, as the Mac's session grid does, with the ones that need you first in each, and under each session its review or its pull request's state. A review moves to Awaiting author once its latest result is posted.
+- Lists your Mac's sessions in two tabs, Work and Reviews, with the ones that need you first, and under each session its review or its pull request's state. Reviews splits into Reviews and Awaiting author, as the Mac's session grid does: a review moves to Awaiting author once its latest result is posted. Each tab has a badge counting its sessions that need you, so you see one waiting in the other tab. With only one kind of session there are no tabs.
 - Shows the start of Claude's last reply in each session. Tap it to read the whole reply.
 - Shows a permission prompt with the tool and the whole command, so you can read what you are allowing, and the prompt's own choices, such as Yes and Yes, and don't ask again. Deny tells Claude no and waits for what you say next, so the prompt's own No isn't shown again beside it. A command cut short for the phone says so.
 - Answers Claude's questions with their options, or an answer of your own.

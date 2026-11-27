@@ -45,6 +45,23 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.grouped.map(\.group) == [.work])
 }
 
+@Test func reviewsAndAwaitingAuthorShareATab() {
+    var review = make("R1", .needsYou)
+    review.group = .review
+    var posted = make("P1", .idle)
+    posted.group = .awaitingAuthor
+    var state = RemoteSessionsState()
+    state.apply(.snapshot(sessions: [make("W1", .idle), posted, review]))
+    #expect(state.tabs == [.work, .reviews])
+    #expect(state.grouped(in: .work).map(\.group) == [.work])
+    #expect(state.grouped(in: .reviews).map(\.group) == [.review, .awaitingAuthor])
+    #expect(state.needsYou(in: .reviews).map(\.id) == ["R1"])
+    #expect(state.needsYou(in: .work).isEmpty)
+    // A tab with no sessions isn't offered.
+    state.apply(.snapshot(sessions: [posted]))
+    #expect(state.tabs == [.reviews])
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))
