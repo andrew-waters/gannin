@@ -15,6 +15,7 @@ struct RemoteSessionMirror {
     func sessions() -> [RemoteSession] {
         let ordered = store.sessions.values
             .map { (session: $0, mirrored: remoteSession($0), active: lastActive($0)) }
+            .filter { Self.isListed($0.session, state: $0.mirrored.state, in: store) }
             .sorted { lhs, rhs in
                 let (l, r) = (Self.rank(lhs.mirrored.state), Self.rank(rhs.mirrored.state))
                 return l == r ? lhs.active > rhs.active : l < r
@@ -54,6 +55,15 @@ struct RemoteSessionMirror {
                 .map(Self.pullRequest),
             review: reviewSummary(session)
         )
+    }
+
+    /// Whether the phone lists the session. A reviewer a work session started (pair review, or
+    /// Review in its activity) only reports back to that session, so the phone lists it only
+    /// while a prompt of its own waits on you. A PR review's own workflow steps are listed, as
+    /// on the Mac's session grid.
+    static func isListed(_ session: CodeSession, state: RemoteSessionState, in store: SessionStore) -> Bool {
+        guard session.isHelper, session.isReviewer, !store.isReviewTab(session.id) else { return true }
+        return state == .needsYou
     }
 
     /// The section the Mac's session grid puts it in: a review's helper with its review, and a
