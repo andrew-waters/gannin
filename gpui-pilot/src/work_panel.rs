@@ -262,18 +262,16 @@ pub struct WorkPanel {
     /// Feedback ticked to send, by PR and index.
     ticked: Vec<(i64, usize)>,
     auto_feedback: bool,
-    /// The pull request list's filters: a state, a repo, and grouping by repo.
-    pr_state: Option<PrState>,
-    pr_repo: Option<String>,
-    pr_by_repo: bool,
+    /// The pull request list's states to show; none is all.
+    pr_states: Vec<PrState>,
     /// The checklists under open PRs (failing checks, comments) hidden.
     pr_hide_items: bool,
     /// Refresh asked for: the PRs are read on the poll's next tick, and
     /// it shows as Refreshing until they're in.
     pr_refreshing: bool,
-    /// The repo menu open; merged and closed PRs shown (folded under the
+    /// The states menu open; merged and closed PRs shown (folded under the
     /// open ones otherwise); comments opened to their full text.
-    repo_menu: bool,
+    state_menu: bool,
     ended_open: bool,
     expanded: std::collections::HashSet<(i64, usize)>,
     /// Feedback passed to claude already (failing checks and comments, by
@@ -360,12 +358,10 @@ impl WorkPanel {
             picked,
             ticked: Vec::new(),
             auto_feedback: true,
-            pr_state: None,
-            pr_repo: None,
-            pr_by_repo: false,
+            pr_states: Vec::new(),
             pr_hide_items: false,
             pr_refreshing: false,
-            repo_menu: false,
+            state_menu: false,
             ended_open: false,
             expanded: Default::default(),
             feedback_sent: Default::default(),
@@ -1804,12 +1800,10 @@ impl WorkPanel {
             .into_any_element()
     }
 
-    /// The session's pull requests, one compact card each: state and
-    /// title on a line; review, checks and conflicts on the next; then
-    /// what's failing and the feedback to send, when there is any.
-    /// Above the pull requests: their states, with counts, to show one;
-    /// their repos, when there's more than one; and grouping by repo.
+    /// Above the pull requests: one menu of their states with counts, any
+    /// number of them picked (none picked is all); Refresh; Hide comments.
     fn pr_filters(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        const STATES: [(PrState, &str); 4] = [(PrState::Open, "Open"), (PrState::Draft, "Draft"), (PrState::Merged, "Merged"), (PrState::Closed, "Closed")];
         let prs = &self.data.prs;
         let chip = |id: SharedString, label: String, on: bool| {
             div()
@@ -1822,41 +1816,6 @@ impl WorkPanel {
                 .when(on, |d| d.bg(theme.row_selected))
                 .hover(|s| s.bg(theme.row_selected))
                 .child(label)
-        };
-        let mut states = vec![chip("pr-state-all".into(), format!("All {}", prs.len()), self.pr_state.is_none())
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.pr_state = None;
-                cx.notify();
-            }))
-            .into_any_element()];
-        for (state, label) in [(PrState::Open, "Open"), (PrState::Draft, "Draft"), (PrState::Merged, "Merged"), (PrState::Closed, "Closed")] {
-            let n = prs.iter().filter(|p| p.state == state).count();
-            if n == 0 {
-                continue;
-            }
-            let on = self.pr_state == Some(state);
-            states.push(
-                chip(SharedString::from(format!("pr-state-{label}")), format!("{label} {n}"), on)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.pr_state = if on { None } else { Some(state) };
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let mut repos: Vec<String> = prs.iter().map(|p| p.repo.clone()).collect();
-        repos.sort();
-        repos.dedup();
-        // The repos as one menu at the right: which to show, and grouping.
-        let short = |repo: &str| repo.rsplit('/').next().unwrap_or(repo).to_string();
-        let open_menu = self.repo_menu;
-        let by_repo = self.pr_by_repo;
-        let hide_items = self.pr_hide_items;
-        let refreshing = self.pr_refreshing;
-        let any_items = prs.iter().any(|p| p.state == PrState::Open && (!p.failed.is_empty() || !p.feedback.is_empty()));
-        let menu_label = match &self.pr_repo {
-            Some(repo) => format!("{} ▾", short(repo)),
-            None => "All repos ▾".to_string(),
         };
         let item = |id: SharedString, label: String, on: bool| {
             div()
@@ -1873,13 +1832,34 @@ impl WorkPanel {
                 .child(div().w(px(10.)).child(if on { "✓" } else { "" }))
                 .child(label)
         };
+        let picked = self.pr_states.clone();
+        let open_menu = self.state_menu;
+        let label = if picked.is_empty() {
+            format!("All {} ▾", prs.len())
+        } else {
+            let names: Vec<&str> = STATES.iter().filter(|(s, _)| picked.contains(s)).map(|(_, l)| *l).collect();
+            let n = prs.iter().filter(|p| picked.contains(&p.state)).count();
+            format!("{} {n} ▾", names.join(", "))
+        };
+        let hide_items = self.pr_hide_items;
+        let refreshing = self.pr_refreshing;
+        let any_items = prs.iter().any(|p| p.state == PrState::Open && (!p.failed.is_empty() || !p.feedback.is_empty()));
         div()
             .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap_0p5()
-            .children(states)
+            // On mouse down, as the menu's outside click is: both see the
+            // same open state, so a click on this closes it rather than
+            // closing and opening it again.
+            .child(chip("pr-state-menu".into(), label, open_menu || !picked.is_empty()).on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.state_menu = !open_menu;
+                    cx.notify();
+                }),
+            ))
             .child(div().flex_1())
             .child(
                 chip("pr-refresh".into(), if refreshing { "Refreshing".into() } else { "Refresh".into() }, false)
@@ -1897,18 +1877,15 @@ impl WorkPanel {
                     cx.notify();
                 })))
             })
-            .when(repos.len() > 1, |d| {
-                d.child(chip("pr-repo-menu".into(), menu_label, open_menu || self.pr_repo.is_some()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.repo_menu = !open_menu;
-                    cx.notify();
-                })))
-                .when(open_menu, |d| {
-                    // Deferred so it paints over the PR rows that follow it.
-                    d.child(gpui::deferred(
+            .when(open_menu, |d| {
+                // Deferred so it paints over the PR rows that follow it.
+                d.child(
+                    gpui::deferred(
                         div()
+                            .id("pr-state-list")
                             .absolute()
                             .top(px(22.))
-                            .right_0()
+                            .left_0()
                             .min_w(px(170.))
                             .flex()
                             .flex_col()
@@ -1919,28 +1896,31 @@ impl WorkPanel {
                             .bg(theme.popover)
                             .shadow_md()
                             .occlude()
-                            .child(item("pr-repo-any".into(), format!("All repos {}", prs.len()), self.pr_repo.is_none()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.pr_repo = None;
-                                this.repo_menu = false;
+                            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                                this.state_menu = false;
+                                cx.notify();
+                            }))
+                            .child(item("pr-state-all".into(), format!("All {}", prs.len()), picked.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pr_states.clear();
                                 cx.notify();
                             })))
-                            .children(repos.iter().map(|repo| {
-                                let n = prs.iter().filter(|p| &p.repo == repo).count();
-                                let picked = repo.clone();
-                                item(SharedString::from(format!("pr-repo-{repo}")), format!("{} {n}", short(repo)), self.pr_repo.as_ref() == Some(repo)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.pr_repo = Some(picked.clone());
-                                    this.repo_menu = false;
-                                    cx.notify();
-                                }))
-                            }))
                             .child(div().my_1().h(px(1.)).bg(theme.border))
-                            .child(item("pr-by-repo".into(), "Group by repo".into(), by_repo).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.pr_by_repo = !by_repo;
-                                this.repo_menu = false;
-                                cx.notify();
-                            }))),
-                    ).with_priority(1))
-                })
+                            .children(STATES.iter().filter_map(|&(state, name)| {
+                                let n = prs.iter().filter(|p| p.state == state).count();
+                                (n > 0).then(|| {
+                                    item(SharedString::from(format!("pr-state-{name}")), format!("{name} {n}"), picked.contains(&state)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Some(at) = this.pr_states.iter().position(|s| *s == state) {
+                                            this.pr_states.remove(at);
+                                        } else {
+                                            this.pr_states.push(state);
+                                        }
+                                        cx.notify();
+                                    }))
+                                })
+                            })),
+                    )
+                    .with_priority(1),
+                )
             })
     }
 
@@ -1969,20 +1949,17 @@ impl WorkPanel {
         let running = d.state.running();
         let auto = self.auto_feedback;
         let any_open = d.prs.iter().any(|p| p.state == PrState::Open);
-        let shown: Vec<&WorkPr> = d.prs.iter().chain(&d.linked).filter(|p| self.pr_state.is_none_or(|s| p.state == s) && self.pr_repo.as_ref().is_none_or(|r| &p.repo == r)).collect();
+        let shown: Vec<&WorkPr> = d.prs.iter().chain(&d.linked).filter(|p| self.pr_states.is_empty() || self.pr_states.contains(&p.state)).collect();
         let ended = |p: &WorkPr| matches!(p.state, PrState::Merged | PrState::Closed);
         // With no state picked, the ended ones fold under the rest.
-        let folding = self.pr_state.is_none();
+        let folding = self.pr_states.is_empty();
         let mut active: Vec<&WorkPr> = shown.iter().copied().filter(|p| !folding || !ended(p)).collect();
-        let mut done: Vec<&WorkPr> = if folding { shown.iter().copied().filter(|p| ended(p)).collect() } else { Vec::new() };
+        let done: Vec<&WorkPr> = if folding { shown.iter().copied().filter(|p| ended(p)).collect() } else { Vec::new() };
         // What each needs first, from stacked branches and written links.
         let nodes: Vec<crate::pr_deps::Node> = d.prs.iter().chain(&d.linked).map(|p| crate::pr_deps::Node { key: (p.repo.clone(), p.number), base: p.base.clone(), head: p.head.clone(), needs: p.needs.clone() }).collect();
         let deps = crate::pr_deps::graph(&nodes);
         let mut depth: std::collections::HashMap<(String, i64), usize> = Default::default();
-        if self.pr_by_repo {
-            active.sort_by(|a, b| a.repo.cmp(&b.repo));
-            done.sort_by(|a, b| a.repo.cmp(&b.repo));
-        } else if !deps.is_empty() {
+        if !deps.is_empty() {
             // What has to merge first on top, what needs it under it.
             let keys: Vec<crate::pr_deps::Key> = active.iter().map(|p| (p.repo.clone(), p.number)).collect();
             let ordered = crate::pr_deps::order(&keys, &deps);
@@ -1999,15 +1976,10 @@ impl WorkPanel {
             (m, c) => format!("{m} merged, {c} closed"),
         };
         let mut list: Vec<gpui::AnyElement> = Vec::new();
-        let mut last_repo: Option<String> = None;
-        let rows = |prs: Vec<&WorkPr>, list: &mut Vec<gpui::AnyElement>, last_repo: &mut Option<String>, cx: &mut Context<Self>| {
+        let rows = |prs: Vec<&WorkPr>, list: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>| {
             // The last row at each depth, so a row knows the one it hangs under.
             let mut at_depth: Vec<crate::pr_deps::Key> = Vec::new();
             for pr in prs {
-                if self.pr_by_repo && last_repo.as_deref() != Some(pr.repo.as_str()) {
-                    *last_repo = Some(pr.repo.clone());
-                    list.push(div().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string()).into_any_element());
-                }
                 let needs = deps.get(&(pr.repo.clone(), pr.number)).cloned().unwrap_or_default();
                 let d = depth.get(&(pr.repo.clone(), pr.number)).copied().unwrap_or(0);
                 at_depth.truncate(d);
@@ -2018,7 +1990,7 @@ impl WorkPanel {
                 list.push(self.pr_line(pr, &needs, &above, d, running, theme, cx));
             }
         };
-        rows(active, &mut list, &mut last_repo, cx);
+        rows(active, &mut list, cx);
         if !done.is_empty() {
             list.push(
                 div()
@@ -2041,8 +2013,7 @@ impl WorkPanel {
                     .into_any_element(),
             );
             if ended_open {
-                last_repo = None;
-                rows(done, &mut list, &mut last_repo, cx);
+                rows(done, &mut list, cx);
             }
         }
         div()
@@ -2203,7 +2174,7 @@ impl WorkPanel {
             .hover(|s| s.opacity(0.8))
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::OpenPull(opened.clone()))))
             .child(pill)
-            .child(div().flex_none().text_color(theme.secondary).child(if self.pr_by_repo { format!("#{number}") } else { format!("{name}#{number}") }))
+            .child(div().flex_none().text_color(theme.secondary).child(format!("{name}#{number}")))
             .child(div().flex_1().min_w_0().truncate().when(linked, |t| t.text_color(theme.secondary)).child(pr.title.clone()))
             .when(linked, |d| {
                 d.child(
