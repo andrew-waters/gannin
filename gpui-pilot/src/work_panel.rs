@@ -1959,13 +1959,21 @@ impl WorkPanel {
         let mut list: Vec<gpui::AnyElement> = Vec::new();
         let mut last_repo: Option<String> = None;
         let rows = |prs: Vec<&WorkPr>, list: &mut Vec<gpui::AnyElement>, last_repo: &mut Option<String>, cx: &mut Context<Self>| {
+            // The last row at each depth, so a row knows the one it hangs under.
+            let mut at_depth: Vec<crate::pr_deps::Key> = Vec::new();
             for pr in prs {
                 if self.pr_by_repo && last_repo.as_deref() != Some(pr.repo.as_str()) {
                     *last_repo = Some(pr.repo.clone());
                     list.push(div().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string()).into_any_element());
                 }
                 let needs = deps.get(&(pr.repo.clone(), pr.number)).cloned().unwrap_or_default();
-                list.push(self.pr_line(pr, &needs, depth.get(&pr.number).copied().unwrap_or(0), running, theme, cx));
+                let d = depth.get(&pr.number).copied().unwrap_or(0);
+                let above = d.checked_sub(1).and_then(|p| at_depth.get(p)).cloned();
+                at_depth.truncate(d);
+                if at_depth.len() == d {
+                    at_depth.push((pr.repo.clone(), pr.number));
+                }
+                list.push(self.pr_line(pr, &needs, above.as_ref(), d, running, theme, cx));
             }
         };
         rows(active, &mut list, &mut last_repo, cx);
@@ -2065,13 +2073,16 @@ impl WorkPanel {
 
     /// What a PR needs merged first, each in its status's colour: "Needs
     /// mono#1630 · Draft", or "After mono#1630" once merged. Flagged when it
-    /// merged first, or is approved while what it needs isn't.
-    fn needs_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// merged first, or is approved while what it needs isn't. `above` is the
+    /// row it hangs under in the tree: that one gets no chip, as the indent
+    /// already says it, but still counts towards the warning.
+    fn needs_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: Option<&crate::pr_deps::Key>, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if needs.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_row().flex_wrap().items_center().gap_1().text_xs();
         let mut waiting = false;
+        let mut chips = 0;
         for (n, key) in needs.iter().enumerate() {
             let listed = self.data.prs.iter().find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key));
             let short = format!("{}#{}", key.0.rsplit('/').next().unwrap_or(&key.0), key.1);
@@ -2087,6 +2098,10 @@ impl WorkPanel {
                     (format!("Needs {short}"), theme.secondary)
                 }
             };
+            if above.is_some_and(|a| crate::pr_deps::same(a, key)) {
+                continue;
+            }
+            chips += 1;
             let opened = crate::prs::PrItem::stub("", &key.0, key.1, "", &format!("https://github.com/{}/pull/{}", key.0, key.1));
             row = row.child(
                 div()
@@ -2107,10 +2122,13 @@ impl WorkPanel {
             PrState::Open if waiting && pr.review.as_deref() == Some("APPROVED") => Some("Approved, but wait for what it needs"),
             _ => None,
         };
+        if chips == 0 && warning.is_none() {
+            return None;
+        }
         Some(row.when_some(warning, |d, w| d.child(div().text_color(theme.orange()).child(w))).into_any_element())
     }
 
-    fn pr_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], depth: usize, running: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn pr_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: Option<&crate::pr_deps::Key>, depth: usize, running: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let number = pr.number;
         let open = pr.state == PrState::Open;
         // The status as the Pull Requests table words and colours it.
@@ -2227,7 +2245,7 @@ impl WorkPanel {
             }
         }
         let has_items = !items.is_empty();
-        let needs_line = self.needs_line(pr, needs, theme, cx);
+        let needs_line = self.needs_line(pr, needs, above, theme, cx);
         // Under what it needs, joined to it.
         let line = div()
             .flex()
