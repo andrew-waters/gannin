@@ -84,8 +84,8 @@ pub struct SavedState {
     pub sync: SyncPrefs,
 }
 
-/// A window's place on screen, in points.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+/// A window's place on screen, in points from its screen's top left.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct SavedBounds {
     pub x: f32,
     pub y: f32,
@@ -94,6 +94,10 @@ pub struct SavedBounds {
     /// Zoomed to fill the screen (its bounds are where it returns to).
     #[serde(default)]
     pub maximized: bool,
+    /// The screen it's on (its UUID): the place is that screen's, so
+    /// without it a window on a second screen reopens on the main one.
+    #[serde(default)]
+    pub display: Option<String>,
 }
 
 /// A plain Claude Code session: its conversation ID and where it runs.

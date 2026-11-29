@@ -507,7 +507,7 @@ fn main() {
         // Where it was left, unless the command line says otherwise.
         let first_saved = state::SavedState::load();
         let workspace = first.then(|| cx.open_window(
-            shell::window_options_for(first_saved.window, cx),
+            shell::window_options_for(first_saved.window.clone(), cx),
             |window, cx| {
                 let mut saved = first_saved;
                 if org.is_some() {

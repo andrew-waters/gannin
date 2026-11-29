@@ -246,17 +246,30 @@ pub fn window_options(cx: &App) -> gpui::WindowOptions {
     window_options_for(None, cx)
 }
 
-/// A window's options, where it was when `saved` is on a screen still
-/// attached; else centred.
+/// A window's options, where it was when `saved`'s screen is still
+/// attached and the place is on it; else centred on the main screen.
+/// The place is relative to its screen, as GPUI gives and takes it.
 pub fn window_options_for(saved: Option<crate::state::SavedBounds>, cx: &App) -> gpui::WindowOptions {
+    let mut display_id = None;
     let placed = saved.and_then(|b| {
         let bounds = gpui::Bounds::new(gpui::point(px(b.x), px(b.y)), gpui::size(px(b.width.max(480.)), px(b.height.max(320.))));
-        // Its top-left corner (with room to grab the title bar) on a screen.
-        let grab = gpui::point(bounds.origin.x + px(40.), bounds.origin.y + px(10.));
-        cx.displays().iter().any(|d| d.bounds().contains(&grab)).then_some(if b.maximized { gpui::WindowBounds::Maximized(bounds) } else { gpui::WindowBounds::Windowed(bounds) })
+        // Its screen: the one saved, else (saved before screens were) the main one.
+        let display = match &b.display {
+            Some(uuid) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == *uuid))?,
+            None => cx.primary_display()?,
+        };
+        // Its top-left corner (with room to grab the title bar) on that screen.
+        let size = display.bounds().size;
+        let (gx, gy) = (b.x + 40., b.y + 10.);
+        if gx < 0. || gy < 0. || gx > f32::from(size.width) || gy > f32::from(size.height) {
+            return None;
+        }
+        display_id = Some(display.id());
+        Some(if b.maximized { gpui::WindowBounds::Maximized(bounds) } else { gpui::WindowBounds::Windowed(bounds) })
     });
     gpui::WindowOptions {
         window_bounds: Some(placed.unwrap_or_else(|| gpui::WindowBounds::Windowed(gpui::Bounds::centered(None, gpui::size(px(1440.), px(940.)), cx)))),
+        display_id,
         titlebar: Some(gpui::TitlebarOptions { title: Some("Gannin".into()), appears_transparent: true, traffic_light_position: Some(gpui::point(px(14.), px(12.))) }),
         app_id: Some(crate::shell::APP_ID.into()),
         ..Default::default()
@@ -764,7 +777,7 @@ impl Workspace {
                     _ => None,
                 })
                 .collect(),
-            window: self.window_place,
+            window: self.window_place.clone(),
             sync: self.sync.prefs.clone(),
             ci: self.template_ci(cx),
             issues: self.template_issues(cx),
@@ -948,7 +961,7 @@ impl Workspace {
     }
 
     fn build(saved: SavedState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (session_names, window_place): (HashMap<String, String>, _) = (saved.session_names.iter().cloned().collect(), saved.window);
+        let (session_names, window_place): (HashMap<String, String>, _) = (saved.session_names.iter().cloned().collect(), saved.window.clone());
         let sync_prefs = saved.sync.clone();
         let orgs = data::orgs();
         // The saved org, while it still has a cache.
@@ -4059,7 +4072,7 @@ impl Workspace {
     pub fn reopen_windows(cx: &mut App) {
         for slot in crate::state::extra_slots() {
             let saved = SavedState::load_slot(slot);
-            let options = window_options_for(saved.window, cx);
+            let options = window_options_for(saved.window.clone(), cx);
             let _ = cx.open_window(options, move |window, cx| cx.new(|cx| Workspace::new(saved, slot, window, cx)));
         }
     }
@@ -7741,11 +7754,12 @@ fn nav_icon(nav: Nav) -> &'static str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let display = || window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
         self.window_place = match window.window_bounds() {
-            gpui::WindowBounds::Windowed(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: false }),
-            gpui::WindowBounds::Maximized(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: true }),
+            gpui::WindowBounds::Windowed(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: false, display: display() }),
+            gpui::WindowBounds::Maximized(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: true, display: display() }),
             // Full screen comes back as the window it was.
-            gpui::WindowBounds::Fullscreen(_) => self.window_place,
+            gpui::WindowBounds::Fullscreen(_) => self.window_place.clone(),
         };
         self.persist(cx);
         // A closed tab takes its focus with it, and with nothing focused the
