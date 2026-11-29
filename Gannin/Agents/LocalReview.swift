@@ -25,8 +25,10 @@ nonisolated enum LocalReview {
 
         enum Status: String, Codable, Sendable {
             case done
-            /// A command that didn't pass, or a reviewer that gave no list
-            /// of findings (it found nothing, so it doesn't hold the push).
+            /// A command that didn't pass, or a reviewer that didn't answer
+            /// (it couldn't run, timed out or gave no list of findings). Such
+            /// a reviewer has no findings, so it doesn't hold the push, and
+            /// `message` says its review didn't happen.
             case failed
             /// A reviewer with a finding that holds the push.
             case holding
@@ -102,9 +104,11 @@ nonisolated enum LocalReview {
     }
 
     /// Whether a finding holds the push: a blocker or a major, or any when
-    /// the reviewer's step holds on every finding.
+    /// the reviewer's step holds on every finding. A severity is read
+    /// whatever its case, as findings don't all come through
+    /// `findings(in:reviewer:)`, which lowercases it.
     static func holds(_ finding: SessionTranscript.Finding, holdsAll: Bool) -> Bool {
-        holdsAll || blockingSeverities.contains(finding.severity ?? "minor")
+        holdsAll || blockingSeverities.contains((finding.severity ?? "minor").trimmingCharacters(in: .whitespaces).lowercased())
     }
 
     // MARK: A round
@@ -133,16 +137,18 @@ nonisolated enum LocalReview {
 
     /// What a reviewer is asked: to review everything the change has done
     /// since it left `base`, committed or not, without changing anything, and
-    /// to end with the JSON list of findings. `persona` goes first (who the
-    /// reviewer is and its focus; empty when it has none). Findings from
-    /// earlier rounds are passed on to be checked, not raised again.
+    /// to end with the JSON list of findings. `persona` goes first, set off by
+    /// a blank line (who the reviewer is and its focus; empty when it has
+    /// none). Findings from earlier rounds are passed on to be checked, not
+    /// raised again.
     static func reviewPrompt(persona: String, base: String, earlier: [SessionTranscript.Finding]) -> String {
         var earlierText = ""
         if !earlier.isEmpty {
             earlierText = "\n\nEarlier rounds found these; check whether each is now dealt with (fixed, or answered in the commits) and leave those out:\n"
                 + earlier.map { "- [\($0.severity ?? "minor")] \(place($0)) \($0.comment)" }.joined(separator: "\n")
         }
-        return persona + """
+        let intro = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (intro.isEmpty ? "" : intro + "\n\n") + """
             Review the change in this git worktree before it's pushed: everything since it left \(base) (`git diff $(git merge-base HEAD \(base))`), committed or not. Don't change anything. Look for bugs, missed cases, security problems and code that doesn't fit the repo; comment only on what the change touches.\(earlierText)
 
             End your reply with one fenced ```json block: a list of findings, most important first, each {"path": "<file>", "line": <line in the new file>, "severity": "blocker" | "major" | "minor" | "nit", "comment": "<what's wrong and what to do>"}. Give [] when there's nothing.
@@ -150,8 +156,9 @@ nonisolated enum LocalReview {
     }
 
     /// What the session is told after a round: whether the push is clear or
-    /// held, the commands that failed, the findings that hold it and the rest
-    /// as suggestions that need no further round.
+    /// held, the commands that failed, the reviewers that didn't answer (their
+    /// review didn't happen, though they don't hold the push), the findings
+    /// that hold it and the rest as suggestions that need no further round.
     static func message(round: Int, sha: String, verdict: Verdict) -> String {
         let short = String(sha.prefix(7))
         var out = verdict.isClear
@@ -161,6 +168,11 @@ nonisolated enum LocalReview {
             .map { "- `\($0.label)`: \($0.summary)" }
         if !failed.isEmpty {
             out += "\n\nCommands that failed (make them pass):\n" + failed.joined(separator: "\n")
+        }
+        let silent = verdict.results.filter { $0.kind == .reviewer && $0.status == .failed }
+            .map { "- \($0.label): \($0.summary)" }
+        if !silent.isEmpty {
+            out += "\n\nReviewers that didn't answer, so their review didn't happen:\n" + silent.joined(separator: "\n")
         }
         let findings = verdict.results.flatMap { result in
             result.findings.map { (finding: $0, holds: holds($0, holdsAll: result.holdsAll)) }
