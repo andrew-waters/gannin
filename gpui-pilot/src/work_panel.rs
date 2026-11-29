@@ -263,6 +263,8 @@ pub struct WorkPanel {
     pr_state: Option<PrState>,
     pr_repo: Option<String>,
     pr_by_repo: bool,
+    /// The checklists under open PRs (failing checks, comments) hidden.
+    pr_hide_items: bool,
     /// The repo menu open; merged and closed PRs shown (folded under the
     /// open ones otherwise); comments opened to their full text.
     repo_menu: bool,
@@ -355,6 +357,7 @@ impl WorkPanel {
             pr_state: None,
             pr_repo: None,
             pr_by_repo: false,
+            pr_hide_items: false,
             repo_menu: false,
             ended_open: false,
             expanded: Default::default(),
@@ -1829,6 +1832,8 @@ impl WorkPanel {
         let short = |repo: &str| repo.rsplit('/').next().unwrap_or(repo).to_string();
         let open_menu = self.repo_menu;
         let by_repo = self.pr_by_repo;
+        let hide_items = self.pr_hide_items;
+        let any_items = prs.iter().any(|p| p.state == PrState::Open && (!p.failed.is_empty() || !p.feedback.is_empty()));
         let menu_label = match &self.pr_repo {
             Some(repo) => format!("{} ▾", short(repo)),
             None => "All repos ▾".to_string(),
@@ -1856,6 +1861,12 @@ impl WorkPanel {
             .gap_0p5()
             .children(states)
             .child(div().flex_1())
+            .when(any_items || hide_items, |d| {
+                d.child(chip("pr-hide-items".into(), "Hide comments".into(), hide_items).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pr_hide_items = !hide_items;
+                    cx.notify();
+                })))
+            })
             .when(repos.len() > 1, |d| {
                 d.child(chip("pr-repo-menu".into(), menu_label, open_menu || self.pr_repo.is_some()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.repo_menu = !open_menu;
@@ -1969,12 +1980,12 @@ impl WorkPanel {
                 }
                 let needs = deps.get(&(pr.repo.clone(), pr.number)).cloned().unwrap_or_default();
                 let d = depth.get(&pr.number).copied().unwrap_or(0);
-                let above = d.checked_sub(1).and_then(|p| at_depth.get(p)).cloned();
                 at_depth.truncate(d);
+                let above = at_depth.clone();
                 if at_depth.len() == d {
                     at_depth.push((pr.repo.clone(), pr.number));
                 }
-                list.push(self.pr_line(pr, &needs, above.as_ref(), d, running, theme, cx));
+                list.push(self.pr_line(pr, &needs, &above, d, running, theme, cx));
             }
         };
         rows(active, &mut list, &mut last_repo, cx);
@@ -2072,17 +2083,27 @@ impl WorkPanel {
         }
     }
 
+    /// Why a PR shouldn't merge yet, or shouldn't have: it merged, or is
+    /// approved, while something it needs is still open. Shown as a warning
+    /// mark on its line, so it counts what the tree's indent already says.
+    fn wait_warning(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key]) -> Option<&'static str> {
+        let waiting = needs.iter().any(|key| self.data.prs.iter().find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key)).is_none_or(|dep| dep.state != PrState::Merged));
+        match pr.state {
+            PrState::Merged if waiting => Some("Merged before what it needs"),
+            PrState::Open if waiting && pr.review.as_deref() == Some("APPROVED") => Some("Approved, but wait for what it needs"),
+            _ => None,
+        }
+    }
+
     /// What a PR needs merged first, each in its status's colour: "Needs
-    /// mono#1630 · Draft", or "After mono#1630" once merged. Flagged when it
-    /// merged first, or is approved while what it needs isn't. `above` is the
-    /// row it hangs under in the tree: that one gets no chip, as the indent
-    /// already says it, but still counts towards the warning.
-    fn needs_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: Option<&crate::pr_deps::Key>, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// mono#1630 · Draft", or "After mono#1630" once merged. `above` is the
+    /// chain of rows it hangs under in the tree: those get no chip, as the
+    /// indent already says it.
+    fn needs_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: &[crate::pr_deps::Key], theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if needs.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_row().flex_wrap().items_center().gap_1().text_xs();
-        let mut waiting = false;
         let mut chips = 0;
         for (n, key) in needs.iter().enumerate() {
             let listed = self.data.prs.iter().find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key));
@@ -2090,16 +2111,12 @@ impl WorkPanel {
             let (text, tint) = match listed {
                 Some(dep) if dep.state == PrState::Merged => (format!("After {short} ✓"), theme.slot(6)),
                 Some(dep) => {
-                    waiting = true;
                     let (status, tint) = Self::pr_status(dep, theme);
                     (format!("Needs {short} · {status}"), tint)
                 }
-                None => {
-                    waiting = true;
-                    (format!("Needs {short}"), theme.secondary)
-                }
+                None => (format!("Needs {short}"), theme.secondary),
             };
-            if above.is_some_and(|a| crate::pr_deps::same(a, key)) {
+            if above.iter().any(|a| crate::pr_deps::same(a, key)) {
                 continue;
             }
             chips += 1;
@@ -2118,18 +2135,10 @@ impl WorkPanel {
                     .child(text),
             );
         }
-        let warning = match pr.state {
-            PrState::Merged if waiting => Some("Merged before what it needs"),
-            PrState::Open if waiting && pr.review.as_deref() == Some("APPROVED") => Some("Approved, but wait for what it needs"),
-            _ => None,
-        };
-        if chips == 0 && warning.is_none() {
-            return None;
-        }
-        Some(row.when_some(warning, |d, w| d.child(div().text_color(theme.orange()).child(w))).into_any_element())
+        (chips > 0).then(|| row.into_any_element())
     }
 
-    fn pr_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: Option<&crate::pr_deps::Key>, depth: usize, running: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn pr_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: &[crate::pr_deps::Key], depth: usize, running: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let number = pr.number;
         let open = pr.state == PrState::Open;
         // The status as the Pull Requests table words and colours it.
@@ -2146,6 +2155,7 @@ impl WorkPanel {
             None
         };
         let name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
+        let warning = self.wait_warning(pr, needs);
         // It opens in its drawer, as a PR does everywhere else; the drawer
         // has Open PR and Open on GitHub.
         let opened = crate::prs::PrItem::stub("", &pr.repo, number, &pr.title, &format!("https://github.com/{}/pull/{number}", pr.repo));
@@ -2163,6 +2173,15 @@ impl WorkPanel {
             .child(pill)
             .child(div().flex_none().text_color(theme.secondary).child(if self.pr_by_repo { format!("#{number}") } else { format!("{name}#{number}") }))
             .child(div().flex_1().min_w_0().truncate().child(pr.title.clone()))
+            .when_some(warning, |d, tip| {
+                d.child(
+                    div()
+                        .id(("work-pr-wait", number as usize))
+                        .flex_none()
+                        .child(gpui::svg().path("icons/warning.svg").size(px(14.)).text_color(theme.orange()))
+                        .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.to_string())).into()),
+                )
+            })
             .when(open && pr.conflicts, |d| d.child(div().flex_none().text_xs().text_color(theme.critical()).child("Conflicts")))
             .when_some(checks, |d, (mark, n, tint)| d.child(div().flex_none().flex().flex_row().gap_0p5().text_xs().text_color(tint).child(mark).child(n.to_string())));
         // What to act on: the failing checks as one line, then each comment.
@@ -2244,6 +2263,9 @@ impl WorkPanel {
                         .into_any_element(),
                 );
             }
+        }
+        if self.pr_hide_items {
+            items.clear();
         }
         let has_items = !items.is_empty();
         let needs_line = self.needs_line(pr, needs, above, theme, cx);
