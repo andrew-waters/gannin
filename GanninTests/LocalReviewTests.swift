@@ -42,6 +42,27 @@ struct LocalReviewTests {
         #expect(!LocalReview.isOwedRound(step, round: 6))
     }
 
+    @Test func aReviewerWithNoRoundsSetGetsAsManyAsPairReview() {
+        let step = AgentStep(id: "r", specialist: "sec")
+        #expect(LocalReview.defaultRounds == PairReview.maxRounds)
+        #expect(LocalReview.rounds(of: step) == 3)
+        #expect((1...3).allSatisfy { LocalReview.isOwedRound(step, round: $0) })
+        #expect(!LocalReview.isOwedRound(step, round: 4))
+        #expect(LocalReview.sittingOut(step, label: "Sec", provider: "Claude Code").summary == "Its 3 rounds are done.")
+        // Set rounds win, within one to five.
+        #expect(LocalReview.rounds(of: AgentStep(id: "r", rounds: 1)) == 1)
+        #expect(LocalReview.rounds(of: AgentStep(id: "r", rounds: 0)) == 1)
+        #expect(LocalReview.rounds(of: AgentStep(id: "r", rounds: 99)) == 5)
+    }
+
+    @Test func aDefaultReviewersMajorHoldsUntilItsLastRound() {
+        let steps = [AgentStep(id: "r", specialist: "sec")]
+        let results = [reviewer("r", [finding("a.swift", 3, "major", "Off by one")])]
+        #expect(!LocalReview.assess(results, steps: steps, round: 1).isClear)
+        #expect(!LocalReview.assess(results, steps: steps, round: 2).isClear)
+        #expect(LocalReview.assess(results, steps: steps, round: 3).isClear)
+    }
+
     @Test func aReviewerSittingOutKeepsItsStepsHoldsAll() {
         #expect(LocalReview.sittingOut(reviewStep(rounds: 1, holds: "all"), label: "Sec", provider: "Claude Code").holdsAll)
         #expect(!LocalReview.sittingOut(reviewStep(rounds: 1, holds: "blocker-major"), label: "Sec", provider: "Claude Code").holdsAll)

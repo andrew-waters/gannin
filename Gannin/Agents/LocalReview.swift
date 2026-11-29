@@ -63,16 +63,29 @@ nonisolated enum LocalReview {
         workflow.stages(running: .local).flatMap(\.steps)
     }
 
+    /// The rounds a local reviewer gets when its step sets none: the same as
+    /// pair review's loop (`PairReview.maxRounds`). `AgentStep.roundCount`
+    /// defaults to one, which is right for a review workflow's passes over a
+    /// diff but would leave a local reviewer unable to hold the push at all:
+    /// a reviewer holds only while it has a round left after the current one.
+    static let defaultRounds = 3
+
+    /// How many rounds a reviewer step gets: its `rounds` (at least one, at
+    /// most `AgentStep.maxRounds`), else `defaultRounds`.
+    static func rounds(of step: AgentStep) -> Int {
+        min(max(step.rounds ?? defaultRounds, 1), AgentStep.maxRounds)
+    }
+
     /// Whether a reviewer step is owed round `round` (counted from 1): it
-    /// runs for its `rounds`, then sits out the later ones. Commands run
-    /// every round.
+    /// runs for its rounds (`rounds(of:)`), then sits out the later ones.
+    /// Commands run every round.
     static func isOwedRound(_ step: AgentStep, round: Int) -> Bool {
-        step.isCommand || round <= step.roundCount
+        step.isCommand || round <= rounds(of: step)
     }
 
     /// What a reviewer that has had all its rounds shows for this one.
     static func sittingOut(_ step: AgentStep, label: String, provider: String) -> StepResult {
-        let rounds = step.roundCount
+        let rounds = LocalReview.rounds(of: step)
         return StepResult(
             stepID: step.id, label: label, kind: .reviewer, provider: provider, status: .done,
             summary: "Its \(rounds) round\(rounds == 1 ? " is" : "s are") done.", holdsAll: step.holds == "all"
@@ -121,7 +134,7 @@ nonisolated enum LocalReview {
     static func assess(_ results: [StepResult], steps: [AgentStep], round: Int) -> Verdict {
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
         let anyHolding = results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
-        let roundsLeft = steps.contains { !$0.isCommand && round < $0.roundCount }
+        let roundsLeft = steps.contains { !$0.isCommand && round < rounds(of: $0) }
         let isClear = commandsPass && (!anyHolding || !roundsLeft)
         var results = results
         if !isClear {
