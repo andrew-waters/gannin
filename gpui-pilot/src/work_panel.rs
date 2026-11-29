@@ -268,6 +268,9 @@ pub struct WorkPanel {
     pr_by_repo: bool,
     /// The checklists under open PRs (failing checks, comments) hidden.
     pr_hide_items: bool,
+    /// Refresh asked for: the PRs are read on the poll's next tick, and
+    /// it shows as Refreshing until they're in.
+    pr_refreshing: bool,
     /// The repo menu open; merged and closed PRs shown (folded under the
     /// open ones otherwise); comments opened to their full text.
     repo_menu: bool,
@@ -361,6 +364,7 @@ impl WorkPanel {
             pr_repo: None,
             pr_by_repo: false,
             pr_hide_items: false,
+            pr_refreshing: false,
             repo_menu: false,
             ended_open: false,
             expanded: Default::default(),
@@ -413,7 +417,12 @@ impl WorkPanel {
             loop {
                 let (folder, id) = (folder.clone(), claude_id.clone());
                 let local = cx.background_executor().spawn(async move { (crate::work_live::worktrees(&folder), crate::work_live::transcript(&id)) }).await;
-                let urls = this.update(cx, |this, _| this.live.as_ref().map(|l| l.launch.pull_requests()).unwrap_or_default()).ok();
+                let Ok((urls, asked)) = this.update(cx, |this, _| (this.live.as_ref().map(|l| l.launch.pull_requests()).unwrap_or_default(), this.pr_refreshing)) else { return };
+                // Asked for now: read them, and the next is a minute after.
+                if asked {
+                    tick = 0;
+                }
+                let urls = Some(urls);
                 let prs = match urls {
                     Some(urls) if !urls.is_empty() && tick % 20 == 0 => Some(
                         cx.background_executor()
@@ -443,6 +452,9 @@ impl WorkPanel {
                         this.data.activity = transcript.activity;
                         this.data.model = transcript.model;
                         this.data.context = transcript.context;
+                        if asked || prs.is_some() {
+                            this.pr_refreshing = false;
+                        }
                         if let Some(Some((prs, linked))) = prs {
                             this.data.linked = linked;
                             // Keep what's been sent, by PR.
@@ -1840,6 +1852,7 @@ impl WorkPanel {
         let open_menu = self.repo_menu;
         let by_repo = self.pr_by_repo;
         let hide_items = self.pr_hide_items;
+        let refreshing = self.pr_refreshing;
         let any_items = prs.iter().any(|p| p.state == PrState::Open && (!p.failed.is_empty() || !p.feedback.is_empty()));
         let menu_label = match &self.pr_repo {
             Some(repo) => format!("{} ▾", short(repo)),
@@ -1868,6 +1881,16 @@ impl WorkPanel {
             .gap_0p5()
             .children(states)
             .child(div().flex_1())
+            .child(
+                chip("pr-refresh".into(), if refreshing { "Refreshing".into() } else { "Refresh".into() }, false)
+                    .when(!refreshing, |c| {
+                        c.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.pr_refreshing = true;
+                            cx.notify();
+                        }))
+                    })
+                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Read the PRs from GitHub now. They're read every minute anyway.".into())).into()),
+            )
             .when(any_items || hide_items, |d| {
                 d.child(chip("pr-hide-items".into(), "Hide comments".into(), hide_items).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.pr_hide_items = !hide_items;

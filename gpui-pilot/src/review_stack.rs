@@ -325,7 +325,7 @@ impl Render for ReviewStackSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_window(window);
         let body: gpui::AnyElement = match &self.stack {
-            None => div().p_4().text_sm().text_color(theme.secondary).child(format!("Finding what {} needs and what needs it…", short(&self.start))).into_any_element(),
+            None => div().p_4().text_sm().text_color(theme.secondary).child(format!("Finding what {} needs and what needs it", short(&self.start))).into_any_element(),
             Some(Err(e)) => div().p_4().text_sm().text_color(theme.critical()).child(e.clone()).into_any_element(),
             Some(Ok(prs)) => {
                 let depth: HashMap<usize, usize> = ordered(prs).into_iter().collect();
