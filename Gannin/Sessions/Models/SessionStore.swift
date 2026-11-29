@@ -118,6 +118,9 @@ struct CodeSession: Codable, Identifiable, Hashable {
     var reviewRun: ReviewRun? = nil
     /// A step of another review's run, on that step's helper.
     var reviewStep: ReviewStepReference? = nil
+    /// Where its workflow's local review stands, once it has held a push
+    /// (`LocalReviewSession.swift`).
+    var localReview: LocalReviewRun? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -187,6 +190,7 @@ extension CodeSession {
         workflow = try? container.decodeIfPresent(SessionWorkflow.self, forKey: .workflow)
         reviewRun = try? container.decodeIfPresent(ReviewRun.self, forKey: .reviewRun)
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
+        localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
     }
 }
 
@@ -522,6 +526,11 @@ final class SessionStore {
     /// The extra pair reviewers turned on for a session's project; set by
     /// the app, from the user's own settings.
     @ObservationIgnored var extraReviewers: (CodeSession) -> [ExtraReviewer] = { _ in [] }
+    /// Rounds of a workflow's local review in progress, by session
+    /// (`LocalReviewSession.swift`).
+    @ObservationIgnored var localRounds: [UUID: LocalRoundInProgress] = [:]
+    /// How a round's scripts run; a test's own.
+    @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
     /// A project's agent workflows: the team's, from its harness's team
     /// data (with what's pending on top), and the user's own; set by the app.
     @ObservationIgnored var agentWorkflows: (String, HarnessConfig) -> WorkflowLibrary = { _, _ in WorkflowLibrary() }
@@ -599,6 +608,8 @@ final class SessionStore {
             sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
                 var session = session
                 _ = session.pairing?.abandonRunningExtras("Gannin quit while it was running.")
+                // Its round died with the app; the next push asks again.
+                if session.localReview?.status == .running { session.localReview?.status = .idle }
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
                     session.branch = Self.branchName(session.issue)
                 }
@@ -993,6 +1004,7 @@ final class SessionStore {
         }
         if let session = sessions[id] {
             cancelRunningExtras(of: session.pairing)
+            cancelLocalReview(session.id)
             cancelRunSteps(of: session)
             deleteSandbox(of: session)
             deleteAttachmentsOnBox((session.attachments ?? []).map(\.name), of: session)
@@ -1096,7 +1108,7 @@ final class SessionStore {
                 localSecrets = (session.org, real.appending(path: "secrets.env"))
             }
             // A sandbox's statusLine can't run the user's own command, which is on the Mac.
-            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: nil).utf8).write(to: directory.appending(path: "settings.json"))
+            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: gatesPushes(session) ? LocalReviewGate.hookCommand(directory: local) : nil).utf8).write(to: directory.appending(path: "settings.json"))
             for (name, text) in session.agent.hookScripts {
                 // Atomic, so a hook never runs a half-written script.
                 try? Data(text.utf8).write(to: directory.appending(path: name), options: .atomic)
@@ -1481,7 +1493,7 @@ final class SessionStore {
     // MARK: Hook state
 
     /// What a session's hooks last wrote, as read from its folder.
-    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, for id: UUID) {
+    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, gateRequest: String? = nil, for id: UUID) {
         if let state = state.flatMap(SessionState.init(rawValue:)) {
             setState(state, for: id)
         }
@@ -1497,6 +1509,9 @@ final class SessionStore {
         }
         if let reviewRequest, !reviewRequest.isEmpty {
             reviewRequestRead(reviewRequest, for: id)
+        }
+        if let gateRequest, !gateRequest.isEmpty {
+            localReviewRequestRead(gateRequest, for: id)
         }
         if let contextWindow, let limit = SessionTranscript.contextLimit(from: contextWindow) {
             contextWindows[id] = limit
@@ -1744,12 +1759,12 @@ final class SessionStore {
             // What it's asking is in the transcript: read it first, so
             // the notification can offer the answers.
             readLocalTranscript(id) { [weak self] in
-                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, for: id)
+                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequest: files.gateRequest, for: id)
             }
             return
         }
         readLocalTranscript(id)
-        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, for: id)
+        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequest: files.gateRequest, for: id)
     }
 
     /// The session's screen changed: look at it once a second at most, so a

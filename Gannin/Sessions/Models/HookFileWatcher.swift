@@ -2,16 +2,18 @@ import Foundation
 
 /// What a local session's hooks last wrote in its folder, each trimmed.
 nonisolated struct HookFiles: Sendable {
-    static let names = ["state", "pr", "changed", "statusline", "review-request", "sandbox"]
+    static let names = ["state", "pr", "changed", "statusline", "review-request", "sandbox", LocalReviewGate.requestFile]
 
     var state, pullRequest, changed, statusLine, reviewRequest, sandbox: String?
+    /// The local review gate's request (`LocalReviewGate`): its lines kept.
+    var gateRequest: String?
 
     static func read(in directory: URL) -> HookFiles {
         func read(_ name: String) -> String? {
             (try? String(contentsOf: directory.appending(path: name), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return HookFiles(state: read("state"), pullRequest: read("pr"), changed: read("changed"), statusLine: read("statusline"),
-                         reviewRequest: read("review-request"), sandbox: read("sandbox"))
+                         reviewRequest: read("review-request"), sandbox: read("sandbox"), gateRequest: read(LocalReviewGate.requestFile))
     }
 }
 

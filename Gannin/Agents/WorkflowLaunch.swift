@@ -12,6 +12,9 @@ struct SessionWorkflow: Codable, Hashable {
     var before: [PreparedStep]?
     /// The steps after the session, run as a review of each PR it opens.
     var after: AgentWorkflow?
+    /// The stages of its local review, which hold its pushes until the work
+    /// is clear (`LocalReview`); nil when its workflow has none.
+    var local: [AgentStage]?
     /// Steps that couldn't run as written, and why.
     var notes: [String]?
 }
@@ -81,9 +84,10 @@ extension SessionStore {
             id: workflow.id, name: workflow.name,
             stages: workflow.stages(running: .pr)
         )
+        let local = workflow.stages(running: .local)
         session.workflow = SessionWorkflow(
             activity: activity.rawValue, id: workflow.id, name: workflow.name,
-            before: before.isEmpty ? nil : before, after: after, notes: notes.isEmpty ? nil : notes
+            before: before.isEmpty ? nil : before, after: after, local: local.isEmpty ? nil : local, notes: notes.isEmpty ? nil : notes
         )
     }
 

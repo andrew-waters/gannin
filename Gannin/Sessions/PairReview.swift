@@ -295,6 +295,12 @@ extension SessionStore {
     /// at its limit or by you, claude is told to carry on instead.
     func reviewRequested(_ id: UUID, note: String, byYou: Bool = false) {
         guard let session = sessions[id], session.canPairReview else { return }
+        // Its workflow's local review checks each commit before it's pushed
+        // instead, so a second agent doesn't review the same work twice.
+        if !byYou, gatesPushes(session) {
+            deliver("This session's workflow checks each commit before it's pushed, so there's no separate pair review. Carry on.", to: id)
+            return
+        }
         guard byYou || pairsReview(id) else {
             deliver("Pair review is off for this session, so no second agent will look at the change. Carry on.", to: id)
             return

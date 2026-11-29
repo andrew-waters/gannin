@@ -9,6 +9,9 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ## [Unreleased]
 
+### Added
+- A workflow's `local` stage checks the work before it leaves your Mac. When a Work on This session runs `git push`, `gh pr create` or `gh pr ready`, Gannin holds it, runs the stage's reviewers (Claude Code or Junie, read only) and commands on that commit, and tells the session what they found. A commit is let through once the commands pass and no blocker or major is open, or when no reviewer has a round left (three rounds if its step sets none). It works for a session on this Mac outside a sandbox, and such a session gets no separate pair review. The editor and panel have no control for it yet
+
 ## [0.0.7] - 2026-12-02
 
 ### Added

@@ -330,16 +330,14 @@ nonisolated struct PassCount: Hashable, Sendable {
     let passes: Int
 
     /// A review whose first stage has no Claude Code step gets Gannin's own
-    /// step there too (its lead runs one), so that pass is counted. In a
-    /// workflow with a session, steps in a `local` stage aren't counted:
-    /// nothing runs them yet (`AgentWorkflow.StageTiming.local`).
+    /// step there too (its lead runs one), so that pass is counted. A reviewer
+    /// in a `local` stage runs for `LocalReview.rounds(of:)`, which is three
+    /// when it sets none, not for `roundCount`.
     static func of(_ workflow: AgentWorkflow, specialists: [String: HarnessSpecialist], defaultModel: String?, activity: WorkflowActivity? = nil) -> [PassCount] {
         var counts: [String: Int] = [:]
         var order: [String] = []
-        let run = workflow.interactiveStep == nil
-            ? workflow.stages
-            : workflow.stages.indices.filter { workflow.timing(ofStageAt: $0) != .local }.map { workflow.stages[$0] }
-        var steps = run.flatMap(\.steps).filter { !$0.isCommand }
+        let local = Set(workflow.stages(running: .local).flatMap(\.steps).map(\.id))
+        var steps = workflow.steps.filter { !$0.isCommand }
         if activity == .review, !workflow.isPlain, let first = workflow.stages.first, !first.steps.filter({ !$0.isCommand }).contains(where: { step in
             let specialist = step.specialist.flatMap { specialists[$0.lowercased()] }
             return ProviderID(name: step.provider ?? specialist?.provider)?.isInteractive ?? (step.provider ?? specialist?.provider == nil)
@@ -352,7 +350,7 @@ nonisolated struct PassCount: Hashable, Sendable {
             let model = (step.model ?? specialist?.model ?? (provider == .claudeCode ? defaultModel : nil)).flatMap { $0.isEmpty ? nil : $0 }
             let label = model.map { "\(provider.title), \($0)" } ?? provider.title
             if counts[label] == nil { order.append(label) }
-            counts[label, default: 0] += step.isInteractive ? 1 : step.roundCount
+            counts[label, default: 0] += step.isInteractive ? 1 : local.contains(step.id) ? LocalReview.rounds(of: step) : step.roundCount
         }
         return order.map { PassCount(label: $0, passes: counts[$0] ?? 0) }
     }
