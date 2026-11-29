@@ -152,7 +152,7 @@ impl ShortcutBar {
         });
         let text = cx.new(|cx| {
             let mut e = editor::Editor::auto_height(3, 10, window, cx);
-            e.set_placeholder_text("What to tell claude", window, cx);
+            e.set_placeholder_text("What to send to the agent", window, cx);
             if let Some(s) = &editing {
                 e.set_text(s.text.clone(), window, cx);
             }
@@ -294,7 +294,7 @@ impl ShortcutBar {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit Team Shortcut" } else { "New Team Shortcut" }))
             .child(field(form.label.clone()))
             .child(field(form.text.clone()))
-            .child(div().text_xs().text_color(theme.secondary).child(format!("Everyone on the team gets it beside Tell claude something. Saving commits {file} to {harness}.")))
+            .child(div().text_xs().text_color(theme.secondary).child(format!("Everyone on the team gets it beside the prompt bar. Saving commits {file} to {harness}.")))
             .when_some(form.error.clone(), |d, e| d.child(div().text_xs().text_color(theme.critical()).child(e)))
             .child(
                 div()

@@ -17,9 +17,6 @@ actions!(marra, [ToggleMarra]);
 /// Remind me's choices: label and minutes (None: when CI passes).
 const REMIND: [(&str, Option<i64>); 7] = [("5m", Some(5)), ("10m", Some(10)), ("15m", Some(15)), ("30m", Some(30)), ("1h", Some(60)), ("Tomorrow", Some(-1)), ("When CI passes", None)];
 
-/// The models offered in the menu; any other goes with /model.
-const MODELS: [(&str, Option<&str>); 4] = [("Claude's default", None), ("Opus", Some("opus")), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
-
 const COMMANDS: [(&str, &str); 16] = [
     ("/waiting", "What needs you now"),
     ("/catch-up", "Sum up the unread threads"),
@@ -1289,7 +1286,8 @@ impl MarraView {
             return None;
         }
         let marra = self.marra.read(cx);
-        let model = marra.saved.model.clone();
+        let active_provider = marra.saved.provider;
+        let model = marra.saved.model_for(active_provider);
         let focus = marra.saved.focus;
         let context = marra.main.context;
         let busy = marra.main.busy();
@@ -1344,9 +1342,27 @@ impl MarraView {
             );
         }
         rows.push(div().mx_2().my_1().h(px(1.)).bg(theme.border).into_any_element());
+        rows.push(div().px_2().pb_0p5().text_xs().text_color(theme.secondary).child("Agent").into_any_element());
+        for provider in crate::agent::Provider::ALL {
+            let on = active_provider == provider;
+            rows.push(
+                Self::menu_row(format!("provider-{}", provider.key()), format!("{}{}", if on { "✓ " } else { "   " }, provider.label()), false, theme)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.marra.update(cx, |m, cx| {
+                            m.set_provider(provider);
+                            cx.notify();
+                        });
+                        this.more_menu = false;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows.push(div().mx_2().my_1().h(px(1.)).bg(theme.border).into_any_element());
         rows.push(div().px_2().pb_0p5().text_xs().text_color(theme.secondary).child("Model").into_any_element());
-        for (i, (label, value)) in MODELS.iter().enumerate() {
-            let value = value.map(str::to_string);
+        let model_options = crate::agent::models_for(active_provider);
+        for (i, (label, value)) in model_options.iter().enumerate() {
+            let value = value.clone();
             let on = model == value || (value.is_none() && model.is_none());
             rows.push(
                 Self::menu_row(format!("model-{i}"), format!("{}{label}", if on { "✓ " } else { "   " }), false, theme)
@@ -1362,7 +1378,7 @@ impl MarraView {
                     .into_any_element(),
             );
         }
-        if let Some(other) = model.filter(|m| !MODELS.iter().any(|(_, v)| *v == Some(m.as_str()))) {
+        if let Some(other) = model.filter(|m| !model_options.iter().any(|(_, v)| v.as_deref() == Some(m.as_str()))) {
             rows.push(div().px_2().py_1().text_sm().text_color(theme.fg).child(format!("✓ {other}")).into_any_element());
         }
         // Its own window kept above other apps, or an ordinary one.
@@ -1386,11 +1402,27 @@ impl MarraView {
         // Summaries of what a session did: off, or the model that writes them.
         let (summaries_off, summary_model) = {
             let saved = &self.marra.read(cx).saved;
-            (saved.summaries_off, saved.summary_model.clone().unwrap_or_else(|| "haiku".into()))
+            let default_summary = match active_provider {
+                crate::agent::Provider::Claude => "haiku",
+                crate::agent::Provider::Agy => "gemini-3.8-flash-high",
+            };
+            (saved.summaries_off, saved.summary_model.clone().unwrap_or_else(|| default_summary.into()))
         };
         rows.push(div().mx_2().my_1().h(px(1.)).bg(theme.border).into_any_element());
         rows.push(div().px_2().pb_0p5().text_xs().text_color(theme.secondary).child("Summaries").into_any_element());
-        let choices: [(&str, Option<&str>); 4] = [("Off", None), ("Haiku", Some("haiku")), ("Sonnet", Some("sonnet")), ("Opus", Some("opus"))];
+        let choices: Vec<(&str, Option<&str>)> = match active_provider {
+            crate::agent::Provider::Claude => vec![("Off", None), ("Haiku", Some("haiku")), ("Sonnet", Some("sonnet")), ("Opus", Some("opus"))],
+            crate::agent::Provider::Agy => vec![
+                ("Off", None),
+                ("Flash 3.8", Some("gemini-3.8-flash-high")),
+                ("Hydrogen Medium", Some("gemini-4-hydrogen-medium")),
+                ("Hydrogen High", Some("gemini-4-hydrogen-high")),
+            ],
+        };
+        let default_summary = match active_provider {
+            crate::agent::Provider::Claude => "haiku",
+            crate::agent::Provider::Agy => "gemini-3.8-flash-high",
+        };
         for (i, (label, value)) in choices.into_iter().enumerate() {
             let on = match value {
                 None => summaries_off,
@@ -1404,7 +1436,7 @@ impl MarraView {
                                 None => m.saved.summaries_off = true,
                                 Some(v) => {
                                     m.saved.summaries_off = false;
-                                    m.saved.summary_model = (v != "haiku").then(|| v.to_string());
+                                    m.saved.summary_model = (v != default_summary).then(|| v.to_string());
                                 }
                             }
                             m.saved.save();

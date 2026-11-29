@@ -127,82 +127,69 @@ impl ReviewResult {
     }
 }
 
-/// Claude's transcript for a session, wherever its project folder is.
+/// The agent's transcript for a session, across Claude Code and `agy`.
 pub(crate) fn transcript_path(claude_id: &str) -> Option<PathBuf> {
-    transcript(claude_id)
+    crate::agent::transcript_path(claude_id)
 }
 
-fn transcript(claude_id: &str) -> Option<PathBuf> {
-    // A session on a server: the copy its mirror keeps in its folder here.
-    let mirrored = crate::launch::sessions_dir().join(claude_id.to_uppercase()).join("transcript.jsonl");
-    if mirrored.exists() {
-        return Some(mirrored);
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let projects = home.join(".claude/projects");
-    std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(format!("{claude_id}.jsonl"))).find(|p| p.exists())
-}
-
-/// The review in claude's last reply: its last ```json block, read
+/// The review in the agent's last reply: its last ```json block, read
 /// leniently so one bad finding never loses the rest.
 pub fn read_result(claude_id: &str) -> Option<ReviewResult> {
-    let text = std::fs::read_to_string(transcript(claude_id)?).ok()?;
+    let path = transcript_path(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
     // The newest reply with a review in it, not just the last reply: told
-    // something after the review ("post the review"), claude answers
+    // something after the review ("post the review"), the agent answers
     // without the block, and the review must still show.
-    text.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|entry| {
-        if entry["type"] != "assistant" || entry["isSidechain"] == true {
+    entries.into_iter().rev().find_map(|entry| {
+        if entry.role != crate::agent::Role::Assistant {
             return None;
         }
-        let blocks = entry["message"]["content"].as_array()?;
-        let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-        let at = entry["timestamp"].as_str().and_then(|t| t.parse().ok());
-        parse(&text.join("\n")).map(|r| ReviewResult { at, ..r })
+        let text: Vec<&str> = entry
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                crate::agent::Block::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        if text.is_empty() {
+            return None;
+        }
+        parse(&text.join("\n")).map(|r| ReviewResult { at: entry.timestamp, ..r })
     })
 }
 
-/// What claude is doing, from the end of its transcript: the tool it last
+/// What the agent is doing, from the end of its transcript: the tool it last
 /// used and on what, or "Writing the review" once it's replying.
 pub fn activity(claude_id: &str) -> Option<String> {
-    let text = std::fs::read_to_string(transcript(claude_id)?).ok()?;
-    // The last turn's entry: a prompt typed after claude's last reply
-    // (Review Again) means it hasn't started on it yet, so the reply before
-    // isn't what it's doing.
-    let entry = text
-        .lines()
+    let path = transcript_path(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
+    let entry = entries
+        .into_iter()
         .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|e| e["isSidechain"] != true && (e["type"] == "assistant" || (e["type"] == "user" && e["isMeta"] != true && is_prompt(e))))?;
-    if entry["type"] == "user" {
+        .find(|e| e.role == crate::agent::Role::Assistant || (e.role == crate::agent::Role::User && e.is_plain_prompt))?;
+    if entry.role == crate::agent::Role::User {
         return Some("Reading your message".into());
     }
-    let block = entry["message"]["content"].as_array()?.last()?.clone();
-    if block["type"] == "text" {
-        return Some("Writing the review".into());
-    }
-    if block["type"] != "tool_use" {
-        return None;
-    }
-    let input = &block["input"];
-    let what = ["description", "file_path", "pattern", "path", "command", "url", "query"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
-    let what: String = what.lines().next().unwrap_or("").chars().take(90).collect();
-    let name = block["name"].as_str().unwrap_or("Working");
-    Some(if what.is_empty() { name.to_string() } else { format!("{name}: {what}") })
-}
-
-/// A message the person sent, not a tool's result coming back.
-fn is_prompt(entry: &Value) -> bool {
-    match &entry["message"]["content"] {
-        Value::String(_) => true,
-        Value::Array(blocks) => blocks.iter().all(|b| b["type"] == "text"),
-        _ => false,
+    match entry.blocks.last()? {
+        crate::agent::Block::Text(_) => Some("Writing the review".into()),
+        crate::agent::Block::ToolUse { name, input, .. } => {
+            let what = crate::agent::tool_detail(name, input)
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(90)
+                .collect::<String>();
+            Some(if what.is_empty() { name.clone() } else { format!("{name}: {what}") })
+        }
+        crate::agent::Block::ToolResult { .. } => None,
     }
 }
 
 pub fn parse(reply: &str) -> Option<ReviewResult> {
-    let start = reply.rfind("```json")? + "```json".len();
-    let end = start + reply[start..].find("```")?;
-    let value: Value = serde_json::from_str(reply[start..end].trim()).ok()?;
+    let value = crate::agent::extract_json_value(reply, |v| v.is_object() && v["summary"].is_string() && v["findings"].is_array())?;
     let summary = value["summary"].as_str()?.to_string();
     let text = |v: &Value| v.as_str().map(str::to_string).filter(|s| !s.is_empty());
     let findings = value["findings"]
@@ -891,5 +878,25 @@ mod tests {
         assert_eq!(commits_after(&commits(&[("x", "2026-10-01T00:00:00Z")]), "x", Some("gone"), &after), 1);
         // No reviewed head known: by date.
         assert_eq!(commits_after(&list, "c", None, &after), 2);
+    }
+
+    #[test]
+    fn parses_fenced_and_unfenced_review_json() {
+        let bare = r#"Here is the review:
+
+    {
+      "headline": "Tidy bump",
+      "summary": "Looks good.",
+      "verdict": "approve",
+      "effort": 2,
+      "findings": []
+    }"#;
+        let r1 = parse(bare).expect("bare/indented JSON should parse");
+        assert_eq!(r1.summary, "Looks good.");
+        assert_eq!(r1.verdict.as_deref(), Some("approve"));
+
+        let untagged = "Done\n```\n{\"summary\":\"Also fine\",\"findings\":[]}\n```";
+        let r2 = parse(untagged).expect("untagged code fence should parse");
+        assert_eq!(r2.summary, "Also fine");
     }
 }

@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -31,12 +31,21 @@ pub fn dir() -> PathBuf {
 /// What's kept between launches.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
-    /// The conversation, once one has started.
+    /// Active CLI provider for Marra.
+    #[serde(default)]
+    pub provider: crate::agent::Provider,
+    /// Legacy Claude conversation ID (kept for backwards compatibility).
     #[serde(default)]
     pub session: Option<String>,
-    /// claude's `--model`; None uses claude's own default.
+    /// Conversation IDs keyed by provider so switching providers never loses either.
+    #[serde(default)]
+    pub sessions: HashMap<crate::agent::Provider, String>,
+    /// Legacy Claude `--model` (kept for backwards compatibility).
     #[serde(default)]
     pub model: Option<String>,
+    /// Selected model keyed by provider.
+    #[serde(default)]
+    pub models: HashMap<crate::agent::Provider, String>,
     /// Tools allowed for good with Allow always: a tool name, or for Bash
     /// `Bash(<program>)`.
     #[serde(default)]
@@ -80,6 +89,42 @@ pub struct Saved {
 impl Saved {
     pub fn load() -> Self {
         std::fs::read(dir().join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn session_for(&self, provider: crate::agent::Provider) -> Option<String> {
+        self.sessions.get(&provider).cloned().or_else(|| (provider == crate::agent::Provider::Claude).then(|| self.session.clone()).flatten())
+    }
+
+    pub fn set_session_for(&mut self, provider: crate::agent::Provider, id: Option<String>) {
+        match id.clone() {
+            Some(v) => {
+                self.sessions.insert(provider, v);
+            }
+            None => {
+                self.sessions.remove(&provider);
+            }
+        }
+        if provider == crate::agent::Provider::Claude {
+            self.session = id;
+        }
+    }
+
+    pub fn model_for(&self, provider: crate::agent::Provider) -> Option<String> {
+        self.models.get(&provider).cloned().or_else(|| (provider == crate::agent::Provider::Claude).then(|| self.model.clone()).flatten())
+    }
+
+    pub fn set_model_for(&mut self, provider: crate::agent::Provider, model: Option<String>) {
+        match model.clone() {
+            Some(v) => {
+                self.models.insert(provider, v);
+            }
+            None => {
+                self.models.remove(&provider);
+            }
+        }
+        if provider == crate::agent::Provider::Claude {
+            self.model = model;
+        }
     }
 
     pub fn save(&self) {
@@ -187,15 +232,26 @@ pub enum Event {
     Exited(String),
 }
 
-/// The running claude and what it has said.
+#[derive(Default)]
+struct AcpState {
+    next_id: u64,
+    session_id: Option<String>,
+    /// Pending `session/request_permission` requests: RPC id -> `(allow_option_id, reject_option_id)`.
+    permissions: HashMap<String, (Option<String>, Option<String>)>,
+    /// JSON-RPC IDs for in-flight `session/prompt` calls.
+    prompt_ids: std::collections::HashSet<u64>,
+}
+
+/// The running agent and what it has said.
 pub struct Engine {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     events: Arc<Mutex<VecDeque<Event>>>,
     /// The process this reader belongs to, so a stale reader's events are dropped.
     generation: Arc<Mutex<u64>>,
+    acp: Arc<Mutex<AcpState>>,
     pub busy: bool,
-    /// Whether a turn is under way (0 or 1): set by a send or claude's
+    /// Whether a turn is under way (0 or 1): set by a send or agent's
     /// output, cleared by a result.
     turns: u32,
     pub profile: Profile,
@@ -203,9 +259,10 @@ pub struct Engine {
     pub mcp: Option<(u16, String)>,
 }
 
-/// How a claude is started: Marra's own, or an errand's worker.
+/// How an agent is started: Marra's own, or an errand's worker.
 #[derive(Clone, Default)]
 pub struct Profile {
+    pub provider: crate::agent::Provider,
     pub cwd: PathBuf,
     pub system: String,
     /// The conversation; a new id is made when None.
@@ -213,20 +270,38 @@ pub struct Profile {
     pub model: Option<String>,
     /// More arguments (an errand's disallowed tools).
     pub extra: Vec<String>,
-    /// Where claude runs: a server (in `cwd` there, over ssh) or this Mac.
+    /// Where the agent runs: a server (in `cwd` there, over ssh) or this Mac.
     pub server: Option<crate::servers::Server>,
 }
 
 impl Profile {
     /// Marra's own, from what's saved.
     pub fn marra(saved: &Saved) -> Self {
-        Self { cwd: dir(), system: system_prompt(), session: saved.session.clone(), model: saved.model.clone(), extra: Vec::new(), server: None }
+        Self {
+            provider: saved.provider,
+            cwd: dir(),
+            system: system_prompt(),
+            session: saved.session_for(saved.provider),
+            model: saved.model_for(saved.provider),
+            extra: Vec::new(),
+            server: None,
+        }
     }
 }
 
 impl Engine {
     pub fn new(profile: Profile) -> Self {
-        Self { child: None, stdin: None, events: Arc::default(), generation: Arc::default(), busy: false, turns: 0, profile, mcp: None }
+        Self {
+            child: None,
+            stdin: None,
+            events: Arc::default(),
+            generation: Arc::default(),
+            acp: Arc::default(),
+            busy: false,
+            turns: 0,
+            profile,
+            mcp: None,
+        }
     }
 
     pub fn running(&mut self) -> bool {
@@ -263,6 +338,13 @@ impl Engine {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        if self.profile.provider == crate::agent::Provider::Agy {
+            return self.start_agy();
+        }
+        self.start_claude()
+    }
+
+    fn start_claude(&mut self) -> Result<(), String> {
         let folder = self.profile.cwd.clone();
         let server = self.profile.server.clone();
         if server.is_none() {
@@ -394,18 +476,210 @@ impl Engine {
         Ok(())
     }
 
+    fn start_agy(&mut self) -> Result<(), String> {
+        let folder = self.profile.cwd.clone();
+        let server = self.profile.server.clone();
+        if server.is_none() {
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        }
+        let mut command = match &server {
+            Some(server) => {
+                let script = format!(
+                    "cd {folder} || exit 1\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on {name}.' >&2; exit 127; }}\nexec agy acp",
+                    folder = crate::launch::quote_path(&folder),
+                    name = server.name(),
+                );
+                let mut command = Command::new("ssh");
+                command.args(server.ssh_args(false)).arg(format!(r#"exec "${{SHELL:-/bin/bash}}" -lc {}"#, shell_quote(&script)));
+                command
+            }
+            None => {
+                let line = "command -v agy >/dev/null 2>&1 || { echo 'Antigravity CLI (agy) is not installed on this Mac.' >&2; exit 127; }; exec agy acp";
+                let mut command = Command::new(crate::paths::shell());
+                command.args(["-l", "-i", "-c", line]).current_dir(&folder);
+                command
+            }
+        };
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("Couldn't start agy acp: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("agy acp stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("agy acp stdout unavailable")?;
+        let mut reader = BufReader::new(stdout);
+
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        if let Some(stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if line.trim().is_empty() || line.contains("can't change option") || line.contains("no job control") {
+                        continue;
+                    }
+                    if let Ok(mut t) = tail.lock() {
+                        t.push_back(line);
+                        if t.len() > 3 {
+                            t.pop_front();
+                        }
+                    }
+                }
+            });
+        }
+
+        let rpc_call = |stdin: &mut ChildStdin, reader: &mut BufReader<std::process::ChildStdout>, id: u64, method: &str, params: Value| -> Result<Value, String> {
+            let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            let mut line = req.to_string();
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("Couldn't reach agy acp: {e}"))?;
+            let mut raw = String::new();
+            loop {
+                raw.clear();
+                let n = reader.read_line(&mut raw).map_err(|e| format!("agy acp closed during {method}: {e}"))?;
+                if n == 0 {
+                    return Err(format!("agy acp exited during {method}"));
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
+                if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                    return Ok(val);
+                }
+            }
+        };
+
+        let init = rpc_call(&mut stdin, &mut reader, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))?;
+        if let Some(err) = init.get("error").filter(|v| !v.is_null()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err["message"].as_str().unwrap_or("agy acp initialize failed").to_string());
+        }
+
+        let mcp_servers = match self.mcp.as_ref().filter(|_| server.is_none()) {
+            Some((port, token)) => json!([{
+                "type": "http",
+                "name": "gannin",
+                "url": format!("http://127.0.0.1:{port}/mcp"),
+                "headers": [{ "name": "Authorization", "value": format!("Bearer {token}") }],
+            }]),
+            None => json!([]),
+        };
+        let meta = if self.profile.system.trim().is_empty() {
+            Value::Null
+        } else {
+            json!({ "antigravity": { "systemPrompt": { "append": self.profile.system } } })
+        };
+
+        let mut next_id = 2u64;
+        let mut session_id: Option<String> = None;
+        if let Some(existing) = self.profile.session.as_ref().filter(|s| !s.trim().is_empty()) {
+            let mut params = json!({ "sessionId": existing, "cwd": folder, "mcpServers": mcp_servers });
+            if !meta.is_null() {
+                params["_meta"] = meta.clone();
+            }
+            let resp = rpc_call(&mut stdin, &mut reader, next_id, "session/load", params)?;
+            next_id += 1;
+            if resp.get("error").is_none() || resp["error"].is_null() {
+                session_id = resp["result"]["sessionId"].as_str().map(str::to_string).or_else(|| Some(existing.clone()));
+            }
+        }
+        if session_id.is_none() {
+            let mut params = json!({ "cwd": folder, "mcpServers": mcp_servers });
+            if !meta.is_null() {
+                params["_meta"] = meta;
+            }
+            let resp = rpc_call(&mut stdin, &mut reader, next_id, "session/new", params)?;
+            next_id += 1;
+            if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err["message"].as_str().unwrap_or("agy acp session/new failed").to_string());
+            }
+            session_id = resp["result"]["sessionId"].as_str().map(str::to_string);
+        }
+        let session_id = session_id.ok_or("agy acp returned no sessionId")?;
+        self.profile.session = Some(session_id.clone());
+
+        if let Some(model) = self.profile.model.as_ref().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+            let _ = rpc_call(&mut stdin, &mut reader, next_id, "session/set_model", json!({ "sessionId": session_id, "modelId": model }));
+            next_id += 1;
+        }
+        if !self.profile.extra.is_empty() {
+            let _ = rpc_call(&mut stdin, &mut reader, next_id, "session/set_mode", json!({ "sessionId": session_id, "modeId": "plan" }));
+            next_id += 1;
+        }
+
+        if let Ok(mut acp) = self.acp.lock() {
+            acp.next_id = next_id;
+            acp.session_id = Some(session_id);
+            acp.permissions.clear();
+            acp.prompt_ids.clear();
+        }
+        self.stdin = Some(stdin);
+
+        let generation = {
+            let mut g = self.generation.lock().map_err(|_| "poisoned")?;
+            *g += 1;
+            *g
+        };
+        let events = self.events.clone();
+        let current = self.generation.clone();
+        let acp = self.acp.clone();
+        std::thread::spawn(move || {
+            let push = |event: Event| {
+                if current.lock().map(|g| *g == generation).unwrap_or(false) {
+                    if let Ok(mut q) = events.lock() {
+                        q.push_back(event);
+                    }
+                }
+            };
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+                for event in parse_acp(&value, &acp) {
+                    push(event);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let tail = stderr_tail.lock().map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            push(Event::Exited(if tail.is_empty() { "agy acp stopped.".into() } else { tail }));
+        });
+        self.child = Some(child);
+        Ok(())
+    }
+
     fn write(&mut self, value: &Value) -> Result<(), String> {
         if !self.running() {
             self.start()?;
         }
-        let stdin = self.stdin.as_mut().ok_or("claude isn't running")?;
+        let stdin = self.stdin.as_mut().ok_or("agent isn't running")?;
         let mut line = value.to_string();
         line.push('\n');
-        stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("Couldn't reach claude: {e}"))
+        stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("Couldn't reach agent: {e}"))
     }
 
     /// Sends a message (or `/compact`) as the user.
     pub fn send(&mut self, text: &str) -> Result<(), String> {
+        if self.profile.provider == crate::agent::Provider::Agy {
+            if !self.running() {
+                self.start()?;
+            }
+            let (id, sid) = {
+                let mut acp = self.acp.lock().map_err(|_| "poisoned")?;
+                let id = acp.next_id;
+                acp.next_id += 1;
+                acp.prompt_ids.insert(id);
+                let sid = acp.session_id.clone().or_else(|| self.profile.session.clone()).ok_or("agy session missing")?;
+                (id, sid)
+            };
+            let value = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": text }]
+                }
+            });
+            self.write(&value)?;
+            self.turns = 1;
+            self.busy = true;
+            return Ok(());
+        }
         let value = json!({ "type": "user", "message": { "role": "user", "content": text } });
         self.write(&value)?;
         self.turns = 1;
@@ -417,7 +691,19 @@ impl Engine {
     pub fn answer(&mut self, request: &str, allow: bool, input: &Value) -> Result<(), String> {
         // The request died with its process; a new one wouldn't know it.
         if !self.running() {
-            return Err("claude has stopped; the request went with it.".into());
+            return Err("The agent has stopped; the request went with it.".into());
+        }
+        if self.profile.provider == crate::agent::Provider::Agy {
+            let rpc_id: Value = request.parse::<u64>().map(Value::from).unwrap_or_else(|_| Value::String(request.to_string()));
+            let option_id = self.acp.lock().ok().and_then(|mut acp| {
+                let (allow_opt, reject_opt) = acp.permissions.remove(request)?;
+                if allow { allow_opt } else { reject_opt }
+            });
+            let result = match option_id {
+                Some(option_id) => json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            };
+            return self.write(&json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result }));
         }
         let response = if allow { json!({ "behavior": "allow", "updatedInput": input }) } else { json!({ "behavior": "deny", "message": "The user declined this. Ask them, or carry on without it." }) };
         self.write(&json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request, "response": response } }))
@@ -426,6 +712,12 @@ impl Engine {
     /// Stops the turn in progress, as Esc does.
     pub fn interrupt(&mut self) {
         if self.running() {
+            if self.profile.provider == crate::agent::Provider::Agy {
+                if let Some(sid) = self.acp.lock().ok().and_then(|acp| acp.session_id.clone()) {
+                    let _ = self.write(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": sid } }));
+                }
+                return;
+            }
             let id = uuid::Uuid::new_v4().to_string();
             let _ = self.write(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }));
         }
@@ -448,7 +740,10 @@ impl Engine {
     /// A new conversation: the process ends and the next message starts afresh.
     pub fn new_conversation(&mut self) {
         self.stop();
-        self.profile.session = Some(uuid::Uuid::new_v4().to_string());
+        self.profile.session = match self.profile.provider {
+            crate::agent::Provider::Claude => Some(uuid::Uuid::new_v4().to_string()),
+            crate::agent::Provider::Agy => None,
+        };
     }
 }
 
@@ -571,7 +866,12 @@ fn record_remote(call: &SummaryCall, server: &crate::servers::Server, trail: &Tr
 /// For a session on a server, claude runs there and the call is kept in the
 /// server's trail, not here. Blocks: call it off the main thread.
 pub fn summarise(prompt: &str, model: Option<&str>, conversation: &str, title: &str, since: Option<String>, trail: &Trail) -> SummaryCall {
-    let model = model.filter(|m| !m.trim().is_empty()).unwrap_or("haiku").to_string();
+    let provider = crate::agent::default_provider();
+    let default_model = match provider {
+        crate::agent::Provider::Claude => "haiku",
+        crate::agent::Provider::Agy => "gemini-3.8-flash-high",
+    };
+    let model = model.filter(|m| !m.trim().is_empty()).unwrap_or(default_model).to_string();
     let started = Instant::now();
     let mut call = SummaryCall {
         at: now(),
@@ -587,21 +887,40 @@ pub fn summarise(prompt: &str, model: Option<&str>, conversation: &str, title: &
         input_tokens: None,
         output_tokens: None,
     };
-    let ran = match &trail.server {
-        Some(server) => run_remote_summary(prompt, &model, server),
-        None => run_summary(prompt, &model),
+    let ran = match provider {
+        crate::agent::Provider::Agy => match &trail.server {
+            Some(server) => run_remote_agy_summary(prompt, &model, server),
+            None => run_agy_summary(prompt, &model),
+        },
+        crate::agent::Provider::Claude => match &trail.server {
+            Some(server) => run_remote_summary(prompt, &model, server),
+            None => run_summary(prompt, &model),
+        },
     };
     match ran {
         Ok(result) => {
-            let text = result["result"].as_str().unwrap_or_default().trim().to_string();
-            call.cost_usd = result["total_cost_usd"].as_f64();
-            let usage = &result["usage"];
-            call.input_tokens = Some(["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[*k].as_u64()).sum()).filter(|n| *n > 0);
-            call.output_tokens = usage["output_tokens"].as_u64();
-            if result["is_error"].as_bool() == Some(true) || text.is_empty() {
-                call.error = Some(format!("{model} couldn't summarise it: {}", if text.is_empty() { "it gave nothing back" } else { &text }));
+            if provider == crate::agent::Provider::Agy {
+                let text = result["response"].as_str().unwrap_or_default().trim().to_string();
+                let usage = &result["usage"];
+                call.input_tokens = Some(["input_tokens", "cache_read_tokens"].iter().filter_map(|k| usage[*k].as_u64()).sum()).filter(|n| *n > 0);
+                call.output_tokens = usage["output_tokens"].as_u64();
+                if result["status"].as_str() == Some("ERROR") || text.is_empty() {
+                    let err_msg = result["error"].as_str().unwrap_or("it gave nothing back");
+                    call.error = Some(format!("{model} couldn't summarise it: {err_msg}"));
+                } else {
+                    call.output = Some(text);
+                }
             } else {
-                call.output = Some(text);
+                let text = result["result"].as_str().unwrap_or_default().trim().to_string();
+                call.cost_usd = result["total_cost_usd"].as_f64();
+                let usage = &result["usage"];
+                call.input_tokens = Some(["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[*k].as_u64()).sum()).filter(|n| *n > 0);
+                call.output_tokens = usage["output_tokens"].as_u64();
+                if result["is_error"].as_bool() == Some(true) || text.is_empty() {
+                    call.error = Some(format!("{model} couldn't summarise it: {}", if text.is_empty() { "it gave nothing back" } else { &text }));
+                } else {
+                    call.output = Some(text);
+                }
             }
         }
         Err(error) => call.error = Some(format!("{model} couldn't summarise it: {error}")),
@@ -609,6 +928,46 @@ pub fn summarise(prompt: &str, model: Option<&str>, conversation: &str, title: &
     call.ms = started.elapsed().as_millis() as u64;
     record_summary(&call, trail);
     call
+}
+
+fn run_agy_summary(prompt: &str, model: &str) -> Result<Value, String> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(prompt);
+    let flags = ["--output-format", "json", "--mode", "plan", "--model", model];
+    let quoted: Vec<String> = flags.iter().map(|a| shell_quote(a)).collect();
+    let script = format!(
+        "command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on this Mac.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nexec agy {} -p=\"$PROMPT\"\n",
+        quoted.join(" ")
+    );
+    let folder = dir();
+    let _ = std::fs::create_dir_all(&folder);
+    let mut command = Command::new(crate::paths::shell());
+    command.args(["-l", "-i", "-c", "bash -s"]).current_dir(&folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("couldn't start agy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(value) = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v.is_object())) {
+        return Ok(value);
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    Err(error.lines().filter(|l| !l.trim().is_empty() && !l.contains("can't change option") && !l.contains("no job control")).last().unwrap_or("it gave nothing back").to_string())
+}
+
+fn run_remote_agy_summary(prompt: &str, model: &str, server: &crate::servers::Server) -> Result<Value, String> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(prompt);
+    let flags = ["--output-format", "json", "--mode", "plan", "--model", model];
+    let quoted: Vec<String> = flags.iter().map(|a| shell_quote(a)).collect();
+    let script = format!(
+        "command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on {name}.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nagy {args} -p=\"$PROMPT\"\n",
+        name = server.name(),
+        args = quoted.join(" ")
+    );
+    let output = crate::servers::script(server, &script)?;
+    output.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v.is_object())).ok_or_else(|| "it gave nothing back".to_string())
 }
 
 /// `run_summary` on a server: claude there, in a login shell for its PATH,
@@ -663,6 +1022,83 @@ fn shell_quote(s: &str) -> String {
 fn transcript_exists(id: &str) -> bool {
     let projects = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".claude/projects");
     std::fs::read_dir(projects).map(|dirs| dirs.flatten().any(|d| d.path().join(format!("{id}.jsonl")).exists())).unwrap_or(false)
+}
+
+fn parse_acp(value: &Value, acp: &Arc<Mutex<AcpState>>) -> Vec<Event> {
+    let mut out = Vec::new();
+    // JSON-RPC response to an in-flight `session/prompt` ends the turn.
+    if let Some(id) = value.get("id").and_then(|v| v.as_u64()) {
+        let is_prompt = acp.lock().map(|mut s| s.prompt_ids.remove(&id)).unwrap_or(false);
+        if is_prompt && value.get("method").is_none() {
+            let error = value
+                .get("error")
+                .filter(|v| !v.is_null())
+                .map(|e| e["message"].as_str().unwrap_or("The turn failed.").to_string());
+            out.push(Event::Done { error });
+            return out;
+        }
+    }
+    let Some(method) = value["method"].as_str() else { return out };
+    let params = &value["params"];
+    match method {
+        "session/update" => {
+            let update = &params["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    if let Some(text) = update["content"]["text"].as_str().or_else(|| update["content"].as_str()) {
+                        out.push(Event::Delta(text.to_string()));
+                    }
+                }
+                Some("tool_call") => {
+                    let id = update["toolCallId"].as_str().unwrap_or_default().to_string();
+                    let name = update["title"].as_str().or_else(|| update["kind"].as_str()).unwrap_or("tool").to_string();
+                    let input = if !update["rawInput"].is_null() { update["rawInput"].clone() } else { json!({}) };
+                    out.push(Event::Tool { id, name, input });
+                }
+                Some("tool_call_update") => {
+                    let status = update["status"].as_str().unwrap_or("");
+                    if matches!(status, "completed" | "failed") {
+                        let id = update["toolCallId"].as_str().unwrap_or_default().to_string();
+                        out.push(Event::ToolDone { id, failed: status == "failed" });
+                    }
+                }
+                Some("usage_update") => {
+                    let used = update["used"].as_u64().or_else(|| update["inputTokens"].as_u64()).unwrap_or(0);
+                    if used > 0 {
+                        out.push(Event::Context(used));
+                    }
+                }
+                _ => {}
+            }
+        }
+        "session/request_permission" => {
+            let req_id = value.get("id").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }).unwrap_or_default();
+            let tc = &params["toolCall"];
+            let tool = tc["title"].as_str().or_else(|| tc["kind"].as_str()).unwrap_or("tool").to_string();
+            let input = if !tc["rawInput"].is_null() { tc["rawInput"].clone() } else { json!({}) };
+            let mut allow_opt = None;
+            let mut reject_opt = None;
+            for opt in params["options"].as_array().into_iter().flatten() {
+                let kind = opt["kind"].as_str().unwrap_or("");
+                let id = opt["optionId"].as_str().map(str::to_string);
+                if allow_opt.is_none() && matches!(kind, "allow_once" | "allow_always") {
+                    allow_opt = id.clone();
+                }
+                if reject_opt.is_none() && matches!(kind, "reject_once" | "reject_always") {
+                    reject_opt = id;
+                }
+            }
+            if let Ok(mut s) = acp.lock() {
+                s.permissions.insert(req_id.clone(), (allow_opt, reject_opt));
+            }
+            out.push(Event::Ask { request: req_id, tool, input });
+        }
+        _ => {}
+    }
+    out
 }
 
 /// claude's stream-json line, as the events the window wants.
@@ -728,17 +1164,8 @@ pub fn parse(value: &Value) -> Vec<Event> {
 
 /// A tool call in a line: the tool and what it was given.
 pub fn summarize(tool: &str, input: &Value) -> String {
-    let field = |k: &str| input[k].as_str().map(str::to_string);
     let short = |s: String| if s.chars().count() > 140 { format!("{}...", s.chars().take(140).collect::<String>()) } else { s };
-    let detail = match tool {
-        "Bash" => field("command"),
-        "Read" | "Write" | "Edit" | "NotebookEdit" => field("file_path"),
-        "Grep" | "Glob" => field("pattern"),
-        "WebFetch" => field("url"),
-        "WebSearch" => field("query"),
-        "Task" | "Agent" => field("description"),
-        _ => None,
-    };
+    let detail = crate::agent::tool_detail(tool, input);
     let name = tool.strip_prefix("mcp__gannin__").map(|n| n.replace('_', " ")).unwrap_or_else(|| tool.to_string());
     match detail {
         Some(d) => format!("{name}: {}", short(d.lines().next().unwrap_or_default().to_string())),
@@ -753,36 +1180,42 @@ pub fn summarize(tool: &str, input: &Value) -> String {
 /// the program and its subcommand. None for a command that chains,
 /// redirects or substitutes: allowing that for good would allow anything.
 pub fn always_key(tool: &str, input: &Value) -> Option<String> {
-    match tool {
-        "Bash" => {
-            let command = input["command"].as_str()?;
-            if command.contains([';', '&', '|', '>', '<', '`', '$', '\n']) {
-                return None;
-            }
-            let words: Vec<&str> = command.split_whitespace().take(2).collect();
-            let key = match words.as_slice() {
-                [program, sub] if !sub.starts_with('-') => format!("{program} {sub}"),
-                [program, ..] => program.to_string(),
-                [] => return None,
-            };
-            Some(format!("Bash({key})"))
+    if crate::agent::is_bash_tool(tool) {
+        let command = crate::agent::tool_command(input)?;
+        if command.contains([';', '&', '|', '>', '<', '`', '$', '\n']) {
+            return None;
         }
-        _ => Some(tool.to_string()),
+        let words: Vec<&str> = command.split_whitespace().take(2).collect();
+        let key = match words.as_slice() {
+            [program, sub] if !sub.starts_with('-') => format!("{program} {sub}"),
+            [program, ..] => program.to_string(),
+            [] => return None,
+        };
+        return Some(format!("Bash({key})"));
     }
+    Some(tool.to_string())
 }
 
 /// Tools that only read, which never need a card. Gannin's own read tools
 /// count; sending to a session never does.
 pub fn read_only(tool: &str, input: &Value) -> bool {
-    match tool {
-        "Read" | "Grep" | "Glob" | "LS" | "TodoWrite" | "WebSearch" => true,
-        "mcp__gannin__list_sessions" | "mcp__gannin__read_session" | "mcp__gannin__workload" | "mcp__gannin__list_skills" | "mcp__gannin__waiting" | "mcp__gannin__notes" | "mcp__gannin__open_tab" | "mcp__gannin__show" => {
-            // Writing notes is Marra's own file; still read-only for the world.
-            true
-        }
-        "Bash" => input["command"].as_str().is_some_and(read_only_command),
-        _ => false,
+    if crate::agent::is_read_tool(tool) {
+        return true;
     }
+    if crate::agent::is_bash_tool(tool) {
+        return crate::agent::tool_command(input).is_some_and(read_only_command);
+    }
+    matches!(
+        tool,
+        "mcp__gannin__list_sessions"
+            | "mcp__gannin__read_session"
+            | "mcp__gannin__workload"
+            | "mcp__gannin__list_skills"
+            | "mcp__gannin__waiting"
+            | "mcp__gannin__notes"
+            | "mcp__gannin__open_tab"
+            | "mcp__gannin__show"
+    )
 }
 
 /// A shell command that can only read: every command in it (split at
@@ -938,5 +1371,21 @@ mod tests {
             [Event::Ask { request, tool, .. }] => assert_eq!((request.as_str(), tool.as_str()), ("r1", "Write")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn saved_persists_sessions_and_models_per_provider() {
+        let legacy: Saved = serde_json::from_str(r#"{"session":"c-1","model":"opus"}"#).unwrap();
+        assert_eq!(legacy.provider, crate::agent::Provider::Claude);
+        assert_eq!(legacy.session_for(crate::agent::Provider::Claude).as_deref(), Some("c-1"));
+        assert_eq!(legacy.session_for(crate::agent::Provider::Agy), None);
+        assert_eq!(legacy.model_for(crate::agent::Provider::Claude).as_deref(), Some("opus"));
+
+        let mut saved = legacy;
+        saved.set_session_for(crate::agent::Provider::Agy, Some("a-1".into()));
+        saved.set_model_for(crate::agent::Provider::Agy, Some("gemini-4-hydrogen-high".into()));
+        assert_eq!(saved.session_for(crate::agent::Provider::Claude).as_deref(), Some("c-1"));
+        assert_eq!(saved.session_for(crate::agent::Provider::Agy).as_deref(), Some("a-1"));
+        assert_eq!(saved.model_for(crate::agent::Provider::Agy).as_deref(), Some("gemini-4-hydrogen-high"));
     }
 }

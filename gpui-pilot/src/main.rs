@@ -5,6 +5,7 @@
 //! cargo run --release -- [--org NAME] [--days 7|30|90]
 
 mod actions;
+mod agent;
 mod assistant_preview;
 mod auth;
 mod activity;
@@ -104,7 +105,7 @@ mod zed;
 use gpui::{
     actions, App, AppContext, KeyBinding, Menu, MenuItem,
 };
-use shell::{CloseTab, NewAsk, NewWindow, Refresh, ToggleSync, ToggleTabsOnLeft, NewClaudeSession, NewPlan, NewQuickChange, NewTerminal, OpenFolder, OpenSwitcher, ToggleHarness, ToggleSidebar, Workspace};
+use shell::{CloseTab, NewAgentSession, NewAgySession, NewAsk, NewClaudeSession, NewPlan, NewQuickChange, NewTerminal, NewWindow, OpenFolder, OpenSwitcher, Refresh, ToggleHarness, ToggleSidebar, ToggleSync, ToggleTabsOnLeft, UseAgyDefault, UseClaudeDefault, Workspace};
 
 actions!(pilot, [Quit, CloseWindow, Minimize, Zoom, ToggleFullScreen, Hide, HideOthers, ShowAll]);
 
@@ -383,7 +384,7 @@ fn main() {
                 let repo = args.next().unwrap_or_default();
                 let number: i64 = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let issue = schedule::IssueRef { id: String::new(), url: format!("https://github.com/{repo}/issues/{number}"), repo, number, title: String::new() };
-                let r = schedule::scout(&harness, &issue, None);
+                let r = schedule::scout(&harness, &issue, None, None, None);
                 println!("state: {} {}", r.state, r.error.unwrap_or_default());
                 println!("notes: {}", r.notes.lines().take(6).collect::<Vec<_>>().join("\n       "));
                 for d in &r.decisions {
@@ -469,8 +470,14 @@ fn main() {
             Menu {
                 name: "File".into(),
                 items: vec![
+                    MenuItem::action("New Agent Session", NewAgentSession),
                     MenuItem::action("New Claude Code Session", NewClaudeSession),
+                    MenuItem::action("New Antigravity Session", NewAgySession),
                     MenuItem::action("New Terminal", NewTerminal),
+                    MenuItem::separator(),
+                    MenuItem::action("Default Agent: Claude Code", UseClaudeDefault),
+                    MenuItem::action("Default Agent: Antigravity (agy)", UseAgyDefault),
+                    MenuItem::separator(),
                     MenuItem::action("New Ask", NewAsk),
                     MenuItem::action("New Quick Change", NewQuickChange),
                     MenuItem::action("New Plan", NewPlan),
@@ -524,6 +531,7 @@ fn main() {
         // copy, which is one window.
         if !state::beside() {
             Workspace::reopen_windows(cx);
+            Workspace::start_app_scheduler(cx);
             // Marra watches from the start, so what needs you notifies before
             // its window is first opened; claude itself waits for a message.
             marra_model::Marra::get(cx);
@@ -555,7 +563,7 @@ fn main() {
 fn marra_check(model: Option<String>, prompt: Option<String>) {
     let Some((port, token, calls)) = marra_mcp::serve() else { return println!("couldn't listen") };
     let folder = std::env::temp_dir().join("gannin-marra-check");
-    let profile = marra::Profile { cwd: folder, system: marra::system_prompt(), session: None, model, extra: Vec::new(), server: None };
+    let profile = marra::Profile { provider: crate::agent::default_provider(), cwd: folder, system: marra::system_prompt(), session: None, model, extra: Vec::new(), server: None };
     let mut engine = marra::Engine::new(profile);
     engine.mcp = Some((port, token));
     let prompt = prompt.unwrap_or_else(|| "Use the gannin list_sessions tool, then tell me in one sentence what it said.".into());

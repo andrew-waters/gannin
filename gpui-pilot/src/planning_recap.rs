@@ -88,6 +88,7 @@ pub struct Context<'a> {
     /// Where the screens' images are.
     pub folder: &'a Path,
     pub panel: &'a WeakEntity<PlanningPanel>,
+    pub agent: &'a str,
 }
 
 /// One slide's content.
@@ -186,7 +187,7 @@ pub fn slide(slide: Slide, ctx: &Context, theme: &Theme) -> gpui::AnyElement {
         Slide::Attention => {
             let mut rows: Vec<gpui::AnyElement> = Vec::new();
             for a in &r.attention {
-                rows.push(flag("Claude", a.clone(), theme.orange(), theme).into_any_element());
+                rows.push(flag(ctx.agent, a.clone(), theme.orange(), theme).into_any_element());
             }
             if let Some(review) = ctx.review.filter(|r| r.done()) {
                 for f in &review.findings {

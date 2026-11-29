@@ -192,28 +192,51 @@ pub fn move_to(launch: &Launch, server: &Server, progress: &dyn Fn(String)) -> R
     progress("Copying the session's files".into());
     copy_files(server, &folder, &others, &quote_path(&folder)).map_err(|e| format!("Couldn't copy the session's files: {e}"))?;
 
-    // Claude's conversation, into the project folder Claude Code keeps for
-    // the harness's path there (every character but letters and digits as -).
-    if let Some(transcript) = crate::review::transcript_path(&launch.claude_id()) {
-        progress("Copying Claude's conversation".into());
-        let project = transcript.parent().ok_or("transcript")?.to_path_buf();
-        let id = launch.claude_id();
-        let mut files = vec![format!("{id}.jsonl")];
-        if project.join(&id).is_dir() {
-            files.push(id.clone());
+    // Agent conversation: Claude Code project JSONL, or Antigravity brain folder.
+    let dir = launch.dir();
+    match launch.provider {
+        crate::agent::Provider::Claude => {
+            if let Some(transcript) = crate::review::transcript_path(&launch.claude_id()) {
+                progress("Copying Claude's conversation".into());
+                let project = transcript.parent().ok_or("transcript")?.to_path_buf();
+                let id = launch.claude_id();
+                let mut files = vec![format!("{id}.jsonl")];
+                if project.join(&id).is_dir() {
+                    files.push(id.clone());
+                }
+                let into = remote(server, &format!("p={harness}\nprintf '%s' \"$HOME/.claude/projects/$(printf '%s' \"$p\" | sed 's/[^A-Za-z0-9]/-/g')\"\n"))
+                    .map_err(|e| format!("Couldn't find Claude's folder there: {e}"))?;
+                let into = into.trim();
+                if into.is_empty() {
+                    return Err("Couldn't find Claude's folder there.".into());
+                }
+                copy_files(server, &project, &files, &quote(into)).map_err(|e| format!("Couldn't copy the conversation: {e}"))?;
+            }
         }
-        let into = remote(server, &format!("p={harness}\nprintf '%s' \"$HOME/.claude/projects/$(printf '%s' \"$p\" | sed 's/[^A-Za-z0-9]/-/g')\"\n"))
-            .map_err(|e| format!("Couldn't find Claude's folder there: {e}"))?;
-        let into = into.trim();
-        if into.is_empty() {
-            return Err("Couldn't find Claude's folder there.".into());
+        crate::agent::Provider::Agy => {
+            let aid = launch.claude_id();
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let brain_root = home.join(".gemini/antigravity-cli/brain");
+                if brain_root.join(&aid).is_dir() {
+                    progress("Copying Antigravity's conversation".into());
+                    let into = remote(server, "printf '%s' \"$HOME/.gemini/antigravity-cli/brain\"\n")
+                        .map_err(|e| format!("Couldn't find Antigravity's folder there: {e}"))?;
+                    let into = into.trim();
+                    if !into.is_empty() {
+                        copy_files(server, &brain_root, &[aid.clone()], &quote(into)).map_err(|e| format!("Couldn't copy the conversation: {e}"))?;
+                    }
+                }
+            }
+            if dir.join("agent_id").exists() {
+                let remote_dir = quote_path(&dir);
+                remote(server, &format!("mkdir -p {remote_dir} && printf '%s' {} > {remote_dir}/agent_id", quote(&aid)))
+                    .map_err(|e| format!("Couldn't save agent_id there: {e}"))?;
+            }
         }
-        copy_files(server, &project, &files, &quote(into)).map_err(|e| format!("Couldn't copy the conversation: {e}"))?;
     }
 
     // Marked started there, so it resumes; the folder itself goes up with
     // every start.
-    let dir = launch.dir();
     if dir.join("started").exists() {
         let remote_dir = quote_path(&dir);
         remote(server, &format!("mkdir -p {remote_dir} && touch {remote_dir}/started")).map_err(|e| format!("Couldn't mark it started there: {e}"))?;

@@ -212,6 +212,8 @@ pub struct ErrandSaved {
     /// The server the harness is on; None for this Mac.
     #[serde(default)]
     pub server: Option<crate::servers::Server>,
+    #[serde(default)]
+    pub provider: crate::agent::Provider,
     pub session: Option<String>,
     pub created: String,
     #[serde(default)]
@@ -285,10 +287,7 @@ fn issue_opening(about: &str) -> String {
 
 /// The reply contract at the end of a worker's text, if it's there.
 pub fn contract(text: &str) -> Option<(String, String, Option<NeedsYou>)> {
-    let start = text.rfind("```json")?;
-    let rest = &text[start + 7..];
-    let end = rest.find("```")?;
-    let value: Value = serde_json::from_str(rest[..end].trim()).ok()?;
+    let value = crate::agent::extract_json_value(text, |v| v.is_object() && v["point"].is_string())?;
     let point = value["point"].as_str()?.trim().to_string();
     let body = value["body"].as_str().unwrap_or_default().trim().to_string();
     let needs = serde_json::from_value::<NeedsYou>(value["needs_you"].clone()).ok().filter(|n| !n.task.trim().is_empty());
@@ -351,6 +350,7 @@ fn live_sessions(cx: &App) -> Vec<SessionInfo> {
             let kind = match (launch.map(|l| l.flow), p.kind) {
                 (Some(flow), _) => flow.label().to_lowercase(),
                 (None, crate::session::Kind::Claude) => "claude".into(),
+                (None, crate::session::Kind::Agy) => "agy".into(),
                 (None, crate::session::Kind::Shell) => "terminal".into(),
             };
             out.push(SessionInfo {
@@ -578,7 +578,15 @@ impl Marra {
         let errands = saved_errands
             .into_iter()
             .map(|s| {
-                let profile = Profile { cwd: s.harness.clone(), system: errand_brief(s.kind), session: s.session.clone(), model: saved.model.clone(), extra: errand_flags(), server: s.server.clone() };
+                let profile = Profile {
+                    provider: s.provider,
+                    cwd: s.harness.clone(),
+                    system: errand_brief(s.kind),
+                    session: s.session.clone(),
+                    model: saved.model_for(s.provider),
+                    extra: errand_flags(),
+                    server: s.server.clone(),
+                };
                 let convo = Convo::new(profile, errand_log(&s.id));
                 Errand { saved: s, convo }
             })
@@ -668,8 +676,9 @@ impl Marra {
             self.finish_errand(&id);
         }
         // The session id a new conversation was given, kept for --resume.
-        if self.main.engine.profile.session != self.saved.session {
-            self.saved.session = self.main.engine.profile.session.clone();
+        let active = self.main.engine.profile.provider;
+        if self.main.engine.profile.session != self.saved.session_for(active) {
+            self.saved.set_session_for(active, self.main.engine.profile.session.clone());
             self.saved.save();
         }
         let calls: Vec<Call> = self.calls.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -928,11 +937,32 @@ impl Marra {
         };
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let title = ask.lines().next().unwrap_or_default().chars().take(60).collect::<String>();
-        let profile = Profile { cwd: harness.clone(), system: errand_brief(kind), session: None, model: self.saved.model.clone(), extra: errand_flags(), server: server.clone() };
+        let provider = self.saved.provider;
+        let profile = Profile {
+            provider,
+            cwd: harness.clone(),
+            system: errand_brief(kind),
+            session: None,
+            model: self.saved.model_for(provider),
+            extra: errand_flags(),
+            server: server.clone(),
+        };
         let mut convo = Convo::new(profile, errand_log(&id));
         let hint = if skills.is_empty() { String::new() } else { format!("\n\nSkills to start with: {}.", skills.join(", ")) };
         convo.send(ask, &format!("{ask}{hint}"));
-        let saved = ErrandSaved { id: id.clone(), kind, title, harness, server, session: convo.engine.profile.session.clone(), created: marra::now(), point: None, needs: None, done: false };
+        let saved = ErrandSaved {
+            id: id.clone(),
+            kind,
+            title,
+            harness,
+            server,
+            provider,
+            session: convo.engine.profile.session.clone(),
+            created: marra::now(),
+            point: None,
+            needs: None,
+            done: false,
+        };
         self.errands.push(Errand { saved, convo });
         self.save_errands();
         Ok(id)
@@ -1514,17 +1544,33 @@ impl Marra {
     }
 
     pub fn set_model(&mut self, model: Option<String>) {
-        self.saved.model = model.clone();
+        let provider = self.saved.provider;
+        self.saved.set_model_for(provider, model.clone());
         self.saved.save();
         self.main.engine.profile.model = model;
-        // The next message starts claude again with it, resuming.
+        // The next message starts the agent again with it, resuming.
         self.main.engine.stop();
+    }
+
+    pub fn set_provider(&mut self, provider: crate::agent::Provider) {
+        if self.saved.provider == provider {
+            return;
+        }
+        self.main.engine.stop();
+        self.saved.provider = provider;
+        self.saved.save();
+        self.main.engine.profile.provider = provider;
+        self.main.engine.profile.session = self.saved.session_for(provider);
+        self.main.engine.profile.model = self.saved.model_for(provider);
+        self.main.asks.clear();
+        self.main.event(&format!("Switched Marra to {}.", provider.label()));
     }
 
     pub fn new_conversation(&mut self) {
         self.main.engine.new_conversation();
         self.main.engine.profile.system = marra::system_prompt();
-        self.saved.session = self.main.engine.profile.session.clone();
+        let provider = self.saved.provider;
+        self.saved.set_session_for(provider, self.main.engine.profile.session.clone());
         self.saved.save();
         self.main.asks.clear();
         self.main.event("New conversation. Your notes are loaded; the earlier one stays above.");

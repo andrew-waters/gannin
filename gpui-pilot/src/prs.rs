@@ -833,8 +833,8 @@ impl EventEmitter<OpenPr> for PrsPage {}
 
 impl EventEmitter<ShowSession> for PrsPage {}
 
-/// Review with Claude for each of these, picked together in the table.
-pub struct ReviewPrs(pub Vec<PrItem>);
+/// Review for each of these, picked together in the table, using the chosen agent.
+pub struct ReviewPrs(pub Vec<PrItem>, pub crate::agent::Provider);
 
 impl EventEmitter<ReviewPrs> for PrsPage {}
 
@@ -871,6 +871,7 @@ pub struct PrsPage {
     /// Rows picked together with Command or Shift, by PR id, and the row a
     /// Shift-click range starts from.
     picked: Vec<String>,
+    review_menu_open: bool,
     anchor: Option<usize>,
     open_menu: Option<Menu>,
     closed_menu: Option<(Menu, Instant)>,
@@ -915,6 +916,7 @@ impl PrsPage {
             resizing: None,
             selected: None,
             picked: Vec::new(),
+            review_menu_open: false,
             anchor: None,
             open_menu: None,
             closed_menu: None,
@@ -2019,12 +2021,103 @@ impl PrsPage {
             })
             .when(!open.is_empty(), |d| {
                 let count = open.len();
+                let default = crate::agent::default_provider();
+                let other = default.other();
+                let menu_open = self.review_menu_open;
+                let primary_label = if count == 1 {
+                    format!("Review with {}", default.short_label())
+                } else {
+                    format!("Review {count} with {}", default.short_label())
+                };
+                let other_label = if count == 1 {
+                    format!("Review with {}", other.label())
+                } else {
+                    format!("Review {count} with {}", other.label())
+                };
+                let open_other = open.clone();
                 d.child(
-                    button("picked-review", if count == 1 { "Review with Claude".into() } else { format!("Review {count} with Claude") }, true).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
-                        cx.emit(ReviewPrs(open.clone()));
-                        page.picked.clear();
-                        cx.notify();
-                    })),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme.selected)
+                        .text_color(theme.on_selected)
+                        .child(
+                            div()
+                                .id("picked-review")
+                                .px_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                    page.review_menu_open = false;
+                                    cx.emit(ReviewPrs(open.clone(), default));
+                                    page.picked.clear();
+                                    cx.notify();
+                                }))
+                                .child(primary_label),
+                        )
+                        .child(
+                            div()
+                                .id("picked-review-more")
+                                .px_1p5()
+                                .py_0p5()
+                                .border_l_1()
+                                .border_color(theme.on_selected.opacity(0.25))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    page.review_menu_open = !page.review_menu_open;
+                                    cx.notify();
+                                }))
+                                .child("▾"),
+                        )
+                        .when(menu_open, |d| {
+                            d.child(
+                                deferred(
+                                    anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(px(8.)).child(
+                                        div()
+                                            .id("picked-review-menu")
+                                            .occlude()
+                                            .on_mouse_down_out(cx.listener(|page, _: &MouseDownEvent, _, cx| {
+                                                page.review_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .mb(px(30.))
+                                            .py_1()
+                                            .min_w(px(190.))
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .rounded_lg()
+                                            .shadow_lg()
+                                            .text_sm()
+                                            .text_color(theme.fg)
+                                            .child(
+                                                div()
+                                                    .id("picked-review-other")
+                                                    .mx_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.row_selected))
+                                                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                        page.review_menu_open = false;
+                                                        cx.emit(ReviewPrs(open_other.clone(), other));
+                                                        page.picked.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(other_label),
+                                            ),
+                                    ),
+                                )
+                                .with_priority(2),
+                            )
+                        }),
                 )
             })
     }

@@ -246,7 +246,7 @@ impl Remotes {
                     .py_1()
                     .text_sm()
                     .text_color(theme.secondary)
-                    .child("Run Claude Code sessions on another machine over ssh: a folder opened there runs its window's sessions there.")
+                    .child("Run coding agent sessions on another machine over ssh: a folder opened there runs its window's sessions there.")
                     .into_any_element(),
             );
         }

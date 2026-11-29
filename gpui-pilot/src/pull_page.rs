@@ -20,15 +20,14 @@ use crate::issues::{pill, related_chip, Related, ShowSession};
 use crate::markdown::markdown;
 use crate::prs::PrItem;
 use chrono::{DateTime, Utc};
-use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, EventEmitter, FontWeight, Hsla, SharedString, Task, Window};
+use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, ClickEvent, Context, EventEmitter, FontWeight, Hsla, MouseDownEvent, SharedString, Task, Window};
 use serde_json::{json, Value};
 
-/// Review with Claude (or Open Review) and Explain, which the workspace
-/// starts as from the drawer.
+/// Review (or Open Review) and Explain, which the workspace starts as from the drawer.
 pub enum PullAction {
-    Review(PrItem),
+    Review(PrItem, crate::agent::Provider),
     /// Review it and the PRs it hangs together with, in order.
-    ReviewStack(PrItem),
+    ReviewStack(PrItem, crate::agent::Provider),
     Explain(PrItem),
     /// Pick up the work session that opened it.
     Resume(PrItem),
@@ -679,6 +678,7 @@ fn sample(repo: &str, number: i64, title: &str) -> PullData {
 pub struct PullPage {
     pr: PrItem,
     org: String,
+    review_menu_open: bool,
     part: Part,
     /// Shared with its parts, which draw from the same fetch.
     data: Option<std::rc::Rc<PullData>>,
@@ -721,7 +721,7 @@ impl PullPage {
     pub fn new(pr: PrItem, org: String, cx: &mut Context<Self>) -> Self {
         let notes = crate::notes::NotesStore::get(cx);
         let _notes = Some(cx.observe(&notes, |_, _, cx| cx.notify()));
-        let mut page = Self { pr, org, part: Part::Whole, data: None, error: None, loading: false, section: Section::Overview, plans: Vec::new(), docs: Default::default(), related: Vec::new(), local: Vec::new(), width: Default::default(), rounds_open: Default::default(), noise_open: Default::default(), parts: Vec::new(), merged: None, commit_view: None, check_view: None, _fetch: None, _notes };
+        let mut page = Self { pr, org, review_menu_open: false, part: Part::Whole, data: None, error: None, loading: false, section: Section::Overview, plans: Vec::new(), docs: Default::default(), related: Vec::new(), local: Vec::new(), width: Default::default(), rounds_open: Default::default(), noise_open: Default::default(), parts: Vec::new(), merged: None, commit_view: None, check_view: None, _fetch: None, _notes };
         page.refresh(cx);
         page
     }
@@ -733,6 +733,7 @@ impl PullPage {
         Self {
             pr,
             org: String::new(),
+            review_menu_open: false,
             part,
             data: Some(std::rc::Rc::new(sample(repo, number, title))),
             error: None,
@@ -767,6 +768,7 @@ impl PullPage {
         let entity = cx.new(|_| Self {
             pr: self.pr.clone(),
             org: self.org.clone(),
+            review_menu_open: false,
             part,
             data: self.data.clone(),
             error: self.error.clone(),
@@ -813,8 +815,8 @@ impl PullPage {
     pub fn set_merged(&mut self, panel: gpui::Entity<crate::review_panel::ReviewPanel>, cx: &mut Context<Self>) {
         cx.subscribe(&panel, |_, _, e: &PullAction, cx| {
             cx.emit(match e {
-                PullAction::Review(pr) => PullAction::Review(pr.clone()),
-                PullAction::ReviewStack(pr) => PullAction::ReviewStack(pr.clone()),
+                PullAction::Review(pr, provider) => PullAction::Review(pr.clone(), *provider),
+                PullAction::ReviewStack(pr, provider) => PullAction::ReviewStack(pr.clone(), *provider),
                 PullAction::Resume(pr) => PullAction::Resume(pr.clone()),
                 PullAction::Explain(pr) => PullAction::Explain(pr.clone()),
             })
@@ -1146,9 +1148,111 @@ impl PullPage {
                     .child(div().flex_1())
                     .when(open, |d| {
                         let stack = review.clone();
-                        d.child(Self::button("pull-review", "Review with Claude", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::Review(review.clone())))))
-                            .child(Self::button("pull-review-stack", "Review Stack", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::ReviewStack(stack.clone())))))
-                            .child(Self::button("pull-explain", "Explain", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::Explain(explain.clone())))))
+                        let default = crate::agent::default_provider();
+                        let other = default.other();
+                        let menu_open = self.review_menu_open;
+                        let review_other = review.clone();
+                        let stack_other = stack.clone();
+                        d.child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.bg)
+                                .text_sm()
+                                .text_color(theme.fg)
+                                .child(
+                                    div()
+                                        .id("pull-review")
+                                        .px_2p5()
+                                        .py_1()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.row_selected))
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.review_menu_open = false;
+                                            cx.emit(PullAction::Review(review.clone(), default));
+                                        }))
+                                        .child(format!("Review with {}", default.short_label())),
+                                )
+                                .child(
+                                    div()
+                                        .id("pull-review-more")
+                                        .px_1p5()
+                                        .py_1()
+                                        .border_l_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.row_selected))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.review_menu_open = !this.review_menu_open;
+                                            cx.notify();
+                                        }))
+                                        .child("▾"),
+                                )
+                                .when(menu_open, |d| {
+                                    d.child(
+                                        deferred(
+                                            anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(
+                                                div()
+                                                    .id("pull-review-menu")
+                                                    .occlude()
+                                                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                        this.review_menu_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .mt(px(30.))
+                                                    .py_1()
+                                                    .min_w(px(210.))
+                                                    .bg(theme.popover)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .rounded_lg()
+                                                    .shadow_lg()
+                                                    .text_sm()
+                                                    .text_color(theme.fg)
+                                                    .child(
+                                                        div()
+                                                            .id("pull-review-other")
+                                                            .mx_1()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.row_selected))
+                                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                                this.review_menu_open = false;
+                                                                cx.emit(PullAction::Review(review_other.clone(), other));
+                                                            }))
+                                                            .child(format!("Review with {}", other.label())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("pull-stack-other")
+                                                            .mx_1()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.row_selected))
+                                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                                this.review_menu_open = false;
+                                                                cx.emit(PullAction::ReviewStack(stack_other.clone(), other));
+                                                            }))
+                                                            .child(format!("Review Stack with {}", other.label())),
+                                                    ),
+                                            ),
+                                        )
+                                        .with_priority(2),
+                                    )
+                                }),
+                        )
+                        .child(Self::button("pull-review-stack", "Review Stack", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::ReviewStack(stack.clone(), default)))))
+                        .child(Self::button("pull-explain", "Explain", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::Explain(explain.clone())))))
                     }),
             )
             .when(!plans.is_empty(), |d| d.child(div().text_xs().text_color(theme.tertiary).child("PLANS AND REQUIREMENTS")).children(plans))

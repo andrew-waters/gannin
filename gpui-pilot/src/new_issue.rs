@@ -428,14 +428,12 @@ struct Draft {
     note: Option<String>,
 }
 
-/// The last fenced ```json block in a reply, else the reply itself as JSON.
+/// The last fenced or bare JSON draft object in a reply.
 fn parse_draft(reply: &str) -> Option<Draft> {
-    let block = reply.rfind("```json").and_then(|start| {
-        let start = start + "```json".len();
-        let end = start + reply[start..].find("```")?;
-        Some(reply[start..end].trim())
-    });
-    serde_json::from_str(block.unwrap_or(reply.trim())).ok()
+    let value = crate::agent::extract_json_value(reply, |v| {
+        v.is_object() && (v["title"].is_string() || v["repo"].is_string() || v["body"].is_string())
+    })?;
+    serde_json::from_value(value).ok()
 }
 
 impl NewIssueForm {
@@ -453,7 +451,8 @@ impl NewIssueForm {
         let title = line("Title", window, cx);
         let ask = cx.new(|cx| {
             let mut editor = editor::Editor::auto_height(2, 8, window, cx);
-            editor.set_placeholder_text("What's it about? A rough line is enough: Claude looks through the code and writes it up.", window, cx);
+            let agent = crate::agent::default_provider().name();
+            editor.set_placeholder_text(&format!("What's it about? A rough line is enough: {agent} looks through the code and writes it up."), window, cx);
             editor
         });
         let body = cx.new(|cx| {
@@ -903,7 +902,7 @@ impl NewIssueForm {
                 .background_executor()
                 .spawn(async move {
                     let dir = harness.map(|h| crate::launch::harness_path(&org, &h)).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
-                    crate::work_flow::ask_claude(&dir, &prompt, None, std::time::Duration::from_secs(10 * 60))
+                    crate::work_flow::ask_agent(crate::agent::default_provider(), &dir, &prompt, None, std::time::Duration::from_secs(10 * 60))
                 })
                 .await;
             this.update_in(cx, |form, window, cx| {
@@ -967,7 +966,7 @@ impl NewIssueForm {
     fn review(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         if self.drafting.is_some() {
-            self.error = Some("Claude is still drafting.".into());
+            self.error = Some(format!("{} is still drafting.", crate::agent::default_provider().name()));
             return cx.notify();
         }
         let title = self.title.read(cx).text(cx).trim().to_string();
@@ -1118,11 +1117,13 @@ impl Render for NewIssueForm {
         let mut claude_column = None;
         let mut claude = div().id("new-issue-claude").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2();
         let mut body = div().id("new-issue-body").flex().flex_col().gap_3();
+        let agent = crate::agent::default_provider();
+        let agent_name = agent.name();
         match self.step {
             Step::Edit => {
-                // Claude: describe it, and it scouts the code and drafts.
+                // Agent: describe it, and it scouts the code and drafts.
                 if self.conversation.is_empty() && self.drafting.is_none() {
-                    claude = claude.child(note("Say what it's about, roughly. Claude reads the code read only (the harness's projects/ clones), works out where it lives and what it touches, and writes the issue up on the right: title, description with acceptance criteria, labels, type and board fields. Revise as often as you like; nothing goes to GitHub until you Review and Create."));
+                    claude = claude.child(note(&format!("Say what it's about, roughly. {agent_name} reads the code read only (the harness's projects/ clones), works out where it lives and what it touches, and writes the issue up on the right: title, description with acceptance criteria, labels, type and board fields. Revise as often as you like; nothing goes to GitHub until you Review and Create.")));
                 }
                 claude = claude.children(self.conversation.iter().map(|(ask, reply)| {
                     div()
@@ -1134,12 +1135,12 @@ impl Render for NewIssueForm {
                 }));
                 let drafting = self.drafting.map(|at| at.elapsed().as_secs());
                 if let Some(seconds) = drafting {
-                    claude = claude.child(note(&format!("Claude is reading the code and writing it up, {}:{:02}", seconds / 60, seconds % 60)));
+                    claude = claude.child(note(&format!("{agent_name} is reading the code and writing it up, {}:{:02}", seconds / 60, seconds % 60)));
                 }
                 let composer = div().flex_none().flex().flex_col().gap_2().child(field(&self.ask)).child(
                     row().items_center().gap_2().child(match drafting {
                         Some(_) => button("new-issue-draft", "Scouting…".into(), false).text_color(theme.secondary),
-                        None => button("new-issue-draft", if self.conversation.is_empty() { "Draft with Claude  ⌥↩".into() } else { "Revise  ⌥↩".into() }, true)
+                        None => button("new-issue-draft", if self.conversation.is_empty() { format!("Draft with {}  ⌥↩", agent.short_label()) } else { "Revise  ⌥↩".into() }, true)
                             .on_click(cx.listener(|form, _: &ClickEvent, window, cx| form.draft(window, cx))),
                     }),
                 );
@@ -1152,7 +1153,7 @@ impl Render for NewIssueForm {
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .child(label("Skills Claude follows"))
+                        .child(label(&format!("Skills {agent_name} follows")))
                         .children(self.skills.iter().enumerate().map(|(i, skill)| {
                             let on = self.picked_skills.contains(&skill.path);
                             let path = skill.path.clone();
@@ -1196,7 +1197,7 @@ impl Render for NewIssueForm {
                         .border_r_1()
                         .border_color(theme.border)
                         .bg(theme.sidebar)
-                        .child(label("Claude"))
+                        .child(label(agent.label()))
                         .child(claude)
                         .children(skills)
                         .child(composer),

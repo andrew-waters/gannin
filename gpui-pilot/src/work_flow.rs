@@ -25,48 +25,96 @@ use std::time::{Duration, Instant};
 
 const READ_ONLY: &str = "Read,Grep,Glob,Bash(git diff:*),Bash(git diff *),Bash(git log:*),Bash(git log *),Bash(git show:*),Bash(git show *),Bash(git status:*),Bash(git status),Bash(git merge-base:*),Bash(git merge-base *),Bash(gh issue view:*),Bash(gh issue view *),Bash(gh pr view:*),Bash(gh pr view *),Bash(ls:*),Bash(ls *)";
 
-/// One headless claude turn: its final reply, or why not.
-pub(crate) fn ask_claude(dir: &Path, prompt: &str, model: Option<&str>, timeout: Duration) -> Result<String, String> {
-    ask_claude_on(None, dir, prompt, model, timeout)
+pub(crate) fn ask_agent(provider: crate::agent::Provider, dir: &Path, prompt: &str, model: Option<&str>, timeout: Duration) -> Result<String, String> {
+    ask_agent_on(provider, None, dir, prompt, model, timeout)
 }
 
-/// `ask_claude` where `dir` is: on this Mac, or on a server over ssh (claude
-/// there, in a login shell for its PATH, the prompt carried in the script).
-pub(crate) fn ask_claude_on(server: Option<&crate::servers::Server>, dir: &Path, prompt: &str, model: Option<&str>, timeout: Duration) -> Result<String, String> {
+/// `ask_agent` where `dir` is: on this Mac, or on a server over ssh (claude
+/// or `agy` there, in a login shell for its PATH, the prompt carried in the script).
+pub(crate) fn ask_agent_on(
+    provider: crate::agent::Provider,
+    server: Option<&crate::servers::Server>,
+    dir: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
     let shell = crate::paths::shell();
-    let mut args = vec!["-p".to_string(), "--output-format".into(), "json".into(), "--allowedTools".into(), READ_ONLY.into(), "--disallowedTools".into(), "Edit,MultiEdit,Write,NotebookEdit".into()];
-    if let Some(model) = model.filter(|m| !m.is_empty() && *m != "Each person's") {
-        args.push("--model".into());
-        args.push(model.into());
-    }
-    let quoted: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
-    let (mut command, input) = match server {
-        Some(server) => {
-            use base64::Engine;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(prompt);
-            let script = format!(
-                "cd {} || exit 1\ncommand -v claude >/dev/null 2>&1 || {{ echo 'Claude Code is not installed on {}.' >&2; exit 127; }}\nprintf %s '{encoded}' | base64 -d | claude {}\n",
-                crate::launch::quote_path(dir),
-                server.name(),
-                quoted.join(" ")
-            );
-            let mut command = Command::new("ssh");
-            command.args(server.ssh_args(false)).arg(r#"exec "${SHELL:-/bin/bash}" -lc 'exec bash -s'"#);
-            (command, script.into_bytes())
-        }
-        None => {
-            let mut command = Command::new(shell);
-            command.args(["-l", "-c", &format!("claude {}", quoted.join(" "))]).current_dir(dir);
-            for (key, _) in std::env::vars() {
-                if key == "CLAUDECODE" || key.starts_with("CLAUDE_CODE_") {
-                    command.env_remove(key);
+    let model = model.filter(|m| !m.is_empty() && *m != "Each person's");
+    let (mut command, input) = match provider {
+        crate::agent::Provider::Claude => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--output-format".into(),
+                "json".into(),
+                "--allowedTools".into(),
+                READ_ONLY.into(),
+                "--disallowedTools".into(),
+                "Edit,MultiEdit,Write,NotebookEdit".into(),
+            ];
+            if let Some(model) = model {
+                args.push("--model".into());
+                args.push(model.into());
+            }
+            let quoted: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+            match server {
+                Some(server) => {
+                    use base64::Engine;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(prompt);
+                    let script = format!(
+                        "cd {} || exit 1\ncommand -v claude >/dev/null 2>&1 || {{ echo 'Claude Code is not installed on {}.' >&2; exit 127; }}\nprintf %s '{encoded}' | base64 -d | claude {}\n",
+                        crate::launch::quote_path(dir),
+                        server.name(),
+                        quoted.join(" ")
+                    );
+                    let mut command = Command::new("ssh");
+                    command.args(server.ssh_args(false)).arg(r#"exec "${SHELL:-/bin/bash}" -lc 'exec bash -s'"#);
+                    (command, script.into_bytes())
+                }
+                None => {
+                    let mut command = Command::new(shell);
+                    command.args(["-l", "-c", &format!("claude {}", quoted.join(" "))]).current_dir(dir);
+                    for (key, _) in std::env::vars() {
+                        if key == "CLAUDECODE" || key.starts_with("CLAUDE_CODE_") {
+                            command.env_remove(key);
+                        }
+                    }
+                    (command, prompt.as_bytes().to_vec())
                 }
             }
-            (command, prompt.as_bytes().to_vec())
+        }
+        crate::agent::Provider::Agy => {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(prompt);
+            // Note: in `agy`, flags like `--output-format` must appear BEFORE `-p="..."`,
+            // because bare `-p` consumes the next token as its prompt.
+            let mut flags = vec!["--output-format".to_string(), "json".into(), "--mode".into(), "plan".into()];
+            if let Some(model) = model {
+                flags.push("--model".into());
+                flags.push(model.into());
+            }
+            let quoted: Vec<String> = flags.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+            let body = format!(
+                "command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nagy {} -p=\"$PROMPT\"\n",
+                quoted.join(" ")
+            );
+            match server {
+                Some(server) => {
+                    let script = format!("cd {} || exit 1\n{body}", crate::launch::quote_path(dir));
+                    let mut command = Command::new("ssh");
+                    command.args(server.ssh_args(false)).arg(r#"exec "${SHELL:-/bin/bash}" -lc 'exec bash -s'"#);
+                    (command, script.into_bytes())
+                }
+                None => {
+                    let mut command = Command::new(shell);
+                    command.args(["-l", "-c", "bash -s"]).current_dir(dir);
+                    (command, body.into_bytes())
+                }
+            }
         }
     };
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("Couldn't start claude: {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("Couldn't start {}: {e}", provider.binary()))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(&input);
@@ -86,12 +134,41 @@ pub(crate) fn ask_claude_on(server: Option<&crate::servers::Server>, dir: &Path,
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_string(&mut out);
     }
-    // A login shell may print first: the answer is the last JSON line.
-    let value: serde_json::Value = out.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(|v| v.is_object())).ok_or_else(|| "Claude didn't answer.".to_string())?;
-    if value["is_error"] == true {
-        return Err(value["result"].as_str().unwrap_or("Claude failed.").to_string());
+    let mut err_out = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut err_out);
     }
-    Ok(value["result"].as_str().unwrap_or("").trim().to_string())
+    // A login shell may print first: the answer is the last JSON line.
+    let value: serde_json::Value = out
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(|v| v.is_object()))
+        .ok_or_else(|| {
+            let tail = err_out.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("");
+            if tail.is_empty() { format!("{} didn't answer.", provider.label()) } else { tail.to_string() }
+        })?;
+    match provider {
+        crate::agent::Provider::Claude => {
+            if value["is_error"] == true {
+                return Err(value["result"].as_str().unwrap_or("Claude failed.").to_string());
+            }
+            Ok(value["result"].as_str().unwrap_or("").trim().to_string())
+        }
+        crate::agent::Provider::Agy => {
+            if value["status"].as_str() == Some("ERROR") {
+                return Err(value["error"].as_str().unwrap_or("Antigravity failed.").to_string());
+            }
+            Ok(value["response"].as_str().unwrap_or("").trim().to_string())
+        }
+    }
+}
+
+fn step_provider(step: &Step, specialists: &[Specialist]) -> crate::agent::Provider {
+    step.provider
+        .as_deref()
+        .or_else(|| specialist(step, specialists).and_then(|s| s.provider.as_deref()))
+        .and_then(crate::agent::Provider::parse)
+        .unwrap_or_else(crate::agent::default_provider)
 }
 
 fn specialist<'a>(step: &Step, specialists: &'a [Specialist]) -> Option<&'a Specialist> {
@@ -134,7 +211,8 @@ pub fn prepare(harness: &Path, brief: &str, workflow: &Workflow, specialists: &[
                     persona(&step, &specialists)
                 );
                 let label = step.label(&specialists);
-                match ask_claude(&harness, &prompt, model(&step, &specialists).as_deref(), Duration::from_secs(15 * 60)) {
+                let provider = step_provider(&step, &specialists);
+                match ask_agent(provider, &harness, &prompt, model(&step, &specialists).as_deref(), Duration::from_secs(15 * 60)) {
                     Ok(notes) => format!("### {label}\n\n{notes}"),
                     Err(error) => format!("### {label}\n\nIt couldn't prepare: {error}"),
                 }
@@ -278,9 +356,7 @@ pub fn read_workflow(session_dir: &Path) -> Option<Workflow> {
 
 /// The fenced JSON list a reviewer ends with; None when there's no list.
 fn findings_in(reply: &str, reviewer: &str) -> Option<Vec<Finding>> {
-    let start = reply.rfind("```json")? + "```json".len();
-    let end = start + reply[start..].find("```")?;
-    let list: Vec<serde_json::Value> = serde_json::from_str(reply[start..end].trim()).ok()?;
+    let list = crate::agent::extract_json_value(reply, |v| v.is_array())?.as_array()?.clone();
     Some(
         list.into_iter()
             .filter_map(|f| {
@@ -370,26 +446,28 @@ pub fn local_round(worktree: &Path, workflow: &Workflow, specialists: &[Speciali
                 if step.provider.as_deref().or(specialist(&step, &specialists).and_then(|s| s.provider.as_deref())) == Some("junie") {
                     return StepResult { label, provider: "Junie".into(), status: "done".into(), summary: "Junie doesn't run here yet.".into(), findings: Vec::new(), holds_all: false };
                 }
+                let provider = step_provider(&step, &specialists);
+                let provider_label = provider.label().to_string();
                 if round > step.round_count() {
-                    return StepResult { label, provider: "Claude Code".into(), status: "done".into(), summary: format!("Its {} rounds are done.", step.round_count()), findings: Vec::new(), holds_all: false };
+                    return StepResult { label, provider: provider_label, status: "done".into(), summary: format!("Its {} rounds are done.", step.round_count()), findings: Vec::new(), holds_all: false };
                 }
                 let prompt = format!(
                     "{}Review the change in this git worktree before it's pushed: everything since it left {base} (`git diff $(git merge-base HEAD {base})`), committed or not. Don't change anything. Look for bugs, missed cases, security problems and code that doesn't fit the repo; comment only on what the change touches.{earlier_text}\n\nEnd your reply with one fenced ```json block: a list of findings, most important first, each {{\"path\": \"<file>\", \"line\": <line in the new file>, \"severity\": \"blocker\" | \"major\" | \"minor\" | \"nit\", \"comment\": \"<what's wrong and what to do>\"}}. Give [] when there's nothing.",
                     persona(&step, &specialists)
                 );
-                match ask_claude_on(server.as_ref(), &worktree, &prompt, model(&step, &specialists).as_deref(), Duration::from_secs(15 * 60)) {
+                match ask_agent_on(provider, server.as_ref(), &worktree, &prompt, model(&step, &specialists).as_deref(), Duration::from_secs(15 * 60)) {
                     Ok(reply) => match findings_in(&reply, &label) {
                         Some(findings) => StepResult {
                             label,
-                            provider: "Claude Code".into(),
+                            provider: provider_label,
                             status: "done".into(),
                             summary: if findings.is_empty() { "Found nothing.".into() } else { format!("{} finding{}.", findings.len(), if findings.len() == 1 { "" } else { "s" }) },
                             findings,
                             holds_all,
                         },
-                        None => StepResult { label, provider: "Claude Code".into(), status: "failed".into(), summary: "Gave no list of findings.".into(), findings: Vec::new(), holds_all },
+                        None => StepResult { label, provider: provider_label, status: "failed".into(), summary: "Gave no list of findings.".into(), findings: Vec::new(), holds_all },
                     },
-                    Err(error) => StepResult { label, provider: "Claude Code".into(), status: "failed".into(), summary: error, findings: Vec::new(), holds_all },
+                    Err(error) => StepResult { label, provider: provider_label, status: "failed".into(), summary: error, findings: Vec::new(), holds_all },
                 }
             })
         })

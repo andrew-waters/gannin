@@ -63,6 +63,8 @@ struct Block {
     status: &'static str,
     paused: bool,
     place: Option<(usize, usize)>,
+    /// Extra tag for review windows (`"All"` or harness repo when unscoped).
+    scope: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,8 @@ struct Picking {
 
 pub struct SchedulePage {
     org: Option<String>,
+    harness: Option<String>,
+    harnesses: Vec<String>,
     schedule: Schedule,
     view: View,
     week: NaiveDate,
@@ -135,7 +139,7 @@ fn status_of(run: &RunState) -> &'static str {
 }
 
 impl SchedulePage {
-    pub fn new(org: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(org: Option<String>, harness: Option<String>, harnesses: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let field = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
@@ -149,7 +153,7 @@ impl SchedulePage {
         let search_field = field("Search issues", window, cx);
         let text_field = cx.new(|cx| {
             let mut e = editor::Editor::auto_height(3, 10, window, cx);
-            e.set_placeholder_text("What claude should do, as you'd ask it", window, cx);
+            e.set_placeholder_text("What the agent should do, as you'd ask it", window, cx);
             e
         });
         let subs = vec![
@@ -214,6 +218,8 @@ impl SchedulePage {
         });
         Self {
             org,
+            harness,
+            harnesses,
             schedule: Schedule::load(),
             view: View::Week,
             week: monday(Local::now().date_naive()),
@@ -233,8 +239,17 @@ impl SchedulePage {
         }
     }
 
-    pub fn set_org(&mut self, org: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_context(&mut self, org: Option<String>, harness: Option<String>, harnesses: Vec<String>, cx: &mut Context<Self>) {
         self.org = org;
+        self.harness = harness;
+        self.harnesses = harnesses;
+        if let Some(id) = self.selected.as_deref() {
+            if let Some(w) = self.schedule.windows.iter().find(|w| w.id == id) {
+                if !w.visible_in(self.harness.as_deref()) {
+                    self.selected = None;
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -261,33 +276,47 @@ impl SchedulePage {
     /// The blocks on a date, from the schedule's own view of the day.
     fn blocks(&self, date: NaiveDate) -> Vec<Block> {
         self.schedule
-            .busy(date)
+            .busy_for(date, self.harness.as_deref())
             .into_iter()
-            .map(|b| Block {
-                kind: match b.kind {
+            .map(|b| {
+                let kind = match b.kind {
                     "window" => Kind::Window,
                     "start" => Kind::Start,
                     "sequence" => Kind::Sequence,
                     _ => Kind::Prompt,
-                },
-                id: b.id,
-                title: b.title,
-                start: b.start,
-                length: b.length,
-                // One still to run shows where its scouting stands.
-                status: match (b.status, b.issue.as_ref().and_then(|i| self.schedule.readiness.get(i))) {
-                    ("", Some(r)) => match r.state.as_str() {
-                        "scouting" => "scouting",
-                        "needs" => "needs",
-                        "blocked" => "blocked",
-                        "failed" => "scoutfail",
-                        _ => "",
+                };
+                let scope = if kind == Kind::Window {
+                    let h = self.schedule.windows.iter().find(|w| w.id == b.id).and_then(|w| w.harness.as_deref());
+                    match (self.harness.as_deref(), h) {
+                        (Some(_), None) => Some("All".into()),
+                        (None, Some(repo)) => Some(repo.rsplit('/').next().unwrap_or(repo).into()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Block {
+                    kind,
+                    id: b.id,
+                    title: b.title,
+                    start: b.start,
+                    length: b.length,
+                    // One still to run shows where its scouting stands.
+                    status: match (b.status, b.issue.as_ref().and_then(|i| self.schedule.readiness.get(i))) {
+                        ("", Some(r)) => match r.state.as_str() {
+                            "scouting" => "scouting",
+                            "needs" => "needs",
+                            "blocked" => "blocked",
+                            "failed" => "scoutfail",
+                            _ => "",
+                        },
+                        ("", None) if b.issue.is_some() => "scouting",
+                        (status, _) => status,
                     },
-                    ("", None) if b.issue.is_some() => "scouting",
-                    (status, _) => status,
-                },
-                paused: b.paused,
-                place: b.place,
+                    paused: b.paused,
+                    place: b.place,
+                    scope,
+                }
             })
             .collect()
     }
@@ -492,12 +521,12 @@ impl SchedulePage {
         match kind {
             Kind::Window => {
                 let days = if weekday < 5 { vec![0, 1, 2, 3, 4] } else { vec![weekday] };
-                let new = ReviewWindow { id: id.clone(), name: "Reviews".into(), weekdays: days, start: minute, length: 60, paused: false };
+                let new = ReviewWindow { id: id.clone(), name: "Reviews".into(), weekdays: days, start: minute, length: 60, paused: false, provider: None, model: None, harness: self.harness.clone() };
                 self.change_all(cx, |s| s.windows.push(new));
                 self.select(Some(id), window, cx);
             }
             Kind::Prompt => {
-                let new = Prompt { id: id.clone(), name: "New prompt".into(), text: String::new(), weekdays: vec![weekday], start: minute, paused: false, last: None };
+                let new = Prompt { id: id.clone(), name: "New prompt".into(), text: String::new(), weekdays: vec![weekday], start: minute, paused: false, last: None, provider: None, model: None };
                 self.change_all(cx, |s| s.prompts.push(new));
                 self.select(Some(id), window, cx);
             }
@@ -555,14 +584,14 @@ impl SchedulePage {
         match picking.kind {
             Kind::Start => {
                 let starts: Vec<schedule::IssueStart> =
-                    picking.picked.iter().map(|issue| schedule::IssueStart { id: schedule::new_id(), issue: issue.clone(), at, paused: false, run: RunState::Waiting }).collect();
+                    picking.picked.iter().map(|issue| schedule::IssueStart { id: schedule::new_id(), issue: issue.clone(), at, paused: false, run: RunState::Waiting, provider: None, model: None }).collect();
                 let first = starts[0].id.clone();
                 self.change_all(cx, |s| s.starts.extend(starts));
                 self.select(Some(first), window, cx);
             }
             _ => {
                 let name = if picking.picked.len() == 1 { picking.picked[0].label() } else { format!("{} issues", picking.picked.len()) };
-                let seq = Sequence { id: id.clone(), name, start: at, items: picking.picked.clone(), runs: vec![RunState::Waiting; picking.picked.len()], paused: false, interval: 120 };
+                let seq = Sequence { id: id.clone(), name, start: at, items: picking.picked.clone(), runs: vec![RunState::Waiting; picking.picked.len()], paused: false, interval: 120, provider: None, model: None };
                 self.change_all(cx, |s| s.sequences.push(seq));
                 self.select(Some(id), window, cx);
             }
@@ -666,6 +695,7 @@ impl SchedulePage {
                 cx.notify();
             })))
             .child(div().pl_2().font_weight(FontWeight::SEMIBOLD).child(label))
+            .when_some(self.harness.clone(), |d, h| d.child(div().text_sm().text_color(theme.secondary).child(format!("· {h}"))))
             .child(div().flex_1())
             .child({
                 let n = self.waiting_on_you().len();
@@ -740,7 +770,14 @@ impl SchedulePage {
                     .when_some(b.place, |d, (n, of)| d.child(div().text_color(tint).font_weight(FontWeight::SEMIBOLD).child(format!("{n}/{of}"))))
                     .child(div().truncate().font_weight(FontWeight::MEDIUM).child(b.title.clone())),
             )
-            .child(div().text_xs().text_color(theme.secondary).child(if b.kind == Kind::Window { format!("{} to {}", clock(b.start), clock(b.start + b.length)) } else { clock(b.start) }))
+            .child(div().text_xs().text_color(theme.secondary).child(if b.kind == Kind::Window {
+                match &b.scope {
+                    Some(scope) => format!("{} to {} · {scope}", clock(b.start), clock(b.start + b.length)),
+                    None => format!("{} to {}", clock(b.start), clock(b.start + b.length)),
+                }
+            } else {
+                clock(b.start)
+            }))
     }
 
     fn week_view(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -882,6 +919,10 @@ impl SchedulePage {
             return Some(self.decisions_panel(theme, cx));
         }
         if let Some((date, minute)) = self.adding {
+            let win_caption = match &self.harness {
+                Some(h) => format!("Reviews of PRs asked of you start in it for {h}, and post by themselves."),
+                None => "Reviews of PRs asked of you start in it, and post by themselves.".to_string(),
+            };
             return Some(
                 div()
                     .flex()
@@ -889,11 +930,12 @@ impl SchedulePage {
                     .gap_3()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Add at {} on {}", clock(minute), date.format("%a %-d %b"))))
                     .children([
-                        (Kind::Window, "Reviews of PRs asked of you start in it, and post by themselves."),
-                        (Kind::Start, "Work on This starts on an issue at this time, unattended."),
-                        (Kind::Sequence, "Issues one after another, each to completion before the next."),
-                        (Kind::Prompt, "A prompt that runs at this time on the days you pick."),
+                        (Kind::Window, win_caption),
+                        (Kind::Start, "Work on This starts on an issue at this time, unattended.".into()),
+                        (Kind::Sequence, "Issues one after another, each to completion before the next.".into()),
+                        (Kind::Prompt, "A prompt that runs at this time on the days you pick.".into()),
                     ]
+                    .into_iter()
                     .map(|(kind, caption)| {
                         div()
                             .id(SharedString::from(format!("add-{}", kind.title())))
@@ -940,14 +982,14 @@ impl SchedulePage {
                 }))
             }))
         };
-        let (kind, paused) = if let Some(w) = s.windows.iter().find(|w| w.id == id) {
-            (Kind::Window, w.paused)
+        let (kind, paused, item_provider, item_model) = if let Some(w) = s.windows.iter().find(|w| w.id == id) {
+            (Kind::Window, w.paused, w.provider, w.model.clone())
         } else if let Some(p) = s.prompts.iter().find(|p| p.id == id) {
-            (Kind::Prompt, p.paused)
+            (Kind::Prompt, p.paused, p.provider, p.model.clone())
         } else if let Some(x) = s.starts.iter().find(|x| x.id == id) {
-            (Kind::Start, x.paused)
+            (Kind::Start, x.paused, x.provider, x.model.clone())
         } else if let Some(q) = s.sequences.iter().find(|q| q.id == id) {
-            (Kind::Sequence, q.paused)
+            (Kind::Sequence, q.paused, q.provider, q.model.clone())
         } else {
             return None;
         };
@@ -960,9 +1002,44 @@ impl SchedulePage {
         match kind {
             Kind::Window => {
                 let w = s.windows.iter().find(|w| w.id == id).cloned().unwrap_or_default();
+                let mut harness_choices = self.harnesses.clone();
+                for candidate in [self.harness.as_deref(), w.harness.as_deref()].into_iter().flatten() {
+                    if !harness_choices.iter().any(|h| h.eq_ignore_ascii_case(candidate)) {
+                        harness_choices.push(candidate.to_string());
+                    }
+                }
+                let harness_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(Self::button("win-harness-all", "All", w.harness.is_none(), theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.change(cx, |s, id| {
+                            if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                                w.harness = None;
+                            }
+                        });
+                    })))
+                    .children(harness_choices.into_iter().enumerate().map(|(i, repo)| {
+                        let on = w.harness.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&repo));
+                        Self::button(format!("win-harness-{i}"), repo.clone(), on, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let repo = repo.clone();
+                            this.change(cx, |s, id| {
+                                if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                                    w.harness = Some(repo.clone());
+                                }
+                            });
+                        }))
+                    }));
+                let scope_note = match &w.harness {
+                    Some(h) => format!(" in {h}"),
+                    None => " across all harnesses".to_string(),
+                };
                 body = body
                     .child(label("Name"))
                     .child(input(&self.name_field))
+                    .child(label("Harness"))
+                    .child(harness_row)
                     .child(label("Days"))
                     .child(weekdays_row(w.weekdays.clone(), cx))
                     .child(label("Starts at"))
@@ -987,7 +1064,7 @@ impl SchedulePage {
                             })))),
                     )
                     .child(div().text_xs().text_color(theme.secondary).child(format!(
-                        "Reviews of pull requests where you're a requested reviewer start in it, {} at once, and post by themselves{}.",
+                        "Reviews of pull requests{scope_note} where you're a requested reviewer start in it, {} at once, and post by themselves{}.",
                         s.settings.reviews_at_once,
                         if s.settings.approve_by_itself { ", approving when the review says to" } else { "; an approval posts as a comment for you to approve" }
                     )));
@@ -1101,6 +1178,71 @@ impl SchedulePage {
             }
         }
         let runs_now = kind != Kind::Window;
+        let effective = item_provider.unwrap_or_else(crate::agent::default_provider);
+        let default_label = format!("Default ({})", crate::agent::default_provider().short_label());
+        let set_provider = |picked: Option<crate::agent::Provider>, this: &mut Self, cx: &mut Context<Self>| {
+            this.change(cx, |s, id| {
+                let update = |prov: &mut Option<crate::agent::Provider>, model: &mut Option<String>| {
+                    let prev = prov.unwrap_or_else(crate::agent::default_provider);
+                    let next = picked.unwrap_or_else(crate::agent::default_provider);
+                    *prov = picked;
+                    if prev != next {
+                        *model = None;
+                    }
+                };
+                if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                    update(&mut w.provider, &mut w.model);
+                }
+                if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
+                    update(&mut p.provider, &mut p.model);
+                }
+                if let Some(x) = s.starts.iter_mut().find(|x| x.id == id) {
+                    update(&mut x.provider, &mut x.model);
+                }
+                if let Some(q) = s.sequences.iter_mut().find(|q| q.id == id) {
+                    update(&mut q.provider, &mut q.model);
+                }
+            });
+        };
+        let agent_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_1()
+            .child(Self::button("sched-agent-default", default_label, item_provider.is_none(), theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                set_provider(None, this, cx);
+            })))
+            .children(crate::agent::Provider::ALL.into_iter().map(|p| {
+                Self::button(format!("sched-agent-{}", p.key()), p.label(), item_provider == Some(p), theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    set_provider(Some(p), this, cx);
+                }))
+            }));
+        let model_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_1()
+            .children(crate::agent::models_for(effective).into_iter().enumerate().map(|(i, (m_label, value))| {
+                let on = item_model == value;
+                Self::button(format!("sched-model-{i}"), m_label, on, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let value = value.clone();
+                    this.change(cx, |s, id| {
+                        if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                            w.model = value.clone();
+                        }
+                        if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
+                            p.model = value.clone();
+                        }
+                        if let Some(x) = s.starts.iter_mut().find(|x| x.id == id) {
+                            x.model = value.clone();
+                        }
+                        if let Some(q) = s.sequences.iter_mut().find(|q| q.id == id) {
+                            q.model = value.clone();
+                        }
+                    });
+                }))
+            }));
+        body = body.child(label("Agent")).child(agent_row).child(label("Model")).child(model_row);
         body = body.child(
             div()
                 .flex()

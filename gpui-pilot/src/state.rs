@@ -100,11 +100,13 @@ pub struct SavedBounds {
     pub display: Option<String>,
 }
 
-/// A plain Claude Code session: its conversation ID and where it runs.
+/// A plain agent session: its conversation ID, provider, and where it runs.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct PlainSession {
     pub id: String,
     pub location: crate::folders::Location,
+    #[serde(default)]
+    pub provider: crate::agent::Provider,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]

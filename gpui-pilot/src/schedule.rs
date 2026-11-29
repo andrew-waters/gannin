@@ -60,6 +60,30 @@ pub struct ReviewWindow {
     pub length: u32,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Harness repo (`owner/repo`) this review window covers; `None`
+    /// applies across harnesses (legacy/shared windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+impl ReviewWindow {
+    /// Picks the active window covering `harness`, preferring an explicit
+    /// match over an unscoped (`None`) fallback.
+    pub fn pick<'a>(windows: &'a [Self], harness: &str) -> Option<&'a Self> {
+        windows.iter().find(|w| w.harness.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(harness))).or_else(|| windows.iter().find(|w| w.harness.is_none()))
+    }
+
+    /// Whether this window should appear on a Schedule page viewing `harness`.
+    pub fn visible_in(&self, harness: Option<&str>) -> bool {
+        match (self.harness.as_deref(), harness) {
+            (None, _) | (_, None) => true,
+            (Some(h), Some(current)) => h.eq_ignore_ascii_case(current),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -71,6 +95,10 @@ pub struct IssueStart {
     pub paused: bool,
     #[serde(default)]
     pub run: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -88,6 +116,10 @@ pub struct Sequence {
     /// next starts once the one before is done and this long has passed.
     #[serde(default = "default_interval")]
     pub interval: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn default_interval() -> u32 {
@@ -146,11 +178,12 @@ fn local(at: DateTime<Utc>) -> (NaiveDate, u32) {
 }
 
 impl Schedule {
-    pub fn busy(&self, date: NaiveDate) -> Vec<Busy> {
+    /// Items on `date`, filtering review windows to `harness` when set.
+    pub fn busy_for(&self, date: NaiveDate, harness: Option<&str>) -> Vec<Busy> {
         let today = Local::now().date_naive();
         let weekday = date.weekday().num_days_from_monday();
         let mut out = Vec::new();
-        for w in self.windows.iter().filter(|w| w.weekdays.contains(&weekday)) {
+        for w in self.windows.iter().filter(|w| w.weekdays.contains(&weekday) && w.visible_in(harness)) {
             out.push(Busy { kind: "window", id: w.id.clone(), title: w.name.clone(), start: w.start, length: w.length, status: "", paused: w.paused, place: None, issue: None });
         }
         for st in &self.starts {
@@ -198,6 +231,10 @@ pub struct Prompt {
     /// The day it last ran (or was missed), so it's once a day.
     #[serde(default)]
     pub last: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -376,11 +413,22 @@ impl Schedule {
         self.ran.drain(..keep);
     }
 
-    /// The review window open now, if any.
-    pub fn window_now(&self, now: DateTime<Local>) -> Option<&ReviewWindow> {
+    /// All review windows open now (across any harness).
+    pub fn windows_now(&self, now: DateTime<Local>) -> Vec<&ReviewWindow> {
         let day = now.weekday().num_days_from_monday();
         let minute = now.time().signed_duration_since(NaiveTime::MIN).num_minutes() as u32;
-        self.windows.iter().find(|w| !w.paused && w.weekdays.contains(&day) && w.start <= minute && minute < w.start + w.length)
+        self.windows.iter().filter(|w| !w.paused && w.weekdays.contains(&day) && w.start <= minute && minute < w.start + w.length).collect()
+    }
+
+    /// Provider and model configured for the first waiting scheduled run covering `issue_id`.
+    pub fn scout_prefs(&self, issue_id: &str) -> (Option<crate::agent::Provider>, Option<String>) {
+        if let Some(st) = self.starts.iter().find(|s| s.issue.id == issue_id && s.run == RunState::Waiting) {
+            return (st.provider, st.model.clone());
+        }
+        if let Some(q) = self.sequences.iter().find(|q| q.items.iter().any(|it| it.id == issue_id)) {
+            return (q.provider, q.model.clone());
+        }
+        (None, None)
     }
 }
 
@@ -487,7 +535,7 @@ fn issue_text(issue: &IssueRef) -> Option<String> {
 }
 
 /// On `server` when the harness is there, as the session would run.
-pub fn scout(harness: &std::path::Path, issue: &IssueRef, server: Option<&crate::servers::Server>) -> Readiness {
+pub fn scout(harness: &std::path::Path, issue: &IssueRef, server: Option<&crate::servers::Server>, provider: Option<crate::agent::Provider>, model: Option<&str>) -> Readiness {
     let text = issue_text(issue).unwrap_or_else(|| "(Gannin couldn't read it: work from the title and the code.)".into());
     let prompt = format!(
         "Scout {repo}#{n}, \"{title}\" ({url}), ahead of an unattended Claude Code session that will work on it later with nobody watching. Don't change anything. The issue, as it is now:\n\n{text}\n\nRead the code it touches (the code repos are under projects/, or this checkout if it's the repo).\n\nFind what that session would otherwise have to stop and ask: choices the issue leaves open that a person should make (scope, approach, naming, behaviour), each with two to four options, the one you'd recommend first. Leave out choices a careful engineer would just make. Also list blockers: what would stop the work outright (missing access, another issue that must land first, an unclear requirement no option settles).\n\nEnd your reply with one fenced ```json block: {{\"notes\": \"<what the session should know: where the code is, how it fits, risks; Markdown>\", \"decisions\": [{{\"question\": \"<the question>\", \"options\": [{{\"label\": \"<short>\", \"description\": \"<what it means>\"}}], \"recommended\": 0}}], \"blockers\": [\"<what blocks it>\"]}}. Use [] for none.",
@@ -498,12 +546,10 @@ pub fn scout(harness: &std::path::Path, issue: &IssueRef, server: Option<&crate:
         text = text
     );
     let now = Utc::now();
-    match crate::work_flow::ask_claude_on(server, harness, &prompt, None, std::time::Duration::from_secs(15 * 60)) {
+    match crate::work_flow::ask_agent_on(provider.unwrap_or_else(crate::agent::default_provider), server, harness, &prompt, model, std::time::Duration::from_secs(15 * 60)) {
         Ok(reply) => {
-            let parsed = reply.rfind("```json").and_then(|start| {
-                let start = start + "```json".len();
-                let end = start + reply[start..].find("```")?;
-                serde_json::from_str::<serde_json::Value>(reply[start..end].trim()).ok()
+            let parsed = crate::agent::extract_json_value(&reply, |v| {
+                v.is_object() && (v["notes"].is_string() || v["decisions"].is_array() || v["blockers"].is_array())
             });
             let Some(v) = parsed else {
                 return Readiness { state: "failed".into(), error: Some("The scout gave no findings.".into()), scouted_at: Some(now), ..Default::default() };
@@ -534,5 +580,57 @@ pub fn scout(harness: &std::path::Path, issue: &IssueRef, server: Option<&crate:
             r
         }
         Err(e) => Readiness { state: "failed".into(), error: Some(e), scouted_at: Some(now), ..Default::default() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_provider_and_model_round_trip() {
+        // Legacy schedule entries without provider/model stay readable.
+        let legacy: Schedule = serde_json::from_str(r#"{"windows":[{"id":"w1","name":"Reviews","weekdays":[0],"start":540,"length":60}]}"#).unwrap();
+        assert_eq!(legacy.windows[0].provider, None);
+        assert_eq!(legacy.windows[0].model, None);
+
+        let mut sched = Schedule::default();
+        sched.starts.push(IssueStart {
+            id: "s1".into(),
+            issue: IssueRef { id: "i1".into(), repo: "org/repo".into(), number: 12, title: "Fix".into(), url: String::new() },
+            at: Utc::now(),
+            paused: false,
+            run: RunState::Waiting,
+            provider: Some(crate::agent::Provider::Agy),
+            model: Some("gemini-4-hydrogen-high".into()),
+        });
+        let json = serde_json::to_string(&sched).unwrap();
+        let read: Schedule = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.scout_prefs("i1"), (Some(crate::agent::Provider::Agy), Some("gemini-4-hydrogen-high".into())));
+    }
+
+    #[test]
+    fn review_windows_filter_and_activate_per_harness() {
+        let now = Local.with_ymd_and_hms(2026, 11, 30, 10, 0, 0).unwrap(); // Monday 10:00 (weekday 0, min 600)
+        let monday = now.date_naive();
+        let sched = Schedule {
+            windows: vec![
+                ReviewWindow { id: "a".into(), name: "Harness A".into(), weekdays: vec![0], start: 540, length: 120, paused: false, provider: None, model: None, harness: Some("ctrl-hub/harness".into()) },
+                ReviewWindow { id: "b".into(), name: "Harness B".into(), weekdays: vec![0], start: 540, length: 120, paused: false, provider: None, model: None, harness: Some("andrew-waters/gannin".into()) },
+                ReviewWindow { id: "c".into(), name: "Shared".into(), weekdays: vec![0], start: 540, length: 120, paused: false, provider: None, model: None, harness: None },
+            ],
+            ..Default::default()
+        };
+        let active: Vec<ReviewWindow> = sched.windows_now(now).into_iter().cloned().collect();
+        assert_eq!(active.len(), 3);
+        let a_titles: Vec<String> = sched.busy_for(monday, Some("ctrl-hub/harness")).into_iter().map(|b| b.title).collect();
+        assert_eq!(a_titles, vec!["Harness A", "Shared"]);
+        let b_titles: Vec<String> = sched.busy_for(monday, Some("ANDREW-WATERS/GANNIN")).into_iter().map(|b| b.title).collect();
+        assert_eq!(b_titles, vec!["Harness B", "Shared"]);
+        assert_eq!(ReviewWindow::pick(&active, "ctrl-hub/harness").map(|w| w.id.as_str()), Some("a"));
+        assert_eq!(ReviewWindow::pick(&active, "andrew-waters/gannin").map(|w| w.id.as_str()), Some("b"));
+        assert_eq!(ReviewWindow::pick(&active, "other/harness").map(|w| w.id.as_str()), Some("c"));
+        let only_a = vec![sched.windows[0].clone()];
+        assert_eq!(ReviewWindow::pick(&only_a, "andrew-waters/gannin"), None);
     }
 }

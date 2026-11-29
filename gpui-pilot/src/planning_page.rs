@@ -131,7 +131,7 @@ impl Render for PlanningPage {
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PlanningAction::Open(launch.clone()))))
                 .child(div().w(px(110.)).flex_none().text_xs().text_color(tint).child(status))
                 .children(match row.claude.as_deref() {
-                    Some("working") | Some("starting") => Some(div().flex_none().text_xs().text_color(theme.selected).child("Claude working")),
+                    Some("working") | Some("starting") => Some(div().flex_none().text_xs().text_color(theme.selected).child(format!("{} working", row.launch.provider.name()))),
                     Some("needs-you") => Some(div().flex_none().text_xs().text_color(theme.orange()).child("Waiting for the room")),
                     _ => None,
                 })

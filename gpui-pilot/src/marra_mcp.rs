@@ -164,16 +164,9 @@ pub fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> s
     stream.flush()
 }
 
-/// A conversation's transcript file, in whichever project folder it is;
-/// for a session on a server, the copy its mirror keeps in the session's
-/// folder here (`servers::pull`), as claude's own is on the server.
+/// A conversation's transcript file across Claude Code and `agy`.
 fn transcript_file(claude_id: &str) -> Option<std::path::PathBuf> {
-    let projects = std::env::var_os("HOME").map(std::path::PathBuf::from)?.join(".claude/projects");
-    let local = std::fs::read_dir(projects).ok().and_then(|dirs| dirs.flatten().map(|d| d.path().join(format!("{claude_id}.jsonl"))).find(|p| p.exists()));
-    local.or_else(|| {
-        // A launch's folder is named by its ID, which claude's is the lower case of.
-        [claude_id.to_uppercase(), claude_id.to_string()].into_iter().map(|id| crate::launch::sessions_dir().join(id).join("transcript.jsonl")).find(|p| p.exists())
-    })
+    crate::agent::transcript_path(claude_id)
 }
 
 /// The conversation a session is having: its own ID, else (a plain tab
@@ -196,32 +189,21 @@ pub fn resolve_claude(claude_id: Option<String>, folder: &std::path::Path, on_se
         .and_then(|(_, path)| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
 }
 
-/// The transcript's entries that are the conversation itself (not Claude
-/// Code's meta lines or subagents'), with when each was written.
-fn entries(claude_id: &str) -> Option<Vec<(Option<chrono::DateTime<chrono::Utc>>, Value)>> {
-    let text = std::fs::read_to_string(transcript_file(claude_id)?).ok()?;
-    Some(
-        text.lines()
-            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-            .filter(|v| v["isMeta"].as_bool() != Some(true) && v["isSidechain"].as_bool() != Some(true))
-            .map(|v| (v["timestamp"].as_str().and_then(|t| t.parse().ok()), v))
-            .collect(),
-    )
-}
-
-/// The input of Claude's last AskUserQuestion still waiting for an answer
+/// The input of the agent's last question tool still waiting for an answer
 /// (no tool result for it yet), from its own transcript: subagents
 /// working meanwhile don't hide it, as they can the hooks' files.
 pub fn pending_question(claude_id: &str) -> Option<Value> {
+    let path = transcript_file(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
     let mut pending: Option<(String, Value)> = None;
-    for (_, value) in entries(claude_id)? {
-        for block in value["message"]["content"].as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("tool_use") if block["name"] == "AskUserQuestion" => {
-                    pending = Some((block["id"].as_str().unwrap_or_default().to_string(), block["input"].clone()));
+    for entry in entries {
+        for block in &entry.blocks {
+            match block {
+                crate::agent::Block::ToolUse { id, name, input } if crate::agent::is_question_tool(name) => {
+                    pending = Some((id.clone(), input.clone()));
                 }
-                Some("tool_result") => {
-                    if pending.as_ref().is_some_and(|(id, _)| block["tool_use_id"].as_str() == Some(id.as_str())) {
+                crate::agent::Block::ToolResult { tool_use_id, .. } => {
+                    if pending.as_ref().is_some_and(|(id, _)| tool_use_id == id) {
                         pending = None;
                     }
                 }
@@ -229,8 +211,11 @@ pub fn pending_question(claude_id: &str) -> Option<Value> {
             }
         }
         // The room typed instead of answering: the question's gone.
-        if value["type"] == "user" && value["message"]["content"].as_str().is_some_and(|t| !wrapper(t)) {
-            pending = None;
+        if entry.role == crate::agent::Role::User && entry.is_plain_prompt {
+            let has_text = entry.blocks.iter().any(|b| matches!(b, crate::agent::Block::Text(t) if !wrapper(t)));
+            if has_text {
+                pending = None;
+            }
         }
     }
     pending.map(|(_, input)| input)
@@ -241,37 +226,32 @@ fn wrapper(text: &str) -> bool {
     text.trim_start().starts_with('<') || text.trim().is_empty()
 }
 
-/// The messages of a Claude Code conversation after `since` (all of them
+/// The messages of an agent conversation after `since` (all of them
 /// when None), the last `count` of them, each clipped to `each`: who said
-/// it ("User" or "Claude") and the text, a tool call as one line ("tool").
+/// it ("User" or "Assistant") and the text, a tool call as one line ("tool").
 pub fn transcript_since(claude_id: &str, since: Option<chrono::DateTime<chrono::Utc>>, count: usize, each: usize) -> Option<Vec<(String, String)>> {
+    let path = transcript_file(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
     let mut lines: Vec<(String, String)> = Vec::new();
-    for (at, value) in entries(claude_id)? {
-        if since.is_some_and(|since| at.is_none_or(|at| at <= since)) {
+    for entry in entries {
+        if since.is_some_and(|since| entry.timestamp.is_none_or(|at| at <= since)) {
             continue;
         }
-        let who = match value["type"].as_str() {
-            Some("user") => "User",
-            Some("assistant") => "Claude",
-            _ => continue,
+        let who = match entry.role {
+            crate::agent::Role::User => "User",
+            crate::agent::Role::Assistant => "Claude",
         };
-        let content = &value["message"]["content"];
-        if let Some(s) = content.as_str() {
-            if !wrapper(s) {
-                lines.push((who.into(), clip(s, each)));
-            }
-            continue;
-        }
-        for block in content.as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("text") => {
-                    let text = block["text"].as_str().unwrap_or_default();
-                    if !wrapper(text) {
-                        lines.push((who.into(), clip(text, each)));
+        for block in entry.blocks {
+            match block {
+                crate::agent::Block::Text(text) => {
+                    if !wrapper(&text) {
+                        lines.push((who.into(), clip(&text, each)));
                     }
                 }
-                Some("tool_use") => lines.push(("tool".into(), crate::marra::summarize(block["name"].as_str().unwrap_or_default(), &block["input"]))),
-                _ => {}
+                crate::agent::Block::ToolUse { name, input, .. } => {
+                    lines.push(("tool".into(), crate::marra::summarize(&name, &input)));
+                }
+                crate::agent::Block::ToolResult { .. } => {}
             }
         }
     }
@@ -279,8 +259,7 @@ pub fn transcript_since(claude_id: &str, since: Option<chrono::DateTime<chrono::
     Some(lines.split_off(start))
 }
 
-/// The last `count` messages of a Claude Code conversation, from its
-/// transcript.
+/// The last `count` messages of an agent conversation, from its transcript.
 pub fn transcript_messages(claude_id: &str, count: usize) -> Option<Vec<(String, String)>> {
     transcript_since(claude_id, None, count, 2000)
 }
@@ -291,7 +270,7 @@ pub fn transcript_messages(claude_id: &str, count: usize) -> Option<Vec<(String,
 pub struct Digest {
     /// What the user typed, in order.
     pub prompts: Vec<String>,
-    /// Claude's last words.
+    /// Agent's last words.
     pub last_reply: Option<String>,
     /// Files it edited or wrote, relative to where it runs.
     pub files: Vec<String>,
@@ -299,7 +278,7 @@ pub struct Digest {
     pub tools: usize,
     /// Pull requests it opened (their links).
     pub prs: Vec<String>,
-    /// A question or plan of Claude's not yet answered.
+    /// A question or plan of the agent's not yet answered.
     pub waiting: Option<String>,
 }
 
@@ -310,94 +289,78 @@ impl Digest {
 }
 
 pub fn digest(claude_id: &str, since: Option<chrono::DateTime<chrono::Utc>>) -> Option<Digest> {
+    let path = transcript_file(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
     let mut d = Digest::default();
     // Tool calls whose results matter: a PR being made, a question asked.
     let mut pr_calls: HashSet<String> = HashSet::new();
     let mut open_question: Option<(String, String)> = None;
-    for (at, value) in entries(claude_id)? {
-        if since.is_some_and(|since| at.is_none_or(|at| at <= since)) {
+    for entry in entries {
+        if since.is_some_and(|since| entry.timestamp.is_none_or(|at| at <= since)) {
             continue;
         }
-        let cwd = value["cwd"].as_str().unwrap_or_default().to_string();
-        let content = &value["message"]["content"];
-        match value["type"].as_str() {
-            Some("user") => {
-                if let Some(text) = content.as_str() {
-                    if !wrapper(text) {
-                        d.prompts.push(clip(text, 300));
-                    }
-                }
-                for block in content.as_array().into_iter().flatten() {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().unwrap_or_default();
-                            if !wrapper(text) {
-                                d.prompts.push(clip(text, 300));
+        let cwd = entry.cwd;
+        match entry.role {
+            crate::agent::Role::User => {
+                for block in entry.blocks {
+                    match block {
+                        crate::agent::Block::Text(text) => {
+                            if !wrapper(&text) {
+                                d.prompts.push(clip(&text, 300));
                             }
                         }
-                        Some("tool_result") => {
-                            let id = block["tool_use_id"].as_str().unwrap_or_default();
-                            if open_question.as_ref().is_some_and(|(q, _)| q == id) {
+                        crate::agent::Block::ToolResult { tool_use_id, content, .. } => {
+                            if open_question.as_ref().is_some_and(|(q, _)| q == &tool_use_id) {
                                 open_question = None;
                             }
-                            if pr_calls.remove(id) {
-                                let result = block["content"].to_string();
-                                if let Some(url) = pr_link(&result) {
+                            if pr_calls.remove(&tool_use_id) {
+                                if let Some(url) = pr_link(&content) {
                                     if !d.prs.contains(&url) {
                                         d.prs.push(url);
                                     }
                                 }
                             }
                         }
-                        _ => {}
+                        crate::agent::Block::ToolUse { .. } => {}
                     }
                 }
             }
-            Some("assistant") => {
-                for block in content.as_array().into_iter().flatten() {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().unwrap_or_default();
-                            if !wrapper(text) {
+            crate::agent::Role::Assistant => {
+                for block in entry.blocks {
+                    match block {
+                        crate::agent::Block::Text(text) => {
+                            if !wrapper(&text) {
                                 d.last_reply = Some(text.trim().to_string());
                             }
                         }
-                        Some("tool_use") => {
+                        crate::agent::Block::ToolUse { id, name, input } => {
                             d.tools += 1;
-                            let id = block["id"].as_str().unwrap_or_default().to_string();
-                            let input = &block["input"];
-                            match block["name"].as_str().unwrap_or_default() {
-                                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-                                    if let Some(path) = input["file_path"].as_str().or(input["notebook_path"].as_str()) {
-                                        let shown = path.strip_prefix(&format!("{cwd}/")).unwrap_or(path).to_string();
-                                        if !d.files.contains(&shown) {
-                                            d.files.push(shown);
-                                        }
+                            if crate::agent::is_edit_tool(&name) {
+                                if let Some(path) = crate::agent::tool_file_path(&input) {
+                                    let shown = path.strip_prefix(&format!("{cwd}/")).unwrap_or(path).to_string();
+                                    if !d.files.contains(&shown) {
+                                        d.files.push(shown);
                                     }
                                 }
-                                "Bash" => {
-                                    d.commands += 1;
-                                    let command = input["command"].as_str().unwrap_or_default();
-                                    if command.contains("gh pr create") || (command.contains("gh api") && command.contains("/pulls")) {
-                                        pr_calls.insert(id);
-                                    }
-                                }
-                                "AskUserQuestion" => {
-                                    let question = input["questions"][0]["question"].as_str().unwrap_or("A question").to_string();
-                                    open_question = Some((id, question));
-                                }
-                                "ExitPlanMode" => open_question = Some((id, "A plan to approve".into())),
-                                name if name.ends_with("create_pull_request") => {
+                            } else if crate::agent::is_bash_tool(&name) {
+                                d.commands += 1;
+                                let command = crate::agent::tool_command(&input).unwrap_or_default();
+                                if command.contains("gh pr create") || (command.contains("gh api") && command.contains("/pulls")) {
                                     pr_calls.insert(id);
                                 }
-                                _ => {}
+                            } else if crate::agent::is_question_tool(&name) {
+                                let question = input["questions"][0]["question"].as_str().unwrap_or("A question").to_string();
+                                open_question = Some((id, question));
+                            } else if crate::agent::is_plan_exit_tool(&name) {
+                                open_question = Some((id, "A plan to approve".into()));
+                            } else if name.ends_with("create_pull_request") {
+                                pr_calls.insert(id);
                             }
                         }
-                        _ => {}
+                        crate::agent::Block::ToolResult { .. } => {}
                     }
                 }
             }
-            _ => {}
         }
     }
     d.waiting = open_question.map(|(_, q)| q);
@@ -434,7 +397,7 @@ fn clip(s: &str, max: usize) -> String {
 pub fn harness_skills(place: &HarnessPlace) -> Vec<(String, String)> {
     let harness = place.local.clone().unwrap_or_else(|| place.path.clone());
     let mut skills: Vec<(String, String)> = Vec::new();
-    for folder in ["skills", ".claude/skills"] {
+    for folder in ["skills", ".claude/skills", ".agents/skills", ".agent/skills"] {
         for entry in std::fs::read_dir(harness.join(folder)).into_iter().flatten().flatten() {
             let path = entry.path();
             let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

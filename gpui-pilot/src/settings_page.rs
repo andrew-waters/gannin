@@ -658,6 +658,30 @@ impl SettingsPage {
                     ),
             )
     }
+    fn agent_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = crate::agent::default_provider();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Agent"))
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Which CLI new sessions, asks, plans, reviews and workflows start with on this Mac. Existing sessions stay on the agent they started with.",
+            ))
+            .child(
+                div().flex().flex_row().gap_2().children(crate::agent::Provider::ALL.into_iter().map(|provider| {
+                    let on = current == provider;
+                    Self::button(format!("agent-provider-{}", provider.key()), provider.label(), on, theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        crate::agent::set_default_provider(provider);
+                        cx.notify();
+                    }))
+                })),
+            )
+    }
 }
 
 impl Render for SettingsPage {
@@ -697,7 +721,7 @@ impl Render for SettingsPage {
             .bg(theme.bg)
             .text_color(theme.fg)
             .p_6()
-            .child(body)
+            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(body))
     }
 }
 

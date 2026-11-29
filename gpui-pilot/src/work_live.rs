@@ -145,28 +145,31 @@ pub struct Transcript {
 pub fn transcript(claude_id: &str) -> Transcript {
     let mut out = Transcript { activity: Vec::new(), model: String::new(), context: 0. };
     let Some(path) = crate::review::transcript_path(claude_id) else { return out };
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
-    for entry in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        if entry["type"] != "assistant" || entry["isSidechain"] == true {
+    let Some(entries) = crate::agent::read_transcript_entries(&path) else { return out };
+    for entry in entries {
+        if entry.role != crate::agent::Role::Assistant {
             continue;
         }
-        let message = &entry["message"];
-        if let Some(model) = message["model"].as_str() {
-            out.model = model.to_string();
+        if let Some(model) = entry.model {
+            out.model = model;
         }
-        let usage = &message["usage"];
-        let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[*k].as_i64()).sum::<i64>();
-        if used > 0 {
-            let limit = if out.model.contains("[1m]") { 1_000_000. } else { 200_000. };
-            out.context = (used as f32 / limit).min(1.);
+        if entry.input_tokens > 0 {
+            let limit = if out.model.contains("[1m]") || out.model.starts_with("gemini-") { 1_000_000. } else { 200_000. };
+            out.context = (entry.input_tokens as f32 / limit).min(1.);
         }
-        let at = entry["timestamp"].as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
-        for block in message["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
-            let input = &block["input"];
-            let what = ["description", "file_path", "pattern", "command", "url", "query"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
-            let what: String = what.lines().next().unwrap_or("").chars().take(100).collect();
-            let name = block["name"].as_str().unwrap_or("Tool");
-            out.activity.push((at.clone(), if what.is_empty() { name.to_string() } else { format!("{name}: {what}") }));
+        let at = entry.timestamp.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
+        for block in entry.blocks {
+            if let crate::agent::Block::ToolUse { name, input, .. } = block {
+                let what = crate::agent::tool_detail(&name, &input)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                out.activity.push((at.clone(), if what.is_empty() { name } else { format!("{name}: {what}") }));
+            }
         }
     }
     let keep = out.activity.len().saturating_sub(200);
@@ -174,19 +177,21 @@ pub fn transcript(claude_id: &str) -> Transcript {
     out
 }
 
-/// What claude's asking: the tool it last asked to use (saved by the
+/// What the agent is asking: the tool it last asked to use (saved by the
 /// PreToolUse hook) and the numbered choices on its screen.
 pub fn ask(session_dir: &Path, screen: &str) -> Ask {
     let tool: Value = std::fs::read(session_dir.join("tool.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let name = tool["tool_name"].as_str().unwrap_or("").to_string();
     let input = &tool["tool_input"];
-    if name == "AskUserQuestion" {
+    if crate::agent::is_question_tool(&name) {
         let questions = questions_in(input);
         if !questions.is_empty() {
             return Ask::Questions(questions);
         }
     }
-    let text = ["command", "file_path", "url", "query", "plan"].iter().find_map(|k| input[*k].as_str()).map(str::to_string).unwrap_or_else(|| "Look at the terminal for what it wants to do.".into());
+    let text = crate::agent::tool_detail(&name, input)
+        .or_else(|| input["plan"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "Look at the terminal for what it wants to do.".into());
     Ask::Permission { tool: name, text, choices: screen_choices(screen) }
 }
 

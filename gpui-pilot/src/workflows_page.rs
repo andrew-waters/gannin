@@ -15,11 +15,10 @@ use std::path::PathBuf;
 const ACTIVITY: &str = "work";
 const COLUMNS: [(When, &str, &str); 4] = [
     (When::Prepare, "Prepare", "Once, before the session; what they write goes in its brief"),
-    (When::Session, "Session", "The Claude Code session you talk to"),
+    (When::Session, "Session", "The coding agent session you talk to"),
     (When::Local, "Local review", "Holds the push until it's clear; the session is told about it"),
     (When::Pr, "On the PR", "On the open pull request"),
 ];
-const MODELS: [(&str, Option<&str>); 4] = [("Each person's", None), ("Opus", Some("opus")), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
 
 pub struct WorkflowsPage {
     org: Option<String>,
@@ -411,8 +410,15 @@ impl WorkflowsPage {
                         let id = step.id.clone();
                         let detail = match (&step.command, step.is_session()) {
                             (Some(c), _) => c.clone(),
-                            (_, true) => "Claude Code".into(),
-                            _ => format!("{}{}", if step.provider.as_deref() == Some("junie") { "Junie" } else { "Claude Code" }, if step.round_count() > 1 { format!(" · up to {} rounds", step.round_count()) } else { String::new() }),
+                            (_, true) => crate::agent::default_provider().label().into(),
+                            _ => {
+                                let prov = match step.provider.as_deref() {
+                                    Some("junie") => "Junie",
+                                    Some(p) => crate::agent::Provider::parse(p).map(|p| p.label()).unwrap_or("Claude Code"),
+                                    None => "Claude Code",
+                                };
+                                format!("{prov}{}", if step.round_count() > 1 { format!(" · up to {} rounds", step.round_count()) } else { String::new() })
+                            }
                         };
                         div()
                             .id(SharedString::from(format!("step-{}", step.id)))
@@ -488,18 +494,30 @@ impl WorkflowsPage {
         };
         let session = step.is_session();
         let local = self.workflow().is_some_and(|w| w.staged().iter().any(|(k, s)| *k == When::Local && s.steps.iter().any(|x| x.id == step.id)));
-        let provider = if step.command.is_some() { 2 } else if step.provider.as_deref() == Some("junie") { 1 } else { 0 };
+        let provider = if step.command.is_some() {
+            3
+        } else if step.provider.as_deref() == Some("junie") {
+            2
+        } else if step.provider.as_deref().and_then(crate::agent::Provider::parse) == Some(crate::agent::Provider::Agy) {
+            1
+        } else {
+            0
+        };
         let providers = chips(
             vec![
                 ("Claude Code".into(), provider == 0, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
                     s.provider = None;
                     s.command = None;
                 }))),
-                ("Junie".into(), provider == 1, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
+                ("Antigravity".into(), provider == 1, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
+                    s.provider = Some("agy".into());
+                    s.command = None;
+                }))),
+                ("Junie".into(), provider == 2, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
                     s.provider = Some("junie".into());
                     s.command = None;
                 }))),
-                ("Command".into(), provider == 2, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
+                ("Command".into(), provider == 3, Box::new(|this: &mut Self, cx: &mut Context<Self>| this.edit_step(cx, |s| {
                     s.provider = None;
                     s.command = Some("npm test".into());
                 }))),
@@ -515,12 +533,22 @@ impl WorkflowsPage {
                 this.edit_step(cx, move |st| st.specialist = Some(name))
             })));
         }
-        let models: Vec<(String, bool, Box<dyn Fn(&mut Self, &mut Context<Self>)>)> = MODELS
-            .iter()
+        let step_agent = step
+            .provider
+            .as_deref()
+            .and_then(crate::agent::Provider::parse)
+            .unwrap_or(crate::agent::Provider::Claude);
+        let mut model_choices: Vec<(String, Option<String>)> = vec![("Each person's".into(), None)];
+        for (label, id) in crate::agent::models_for(step_agent) {
+            if let Some(id) = id {
+                model_choices.push((label, Some(id)));
+            }
+        }
+        let models: Vec<(String, bool, Box<dyn Fn(&mut Self, &mut Context<Self>)>)> = model_choices
+            .into_iter()
             .map(|(title, value)| {
-                let value = value.map(str::to_string);
                 let on = step.model == value;
-                (title.to_string(), on, Box::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                (title, on, Box::new(move |this: &mut Self, cx: &mut Context<Self>| {
                     let value = value.clone();
                     this.edit_step(cx, move |s| s.model = value)
                 }) as Box<dyn Fn(&mut Self, &mut Context<Self>)>)

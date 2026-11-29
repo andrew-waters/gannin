@@ -32,6 +32,7 @@ struct Turn {
 #[derive(Default)]
 struct Run {
     text: String,
+    agy_conversation: Option<String>,
     done: bool,
     error: Option<String>,
 }
@@ -39,7 +40,9 @@ struct Run {
 pub struct ExplainSheet {
     subject: Subject,
     walkthrough: Vec<Area>,
+    provider: crate::agent::Provider,
     session: String,
+    agy_conversation: Option<String>,
     turns: Vec<Turn>,
     working: bool,
     status: Option<String>,
@@ -59,7 +62,20 @@ impl ExplainSheet {
             editor.set_placeholder_text("Ask a follow-up question", window, cx);
             editor
         });
-        let mut sheet = Self { subject, walkthrough, session: String::new(), turns: Vec::new(), working: false, status: None, question, scroll: ScrollHandle::new(), follow: true, _watch: None };
+        let mut sheet = Self {
+            subject,
+            walkthrough,
+            provider: crate::agent::default_provider(),
+            session: String::new(),
+            agy_conversation: None,
+            turns: Vec::new(),
+            working: false,
+            status: None,
+            question,
+            scroll: ScrollHandle::new(),
+            follow: true,
+            _watch: None,
+        };
         sheet.explain(cx);
         sheet
     }
@@ -97,6 +113,7 @@ impl ExplainSheet {
             return;
         }
         self.session = uuid::Uuid::new_v4().to_string();
+        self.agy_conversation = None;
         self.turns = vec![Turn::default()];
         self.status = None;
         self.follow = true;
@@ -123,10 +140,12 @@ impl ExplainSheet {
     fn run(&mut self, prompt: String, resume: bool, cx: &mut Context<Self>) {
         self.working = true;
         let shared = Arc::new(Mutex::new(Run::default()));
+        let provider = self.provider;
         let session = self.session.clone();
+        let agy_conv = self.agy_conversation.clone();
         let writer = shared.clone();
         std::thread::spawn(move || {
-            let outcome = run_claude(&session, &prompt, resume, &writer);
+            let outcome = run_agent(provider, &session, agy_conv.as_deref(), &prompt, resume, &writer);
             if let Ok(mut run) = writer.lock() {
                 if let Err(error) = outcome {
                     run.error = Some(error);
@@ -136,12 +155,15 @@ impl ExplainSheet {
         });
         self._watch = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(120)).await;
-            let (text, done, error) = match shared.lock() {
-                Ok(run) => (run.text.clone(), run.done, run.error.clone()),
+            let (text, agy_conv, done, error) = match shared.lock() {
+                Ok(run) => (run.text.clone(), run.agy_conversation.clone(), run.done, run.error.clone()),
                 Err(_) => return,
             };
             let gone = this
                 .update(cx, |this, cx| {
+                    if let Some(cid) = agy_conv {
+                        this.agy_conversation = Some(cid);
+                    }
                     if let Some(turn) = this.turns.last_mut() {
                         if turn.reply != text {
                             turn.reply = text.clone();
@@ -191,17 +213,37 @@ impl ExplainSheet {
     }
 }
 
-/// One `claude -p` turn in its scratch folder, streaming text deltas into
+/// One headless turn in its scratch folder, streaming text deltas into
 /// `run` and ending with the final result. Blocking.
-fn run_claude(session: &str, prompt: &str, resume: bool, run: &Arc<Mutex<Run>>) -> Result<(), String> {
+fn run_agent(
+    provider: crate::agent::Provider,
+    session: &str,
+    agy_conversation: Option<&str>,
+    prompt: &str,
+    resume: bool,
+    run: &Arc<Mutex<Run>>,
+) -> Result<(), String> {
     let folder = std::env::temp_dir().join(format!("gannin-explain-{session}"));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     std::fs::write(folder.join(".gannin-prompt"), prompt).map_err(|e| e.to_string())?;
-    let script = format!(
-        "set -e\ncd '{}'\ncommand -v claude >/dev/null 2>&1 || {{ echo 'Claude Code isn'\"'\"'t installed on this Mac.' >&2; exit 127; }}\nclaude -p --output-format stream-json --include-partial-messages --verbose --allowedTools Bash {} '{session}' < .gannin-prompt\n",
-        folder.display(),
-        if resume { "--resume" } else { "--session-id" }
-    );
+    let script = match provider {
+        crate::agent::Provider::Claude => format!(
+            "set -e\ncd '{}'\ncommand -v claude >/dev/null 2>&1 || {{ echo 'Claude Code isn'\"'\"'t installed on this Mac.' >&2; exit 127; }}\nclaude -p --output-format stream-json --include-partial-messages --verbose --allowedTools Bash {} '{session}' < .gannin-prompt\n",
+            folder.display(),
+            if resume { "--resume" } else { "--session-id" }
+        ),
+        crate::agent::Provider::Agy => {
+            let resume_flag = if resume {
+                agy_conversation.map(|id| format!(" --resume {}", crate::launch::quote(id))).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            format!(
+                "set -e\ncd '{}'\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) isn'\"'\"'t installed on this Mac.' >&2; exit 127; }}\nPROMPT=$(cat .gannin-prompt)\nagy --output-format stream-json --mode plan{resume_flag} -p=\"$PROMPT\"\n",
+                folder.display(),
+            )
+        }
+    };
     let shell = crate::paths::shell();
     let mut command = Command::new(shell);
     command.args(["-l", "-i", "-c", "bash -s"]).current_dir(std::env::var("HOME").unwrap_or_default()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -210,25 +252,64 @@ fn run_claude(session: &str, prompt: &str, resume: bool, run: &Arc<Mutex<Run>>) 
             command.env_remove(key);
         }
     }
-    let mut child = command.spawn().map_err(|e| format!("Couldn't start claude: {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("Couldn't start {}: {e}", provider.binary()))?;
     child.stdin.take().map(|mut stdin| stdin.write_all(script.as_bytes())).transpose().map_err(|e| e.to_string())?;
     let mut stderr = child.stderr.take();
     let mut result: Option<String> = None;
+    let mut agy_err: Option<String> = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            if event["type"] == "stream_event" && event["event"]["type"] == "content_block_delta" && event["event"]["delta"]["type"] == "text_delta" {
-                if let (Some(text), Ok(mut run)) = (event["event"]["delta"]["text"].as_str(), run.lock()) {
-                    run.text.push_str(text);
+            match provider {
+                crate::agent::Provider::Claude => {
+                    if event["type"] == "stream_event" && event["event"]["type"] == "content_block_delta" && event["event"]["delta"]["type"] == "text_delta" {
+                        if let (Some(text), Ok(mut run)) = (event["event"]["delta"]["text"].as_str(), run.lock()) {
+                            run.text.push_str(text);
+                        }
+                    } else if event["type"] == "result" {
+                        result = event["result"].as_str().map(str::to_string);
+                    }
                 }
-            } else if event["type"] == "result" {
-                result = event["result"].as_str().map(str::to_string);
+                crate::agent::Provider::Agy => {
+                    if let Some(cid) = event["conversation_id"].as_str().or_else(|| event["result"]["conversation_id"].as_str()) {
+                        if let Ok(mut run) = run.lock() {
+                            run.agy_conversation = Some(cid.to_string());
+                        }
+                    }
+                    match event["event"].as_str() {
+                        Some("step_update") => {
+                            if let Some(delta) = event["step_update"]["delta"].as_str() {
+                                if let Ok(mut run) = run.lock() {
+                                    run.text.push_str(delta);
+                                }
+                            } else if let Some(content) = event["step_update"]["content"].as_str() {
+                                if event["step_update"]["step_type"].as_str() == Some("planner_response") {
+                                    if let Ok(mut run) = run.lock() {
+                                        run.text = content.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Some("result") => {
+                            let res = &event["result"];
+                            if res["status"].as_str() == Some("ERROR") {
+                                agy_err = res["error"].as_str().map(str::to_string);
+                            } else if let Some(resp) = res["response"].as_str() {
+                                result = Some(resp.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     if let (Some(text), Ok(mut run)) = (result, run.lock()) {
         run.text = text.trim().to_string();
+    }
+    if let Some(err) = agy_err {
+        return Err(err);
     }
     if !status.success() {
         let mut errors = String::new();
@@ -237,7 +318,7 @@ fn run_claude(session: &str, prompt: &str, resume: bool, run: &Arc<Mutex<Run>>) 
         }
         let lines: Vec<&str> = errors.lines().filter(|l| !l.contains("can't change option") && !l.contains("no job control") && !l.trim().is_empty()).collect();
         let tail = lines[lines.len().saturating_sub(3)..].join("\n");
-        return Err(if tail.is_empty() { format!("Claude didn't answer (exit {}).", status.code().unwrap_or(-1)) } else { tail });
+        return Err(if tail.is_empty() { format!("{} didn't answer (exit {}).", provider.label(), status.code().unwrap_or(-1)) } else { tail });
     }
     Ok(())
 }
@@ -268,7 +349,7 @@ impl Render for ExplainSheet {
                     .items_center()
                     .gap_2()
                     .when(self.working, |d| d.child(spinner("explain-reading")))
-                    .child(div().text_color(theme.secondary).child(if self.working { "Claude is reading it." } else { "Nothing yet." })),
+                    .child(div().text_color(theme.secondary).child(if self.working { format!("{} is reading it.", self.provider.label()) } else { "Nothing yet.".into() })),
             );
         }
         for (i, turn) in self.turns.iter().enumerate() {

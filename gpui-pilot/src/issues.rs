@@ -827,8 +827,8 @@ pub struct OpenIssue(pub IssueItem);
 
 impl EventEmitter<OpenIssue> for IssuesPage {}
 
-/// Work on This for each of these, picked together in the table.
-pub struct WorkOnIssues(pub Vec<IssueItem>);
+/// Work on This for each of these, picked together in the table, using the chosen agent.
+pub struct WorkOnIssues(pub Vec<IssueItem>, pub crate::agent::Provider);
 
 impl EventEmitter<WorkOnIssues> for IssuesPage {}
 
@@ -930,6 +930,7 @@ pub struct IssuesPage {
     /// Rows picked together (checkbox, Command or Shift), by issue id, and
     /// the row a Shift-click range starts from.
     picked: Vec<String>,
+    work_menu_open: bool,
     anchor: Option<usize>,
     open_menu: Option<Menu>,
     /// The menu a click outside just closed, so the same click on its own
@@ -991,6 +992,7 @@ impl IssuesPage {
             resizing: None,
             selected: None,
             picked: Vec::new(),
+            work_menu_open: false,
             anchor: None,
             open_menu: None,
             closed_menu: None,
@@ -2139,12 +2141,99 @@ impl IssuesPage {
             })
             .when(!open.is_empty(), |d| {
                 let count = open.len();
+                let default = crate::agent::default_provider();
+                let other = default.other();
+                let menu_open = self.work_menu_open;
+                let primary_label = if count == 1 { "Work on This".into() } else { format!("Work on {count}") };
+                let other_label = if count == 1 {
+                    format!("Work with {}", other.label())
+                } else {
+                    format!("Work on {count} with {}", other.label())
+                };
+                let open_other = open.clone();
                 d.child(
-                    button("picked-work", if count == 1 { "Work on This".into() } else { format!("Work on {count} with Claude") }, true).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
-                        cx.emit(WorkOnIssues(open.clone()));
-                        page.picked.clear();
-                        cx.notify();
-                    })),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme.selected)
+                        .text_color(theme.on_selected)
+                        .child(
+                            div()
+                                .id("picked-work")
+                                .px_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                    page.work_menu_open = false;
+                                    cx.emit(WorkOnIssues(open.clone(), default));
+                                    page.picked.clear();
+                                    cx.notify();
+                                }))
+                                .child(primary_label),
+                        )
+                        .child(
+                            div()
+                                .id("picked-work-more")
+                                .px_1p5()
+                                .py_0p5()
+                                .border_l_1()
+                                .border_color(theme.on_selected.opacity(0.25))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    page.work_menu_open = !page.work_menu_open;
+                                    cx.notify();
+                                }))
+                                .child("▾"),
+                        )
+                        .when(menu_open, |d| {
+                            d.child(
+                                deferred(
+                                    anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(px(8.)).child(
+                                        div()
+                                            .id("picked-work-menu")
+                                            .occlude()
+                                            .on_mouse_down_out(cx.listener(|page, _: &MouseDownEvent, _, cx| {
+                                                page.work_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .mb(px(30.))
+                                            .py_1()
+                                            .min_w(px(190.))
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .rounded_lg()
+                                            .shadow_lg()
+                                            .text_sm()
+                                            .text_color(theme.fg)
+                                            .child(
+                                                div()
+                                                    .id("picked-work-other")
+                                                    .mx_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.row_selected))
+                                                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                        page.work_menu_open = false;
+                                                        cx.emit(WorkOnIssues(open_other.clone(), other));
+                                                        page.picked.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(other_label),
+                                            ),
+                                    ),
+                                )
+                                .with_priority(2),
+                            )
+                        }),
                 )
             })
     }

@@ -18,7 +18,29 @@ use terminal_view::TerminalView;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Claude,
+    Agy,
     Shell,
+}
+
+impl Kind {
+    pub fn from_provider(provider: crate::agent::Provider) -> Self {
+        match provider {
+            crate::agent::Provider::Claude => Kind::Claude,
+            crate::agent::Provider::Agy => Kind::Agy,
+        }
+    }
+
+    pub fn provider(self) -> Option<crate::agent::Provider> {
+        match self {
+            Kind::Claude => Some(crate::agent::Provider::Claude),
+            Kind::Agy => Some(crate::agent::Provider::Agy),
+            Kind::Shell => None,
+        }
+    }
+
+    pub fn is_agent(self) -> bool {
+        self.provider().is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,14 +147,26 @@ impl gpui::EventEmitter<crate::issues::ShowSession> for SessionPage {}
 impl gpui::EventEmitter<crate::work_panel::WorkEvent> for SessionPage {}
 impl gpui::EventEmitter<crate::harness::OpenDoc> for SessionPage {}
 
-/// The command a plain Claude Code tab runs. `claude_id` is the tab's own
-/// key: the conversation running in it can change (`/resume`, `/clear`), so
-/// a SessionStart hook writes whichever one is running to
-/// `~/.gannin/plain/<key>` on the machine it runs on, and the next start
-/// resumes that one. It resumes only a conversation with a transcript (a
-/// session never typed into has none, and `--resume` would refuse it), else
-/// starts one under the key.
-fn plain_claude(claude_id: Option<&str>) -> String {
+/// The command a plain agent tab runs. `agent_id` is the tab's own key:
+/// for Claude, a SessionStart hook writes whichever conversation ID is
+/// running to `~/.gannin/plain/<key>` and the next start resumes that one.
+/// For Antigravity (`agy`), it checks `~/.gannin/plain/<key>` if captured,
+/// else launches a fresh `agy` session (and records `conversationId` if
+/// `~/.gannin/plain/<key>` is updated).
+fn plain_agent(kind: Kind, claude_id: Option<&str>) -> String {
+    if kind == Kind::Agy {
+        crate::agent::ensure_plain_agy_hook();
+        let Some(id) = claude_id else { return "agy".into() };
+        let id_q = crate::launch::quote(id);
+        let file = format!("\"$HOME/.gannin/plain/{id}\"");
+        return format!(
+            "export GANNIN_PLAIN_KEY={id_q}; \
+             cur=$(cat {file} 2>/dev/null | tr -d '[:space:]'); \
+             if [ -n \"$cur\" ]; then agy --resume \"$cur\"; else agy; fi; \
+             mkdir -p \"$HOME/.gannin/plain\" && printf exited > \"$HOME/.gannin/plain/{id}.state\"; \
+             exec \"${{SHELL:-bash}}\" -l"
+        );
+    }
     let Some(id) = claude_id else { return "claude".into() };
     let file = format!("\"$HOME/.gannin/plain/{id}\"");
     // Run with the hook's JSON on stdin; base64 keeps it clear of the
@@ -219,7 +253,7 @@ pub fn spawn_terminal(kind: Kind, folder: PathBuf, launch: Option<&crate::launch
         None => match server {
             Some(server) => {
                 let run = match kind {
-                    Kind::Claude => format!("exec \"${{SHELL:-/bin/bash}}\" -lic {}", crate::launch::quote(&plain_claude(claude_id))),
+                    Kind::Claude | Kind::Agy => format!("exec \"${{SHELL:-/bin/bash}}\" -lic {}", crate::launch::quote(&plain_agent(kind, claude_id))),
                     Kind::Shell => "exec \"${SHELL:-/bin/bash}\" -l".to_string(),
                 };
                 let remote = format!("cd {} && {run}", crate::launch::quote_path(&folder));
@@ -237,11 +271,11 @@ pub fn spawn_terminal(kind: Kind, folder: PathBuf, launch: Option<&crate::launch
     };
     let shell = if let Some(shell) = shell { shell } else { match kind {
         Kind::Shell => util::shell::Shell::System,
-        // Through a login shell, so claude is on the PATH the user's
+        // Through a login shell, so claude / agy is on the PATH the user's
         // profile sets up.
-        Kind::Claude => util::shell::Shell::WithArguments {
+        Kind::Claude | Kind::Agy => util::shell::Shell::WithArguments {
             program: crate::paths::shell(),
-            args: vec!["-l".into(), "-i".into(), "-c".into(), plain_claude(claude_id)],
+            args: vec!["-l".into(), "-i".into(), "-c".into(), plain_agent(kind, claude_id)],
             title_override: None,
         },
     } };
@@ -467,12 +501,12 @@ impl SessionPage {
         if self.state != State::Working || self.last_output.elapsed() < QUIET {
             return;
         }
-        let asking = self.kind == Kind::Claude && asks_on_screen(&self.terminal.read(cx).get_content());
+        let asking = self.kind.is_agent() && asks_on_screen(&self.terminal.read(cx).get_content());
         self.set_state(if asking { State::NeedsYou } else { State::YourTurn }, cx);
     }
 
-    /// The title Claude Code (or the shell) gives the terminal, else what
-    /// it runs and where.
+    /// The title Claude Code (or Antigravity / the shell) gives the terminal,
+    /// else what it runs and where.
     pub fn title(&self, cx: &App) -> String {
         if let Some(launch) = &self.launch {
             return launch.title.clone();
@@ -489,6 +523,7 @@ impl SessionPage {
         let on = self.server.as_ref().map(|s| format!(" on {}", s.name())).unwrap_or_default();
         match self.kind {
             Kind::Claude => format!("Claude Code in {folder}{on}"),
+            Kind::Agy => format!("Antigravity in {folder}{on}"),
             Kind::Shell => format!("Terminal in {folder}{on}"),
         }
     }
@@ -508,13 +543,17 @@ impl SessionPage {
         .detach();
     }
 
-    /// Stops claude mid-turn, as Esc in its terminal does. Claude Code
+    /// Stops the agent mid-turn, as Esc in its terminal does. Claude Code
     /// turns on the kitty keyboard protocol, so Esc goes as `CSI 27 u`.
     /// Claude Code's Stop hook doesn't run on an interrupt, so a launched
     /// session's state file is set to idle here, as that hook would; the
     /// next prompt's hook sets it working again.
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
-        self.terminal.update(cx, |t, _| t.input(b"\x1b[27u".to_vec()));
+        let bytes = match self.kind {
+            Kind::Agy => b"\x1b".to_vec(),
+            _ => b"\x1b[27u".to_vec(),
+        };
+        self.terminal.update(cx, move |t, _| t.input(bytes));
         if let Some(launch) = &self.launch {
             let _ = std::fs::write(launch.dir().join("state"), "idle");
         }
@@ -529,11 +568,11 @@ impl SessionPage {
     }
 
     /// The server it runs on, by name; None on this Mac.
-    /// A plain Claude Code tab's state as its hooks wrote it, on this Mac
+    /// A plain agent tab's state as its hooks wrote it, on this Mac
     /// (a server's file is there); None for a tab started before it had
     /// them, which goes by its screen.
     fn plain_state(&self) -> Option<String> {
-        if self.kind != Kind::Claude || self.server.is_some() {
+        if !self.kind.is_agent() || self.server.is_some() {
             return None;
         }
         let id = self.claude_id.as_deref()?;
@@ -579,12 +618,12 @@ impl SessionPage {
         self.changes.update(cx, |changes, _| changes.set_visible(show_changes));
     }
 
-    /// An Ask, or a plain Claude Code tab: what the tab column files under
+    /// An Ask, or a plain agent tab: what the tab column files under
     /// Asks.
     fn is_ask(&self) -> bool {
         match &self.launch {
             Some(launch) => launch.flow == crate::launch::Flow::Ask,
-            None => self.kind == Kind::Claude,
+            None => self.kind.is_agent(),
         }
     }
 

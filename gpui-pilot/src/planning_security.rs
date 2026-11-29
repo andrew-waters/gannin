@@ -15,8 +15,25 @@ use std::path::Path;
 /// the default.
 pub const MODELS: [(&str, &str); 3] = [("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5")];
 
-pub fn model_name(id: &str) -> &str {
-    MODELS.iter().find(|(m, _)| *m == id).map(|(_, n)| *n).unwrap_or(id)
+pub fn models_for(provider: crate::agent::Provider) -> Vec<(String, String)> {
+    match provider {
+        crate::agent::Provider::Claude => MODELS.iter().map(|(id, name)| ((*id).to_string(), (*name).to_string())).collect(),
+        crate::agent::Provider::Agy => crate::agent::models_for(provider)
+            .into_iter()
+            .filter_map(|(label, id)| id.map(|id| (id, label)))
+            .collect(),
+    }
+}
+
+pub fn model_name(id: &str) -> String {
+    if let Some((_, name)) = MODELS.iter().find(|(m, _)| *m == id) {
+        return (*name).to_string();
+    }
+    crate::agent::models_for(crate::agent::Provider::Agy)
+        .into_iter()
+        .find(|(_, m)| m.as_deref() == Some(id))
+        .map(|(label, _)| label)
+        .unwrap_or_else(|| id.to_string())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -146,8 +163,15 @@ The plan:
 
 /// The findings in claude's answer: the JSON object in it, wherever it is.
 pub fn parse(text: &str) -> Result<Vec<Finding>, String> {
-    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else { return Err(format!("it didn't answer with findings: {}", text.trim())) };
-    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).map_err(|e| format!("its answer wasn't JSON: {e}"))?;
+    let Some(value) = crate::agent::extract_json_value(text, |v| v.is_object() && v["findings"].is_array()) else {
+        let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else {
+            return Err(format!("it didn't answer with findings: {}", text.trim()));
+        };
+        return Err(match serde_json::from_str::<serde_json::Value>(&text[start..=end]) {
+            Ok(_) => "it didn't answer with findings".to_string(),
+            Err(e) => format!("its answer wasn't JSON: {e}"),
+        });
+    };
     let mut findings: Vec<Finding> = value["findings"].as_array().map(|a| a.iter().filter_map(|f| serde_json::from_value(f.clone()).ok()).collect()).unwrap_or_default();
     for (i, f) in findings.iter_mut().enumerate() {
         if f.id.trim().is_empty() {
@@ -157,9 +181,22 @@ pub fn parse(text: &str) -> Result<Vec<Finding>, String> {
     Ok(findings)
 }
 
-/// Runs the review: claude once, read only, in the harness, here or on
+/// Runs the review: headless and read only, in the harness, here or on
 /// the server. Blocks: call off the main thread.
 pub fn run(prompt: &str, model: &str, harness: &Path, server: Option<&crate::servers::Server>) -> Result<Vec<Finding>, String> {
+    let provider = if MODELS.iter().any(|(id, _)| *id == model) {
+        crate::agent::Provider::Claude
+    } else {
+        crate::agent::Provider::Agy
+    };
+    run_for(provider, prompt, model, harness, server)
+}
+
+pub fn run_for(provider: crate::agent::Provider, prompt: &str, model: &str, harness: &Path, server: Option<&crate::servers::Server>) -> Result<Vec<Finding>, String> {
+    if provider == crate::agent::Provider::Agy {
+        let text = crate::work_flow::ask_agent_on(provider, server, harness, prompt, Some(model), std::time::Duration::from_secs(10 * 60))?;
+        return parse(&text);
+    }
     use base64::Engine;
     let args = ["-p", "--model", model, "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"];
     let quoted: Vec<String> = args.iter().map(|a| quote(a)).collect();

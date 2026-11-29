@@ -400,12 +400,13 @@ impl AgreeView {
         let architecture: Vec<String> = self.state.architecture.iter().filter(|a| a.valid()).map(|a| a.path.trim().to_string()).collect();
         {
             let folder = self.launch.local_folder();
+            let agent = self.launch.provider.name();
             if let Some(missing) = architecture.iter().find(|p| !folder.join(p).is_file()) {
-                self.error = Some(format!("{missing} isn't in the session's folder yet. Ask Claude to write it there, or to drop it from the design."));
+                self.error = Some(format!("{missing} isn't in the session's folder yet. Ask {agent} to write it there, or to drop it from the design."));
                 return cx.notify();
             }
             if let Some(missing) = self.state.shape.screens.iter().filter_map(|s| s.image_path()).find(|p| !folder.join(p).is_file()) {
-                self.error = Some(format!("The screen {missing} isn't in the session's folder. Ask Claude to draw it again, or to drop its image."));
+                self.error = Some(format!("The screen {missing} isn't in the session's folder. Ask {agent} to draw it again, or to drop its image."));
                 return cx.notify();
             }
         }
@@ -1021,7 +1022,10 @@ impl Render for AgreeView {
             .gap_2()
             .child(heading("What gets filed"))
             .children(rows)
-            .child(quiet("Change a repository or a body by asking Claude in the session: it updates the plan, and this list follows.".into()));
+            .child(quiet(format!(
+                "Change a repository or a body by asking {} in the session: it updates the plan, and this list follows.",
+                self.launch.provider.name()
+            )));
         div()
             .size_full()
             .flex()

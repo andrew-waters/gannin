@@ -30,7 +30,14 @@ impl WorkState {
             WorkState::Working => "Working",
             WorkState::NeedsYou => "Needs you",
             WorkState::YourTurn => "Your turn",
-            WorkState::Exited => "Claude exited",
+            WorkState::Exited => "Session exited",
+        }
+    }
+
+    pub fn label_for(self, provider: crate::agent::Provider) -> String {
+        match self {
+            WorkState::Exited => format!("{} exited", provider.name()),
+            other => other.label().to_string(),
         }
     }
 
@@ -323,7 +330,7 @@ impl WorkPanel {
     pub fn new(data: WorkData, terminal: Option<AnyView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             let mut editor = editor::Editor::auto_height(1, 5, window, cx);
-            editor.set_placeholder_text("Tell claude something", window, cx);
+            editor.set_placeholder_text("Tell the agent something", window, cx);
             editor
         });
         let shortcuts = cx.new(|_| crate::shortcuts::ShortcutBar::new());
@@ -407,6 +414,8 @@ impl WorkPanel {
         panel.feedback_seeding = record.is_none() && !launch.pull_requests().is_empty();
         panel.feedback_sent = record.unwrap_or_default();
         panel.shortcuts.update(cx, |bar, cx| bar.set_place(&launch.org, &launch.harness_repo, cx));
+        let name = launch.provider.name();
+        panel.composer.update(cx, |editor, cx| editor.set_placeholder_text(&format!("Tell {name} something"), window, cx));
         panel.live = Some(Live { launch, terminal });
         panel._poll = Some(cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
@@ -548,6 +557,7 @@ impl WorkPanel {
     /// The strip for a live session, from its workflow and where it's got.
     fn live_strip(&self, flow: &crate::workflows::Workflow, dir: &std::path::Path) -> WorkflowRun {
         use crate::workflows::When;
+        let session_provider = self.provider();
         let run = crate::work_flow::read_run(dir).unwrap_or_default();
         let mut stages = Vec::new();
         let prepare = flow.steps_when(When::Prepare);
@@ -561,12 +571,26 @@ impl WorkPanel {
                 title: "Prepare".into(),
                 status,
                 note: String::new(),
-                steps: prepare.iter().map(|s| StepRun { name: s.label(&[]), provider: "Claude Code".into(), status, summary: if status == StageStatus::Done { "Its notes are in the session's brief.".into() } else { String::new() }, findings: vec![] }).collect(),
+                steps: prepare
+                    .iter()
+                    .map(|s| StepRun {
+                        name: s.label(&[]),
+                        provider: s.provider.as_deref().and_then(crate::agent::Provider::parse).unwrap_or(session_provider).label().into(),
+                        status,
+                        summary: if status == StageStatus::Done { "Its notes are in the session's brief.".into() } else { String::new() },
+                        findings: vec![],
+                    })
+                    .collect(),
             });
         }
         let merged = !self.data.prs.is_empty() && self.data.prs.iter().all(|p| p.state == PrState::Merged);
         let session = if merged { StageStatus::Done } else if self.data.state == WorkState::Starting { StageStatus::Waiting } else { StageStatus::Running };
-        stages.push(StageRun { title: "Session".into(), status: session, note: self.data.state.label().into(), steps: vec![StepRun { name: "Session".into(), provider: "Claude Code".into(), status: session, summary: "The terminal on the left.".into(), findings: vec![] }] });
+        stages.push(StageRun {
+            title: "Session".into(),
+            status: session,
+            note: self.data.state.label_for(session_provider),
+            steps: vec![StepRun { name: "Session".into(), provider: session_provider.label().into(), status: session, summary: "The terminal on the left.".into(), findings: vec![] }],
+        });
         let local = flow.steps_when(When::Local);
         if !local.is_empty() {
             let status = match run.local.status.as_str() {
@@ -594,7 +618,20 @@ impl WorkPanel {
                 _ => String::new(),
             };
             let steps = if run.local.steps.is_empty() {
-                local.iter().map(|s| StepRun { name: s.label(&[]), provider: if s.command.is_some() { "Command".into() } else { "Claude Code".into() }, status: StageStatus::Waiting, summary: "Runs when the session first pushes.".into(), findings: vec![] }).collect()
+                local
+                    .iter()
+                    .map(|s| StepRun {
+                        name: s.label(&[]),
+                        provider: if s.command.is_some() {
+                            "Command".into()
+                        } else {
+                            s.provider.as_deref().and_then(crate::agent::Provider::parse).unwrap_or(session_provider).label().into()
+                        },
+                        status: StageStatus::Waiting,
+                        summary: "Runs when the session first pushes.".into(),
+                        findings: vec![],
+                    })
+                    .collect()
             } else {
                 run.local
                     .steps
@@ -842,13 +879,22 @@ impl WorkPanel {
 
     /// Stop Claude: ends claude (Ctrl-C twice), keeping the shell and the
     /// worktree, to resume later.
-    fn stop_claude(&mut self, cx: &mut Context<Self>) {
+    fn provider(&self) -> crate::agent::Provider {
+        self.live.as_ref().map(|l| l.launch.provider).unwrap_or_else(crate::agent::default_provider)
+    }
+
+    fn esc_bytes(&self) -> &'static [u8] {
+        if self.provider() == crate::agent::Provider::Agy { b"\x1b" } else { b"\x1b[27u" }
+    }
+
+    fn stop_agent(&mut self, cx: &mut Context<Self>) {
         let Some(live) = &self.live else { return };
         let terminal = live.terminal.clone();
+        let bytes = if live.launch.provider == crate::agent::Provider::Agy { b"\x03".to_vec() } else { b"\x1b[99;5u".to_vec() };
         cx.spawn(async move |_, cx| {
-            terminal.update(cx, |t, _| t.input(b"\x1b[99;5u".to_vec()));
+            terminal.update(cx, |t, _| t.input(bytes.clone()));
             cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-            terminal.update(cx, |t, _| t.input(b"\x1b[99;5u".to_vec()));
+            terminal.update(cx, |t, _| t.input(bytes));
         })
         .detach();
     }
@@ -856,10 +902,11 @@ impl WorkPanel {
     /// Forget, after asking: the session leaves the pilot; its files stay.
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.data.folder.clone();
+        let agent = self.provider().name();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             "Forget this session?",
-            Some(&format!("Claude is ended and Gannin forgets the session. Its folder and worktrees stay at {folder} for you to remove with git worktree remove.")),
+            Some(&format!("{agent} is ended and Gannin forgets the session. Its folder and worktrees stay at {folder} for you to remove with git worktree remove.")),
             &["Forget Session", "Cancel"],
             cx,
         );
@@ -875,11 +922,12 @@ impl WorkPanel {
     /// pushed in them) and the session leaves the pilot.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.data.folder.clone();
+        let agent = self.provider().name();
         let worktrees: Vec<String> = self.data.worktrees.iter().map(|w| w.path.clone()).collect();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             "Finish this session?",
-            Some(&format!("Claude is ended, the worktrees in {folder} are removed with anything not pushed in them, and Gannin forgets the session.")),
+            Some(&format!("{agent} is ended, the worktrees in {folder} are removed with anything not pushed in them, and Gannin forgets the session.")),
             &["Finish and Remove Worktrees", "Cancel"],
             cx,
         );
@@ -1024,12 +1072,12 @@ impl WorkPanel {
     fn workflow_pane(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(run) = &self.data.workflow else { return div().into_any_element() };
         let Some(stage) = run.stages.get(self.stage) else { return div().into_any_element() };
-        let caption = match stage.title.as_str() {
-            "Prepare" => "Ran once before the session started; what they wrote is in its brief.",
-            "Session" => "The Claude Code session you can talk to, in the terminal.",
-            "Local review" => "Checks the work in the worktree before it leaves this Mac. Pushing and opening the PR wait until blockers and majors are fixed or answered, and every command passes.",
-            "On the PR" => "Reviewers on the open pull request, and the bots' comments for the session to deal with.",
-            _ => "Done when the PR is open, its checks pass and the bots' comments are dealt with.",
+        let caption: String = match stage.title.as_str() {
+            "Prepare" => "Ran once before the session started; what they wrote is in its brief.".into(),
+            "Session" => format!("The {} session you can talk to, in the terminal.", self.provider().label()),
+            "Local review" => "Checks the work in the worktree before it leaves this Mac. Pushing and opening the PR wait until blockers and majors are fixed or answered, and every command passes.".into(),
+            "On the PR" => "Reviewers on the open pull request, and the bots' comments for the session to deal with.".into(),
+            _ => "Done when the PR is open, its checks pass and the bots' comments are dealt with.".into(),
         };
         let holding = stage.status == StageStatus::Holding;
         div()
@@ -1193,7 +1241,10 @@ impl WorkPanel {
         match &self.plans {
             None => section.child(div().text_sm().text_color(theme.secondary).child("Looking in the harness")),
             Some(plans) if plans.is_empty() => section.child(
-                div().text_sm().text_color(theme.secondary).child("None in the harness yet. A plan claude commits there shows here once the harness is fetched again."),
+                div().text_sm().text_color(theme.secondary).child(format!(
+                    "None in the harness yet. A plan {} commits there shows here once the harness is fetched again.",
+                    self.provider().name()
+                )),
             ),
             Some(plans) => section.children(crate::harness::plan_rows("work-plan", plans, theme, cx)),
         }
@@ -1256,7 +1307,7 @@ impl WorkPanel {
                                             this.ask_away = false;
                                             cx.notify();
                                         }))
-                                        .child("Claude is asking"),
+                                        .child(format!("{} is asking", self.provider().name())),
                                 ),
                             )
                         } else {
@@ -1269,9 +1320,12 @@ impl WorkPanel {
     }
 
     fn mock_terminal_lines(&self) -> Vec<String> {
+        let agent = self.live.as_ref().map(|l| l.launch.provider).unwrap_or_default();
+        let label = agent.label();
+        let cmd = agent.binary();
         match self.data.state {
-            WorkState::Starting => vec!["Cloning acme/api into projects/api".into(), "Making the worktree issue-412-retry-webhooks".into(), "Starting claude".into()],
-            WorkState::Exited => vec!["> The PR is open and its checks pass.".into(), "".into(), "Claude Code has exited. This shell is in the harness; run claude --resume to go on.".into()],
+            WorkState::Starting => vec!["Cloning acme/api into projects/api".into(), "Making the worktree issue-412-retry-webhooks".into(), format!("Starting {cmd}")],
+            WorkState::Exited => vec!["> The PR is open and its checks pass.".into(), "".into(), format!("{label} has exited. This shell is in the harness; run {cmd} --resume to go on.")],
             _ => vec![
                 "> Work on acme/api#412: Retry failed webhooks with backoff".into(),
                 "".into(),
@@ -1282,7 +1336,7 @@ impl WorkPanel {
                 "⏺ Bash(cargo test webhooks)".into(),
                 "  ⎿  test result: ok. 14 passed".into(),
                 "".into(),
-                "(Claude's terminal shows here in a real session.)".into(),
+                format!("({label}'s terminal shows here in a real session.)"),
             ],
         }
     }
@@ -1331,8 +1385,8 @@ impl WorkPanel {
             .child(self.shortcuts.clone())
             .child(Self::button("work-send", "Send", false, running, theme).when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(window, cx)))))
             .child(Self::button("work-stop", "Stop", false, state == WorkState::Working, theme).when(state == WorkState::Working, |b| {
-                // Esc stops claude mid-turn, to say something else.
-                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\x1b[27u", cx)))
+                // Esc stops the agent mid-turn, to say something else.
+                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx)))
             }))
             .when_some(self.data.last_check, |d, passed| {
                 d.child(div().flex_none().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
@@ -1371,15 +1425,16 @@ impl WorkPanel {
                 cx.notify();
             }))
             .child("Answer in Terminal");
+        let agent = self.provider().name();
         match ask {
             Ask::Permission { tool, text, choices } => {
                 let title = match tool.as_str() {
-                    "Bash" => "Claude wants to run a command".to_string(),
-                    "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "Claude wants to change a file".to_string(),
-                    "WebFetch" | "WebSearch" => "Claude wants to go online".to_string(),
-                    "ExitPlanMode" => "Claude wants to leave planning and start making changes".to_string(),
-                    "" => "Claude needs your permission".to_string(),
-                    other => format!("Claude wants to use {other}"),
+                    "Bash" => format!("{agent} wants to run a command"),
+                    "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => format!("{agent} wants to change a file"),
+                    "WebFetch" | "WebSearch" => format!("{agent} wants to go online"),
+                    "ExitPlanMode" => format!("{agent} wants to leave planning and start making changes"),
+                    "" => format!("{agent} needs your permission"),
+                    other => format!("{agent} wants to use {other}"),
                 };
                 card.child(
                     div()
@@ -1400,7 +1455,7 @@ impl WorkPanel {
                         .gap_2()
                         // The terminal's own choices, each picked by its digit;
                         // without them, Allow (Return) and Deny (Esc).
-                        .child(Self::button("perm-deny", "Deny", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\x1b[27u", cx))))
+                        .child(Self::button("perm-deny", "Deny", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx))))
                         .map(|row| {
                             if choices.is_empty() {
                                 row.child(Self::button("perm-allow", "Allow", true, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\r", cx))))
@@ -1417,7 +1472,7 @@ impl WorkPanel {
             }
             Ask::Questions(questions) => {
                 let answered = self.picked.iter().filter(|p| !p.is_empty()).count();
-                let title = if questions.len() == 1 { "Claude is asking".to_string() } else { format!("Claude has {} questions", questions.len()) };
+                let title = if questions.len() == 1 { format!("{agent} is asking") } else { format!("{agent} has {} questions", questions.len()) };
                 card.child(
                     div()
                         .flex()
@@ -1633,9 +1688,12 @@ impl WorkPanel {
                     })
                     .child(markdown("work-issue-body", &d.issue_body, theme)),
             )
-            .child(
-                Self::section("Claude Code", theme)
-                    .child(Self::fact("State", div().flex().flex_row().items_center().gap_1p5().child(Self::dot(state.tint(theme), 8.)).child(state.label()), theme))
+            .child({
+                let provider = self.provider();
+                let name = provider.name();
+                let cmd = provider.binary();
+                Self::section(provider.label(), theme)
+                    .child(Self::fact("State", div().flex().flex_row().items_center().gap_1p5().child(Self::dot(state.tint(theme), 8.)).child(state.label_for(provider)), theme))
                     .child(Self::fact("Branch", div().font_family("SF Mono").text_xs().truncate().child(d.branch.clone()), theme))
                     .child(Self::fact("Worktree", div().text_xs().truncate().child(d.folder.clone()), theme))
                     .child(
@@ -1647,10 +1705,10 @@ impl WorkPanel {
                             .child(Self::button("work-finder", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Files" }, false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 cx.open_with_system(std::path::Path::new(&this.data.folder));
                             })))
-                            .child(Self::button("work-stop-resume", if state.running() { "Stop Claude" } else { "Resume" }, false, true, theme).on_click(cx.listener(
+                            .child(Self::button("work-stop-resume", if state.running() { format!("Stop {name}") } else { "Resume".into() }, false, true, theme).on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     if state.running() {
-                                        this.stop_claude(cx)
+                                        this.stop_agent(cx)
                                     } else {
                                         cx.emit(WorkEvent::Resume)
                                     }
@@ -1662,11 +1720,11 @@ impl WorkPanel {
                             .child(Self::button("work-forget", "Forget", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.forget(window, cx)))),
                     )
                     .child(div().text_xs().text_color(theme.secondary).child(if state.running() {
-                        "Stop Claude ends it and keeps the worktree, to resume later. Forget ends claude and takes the session out of Gannin; its files stay."
+                        format!("Stop {name} ends it and keeps the worktree, to resume later. Forget ends {name} and takes the session out of Gannin; its files stay.")
                     } else {
-                        "Resume starts claude again where the conversation left off. Move to Server takes it, its worktrees and the conversation to the window's server, to resume there. Forget takes the session out of Gannin; its files stay."
-                    })),
-            )
+                        format!("Resume starts {cmd} again where the conversation left off. Move to Server takes it, its worktrees and the conversation to the window's server, to resume there. Forget takes the session out of Gannin; its files stay.")
+                    }))
+            })
     }
 
     fn changes_pane(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1679,7 +1737,10 @@ impl WorkPanel {
                 .items_center()
                 .gap_2()
                 .child(div().font_weight(FontWeight::MEDIUM).child("No worktrees yet"))
-                .child(div().text_sm().text_center().text_color(theme.secondary).child("Claude adds a worktree for each repo the issue touches, and what it changes shows here as it works."))
+                .child(div().text_sm().text_center().text_color(theme.secondary).child(format!(
+                    "{} adds a worktree for each repo the issue touches, and what it changes shows here as it works.",
+                    self.provider().name()
+                )))
                 .into_any_element();
         }
         let uncommitted = self.uncommitted;
@@ -2044,7 +2105,7 @@ impl WorkPanel {
                             cx.notify();
                         }))
                         .child(div().size(px(13.)).rounded(px(3.)).border_1().border_color(if auto { theme.selected } else { theme.secondary }).when(auto, |d| d.bg(theme.selected)).flex().items_center().justify_center().text_color(theme.on_selected).child(if auto { "✓" } else { "" }))
-                        .child("Send new feedback to Claude"),
+                        .child(format!("Send new feedback to {}", self.provider().name())),
                 )
             })
     }
@@ -2305,7 +2366,10 @@ impl WorkPanel {
                         .child(div().flex().flex_row().justify_end().child(
                             Self::button(
                                 format!("send-ticked-{number}"),
-                                if ticked_n == 0 { "Send to Claude".to_string() } else { format!("Send {ticked_n} to Claude") },
+                                {
+                                    let name = self.provider().name();
+                                    if ticked_n == 0 { format!("Send to {name}") } else { format!("Send {ticked_n} to {name}") }
+                                },
                                 ticked_n > 0,
                                 running && ticked_n > 0,
                                 theme,
@@ -2329,13 +2393,15 @@ impl WorkPanel {
 
     fn activity_pane(&self, theme: &Theme) -> impl IntoElement {
         let d = &self.data;
+        let provider = self.provider();
+        let name = provider.name();
         div()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
             .child(
-                Self::section("Claude Code", theme)
+                Self::section(provider.label(), theme)
                     .child(Self::fact("Model", d.model.clone(), theme))
                     .when_some(d.cost, |el, cost| el.child(Self::fact("Cost", format!("${cost:.2}"), theme)))
                     .child(Self::fact("Context", format!("{}%", (d.context * 100.).round()), theme))
@@ -2348,9 +2414,9 @@ impl WorkPanel {
             .child(Self::section("Activity", theme).map(|el| {
                 if d.activity.is_empty() {
                     el.child(div().text_sm().text_color(theme.secondary).child(if d.state.running() {
-                        "Claude's activity shows here as it works."
+                        format!("{name}'s activity shows here as it works.")
                     } else {
-                        "Start the session to see what claude has been doing."
+                        format!("Start the session to see what {name} has been doing.")
                     }))
                 } else {
                     el.children(d.activity.iter().map(|(at, what)| {

@@ -12,6 +12,7 @@ use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, Focus
 /// What the form was filled in with.
 pub struct Started {
     pub flow: Flow,
+    pub provider: crate::agent::Provider,
     pub harness: String,
     /// The plan's topic, the question, or the change's note.
     pub text: String,
@@ -40,6 +41,7 @@ impl EventEmitter<FormEvent> for LaunchForm {}
 
 pub struct LaunchForm {
     flow: Flow,
+    provider: crate::agent::Provider,
     projects: Vec<Project>,
     project: usize,
     repo: Option<String>,
@@ -86,7 +88,7 @@ impl LaunchForm {
         let repo = projects.get(project).and_then(|p| p.repos.first().cloned());
         let focus = text.focus_handle(cx);
         window.focus(&focus, cx);
-        Self { flow, projects, project, repo, issue, text, extra, error: None, size: None, docs: Vec::new() }
+        Self { flow, provider: crate::agent::default_provider(), projects, project, repo, issue, text, extra, error: None, size: None, docs: Vec::new() }
     }
 
     /// Documents for a plan: picked, each not committed until ticked.
@@ -128,6 +130,7 @@ impl LaunchForm {
         }
         cx.emit(FormEvent::Start(Started {
             flow: self.flow,
+            provider: self.provider,
             harness: project.id.clone(),
             text,
             extra,
@@ -136,6 +139,12 @@ impl LaunchForm {
             size: self.size,
             docs: self.docs.clone(),
         }));
+    }
+}
+
+impl LaunchForm {
+    pub fn set_provider(&mut self, provider: crate::agent::Provider) {
+        self.provider = provider;
     }
 }
 
@@ -158,17 +167,18 @@ impl Render for LaunchForm {
                 .hover(|s| s.bg(theme.row_selected))
                 .child(text)
         };
+        let agent_name = self.provider.label();
         let (title, start, footer) = match self.flow {
             Flow::Plan => (
                 if self.issue.is_some() { "Plan This" } else { "New Initiative, Epic or Issue" },
                 "Start Planning",
-                "Claude runs the session in the project's harness and asks the room one question at a time, starting from the outcome: what changes, for whom, and how you'll know. The room approves each stage; at Agree, Gannin writes the plan and files the issues.".to_string(),
+                format!("{agent_name} runs the session in the project's harness and asks the room one question at a time, starting from the outcome: what changes, for whom, and how you'll know. The room approves each stage; at Agree, Gannin writes the plan and files the issues."),
             ),
             Flow::Ask => (
                 "New Ask",
                 "Start",
                 format!(
-                    "Claude Code runs in {} on this Mac, with its CLAUDE.md, skills and MCP servers. What it makes is saved in the session's files/ folder, and stays on this Mac unless you commit a file yourself.",
+                    "{agent_name} runs in {} on this Mac, with its instructions, skills and MCP servers. What it makes is saved in the session's files/ folder, and stays on this Mac unless you commit a file yourself.",
                     self.projects.get(self.project).map(|p| p.id.as_str()).unwrap_or("the harness")
                 ),
             ),
@@ -176,7 +186,7 @@ impl Render for LaunchForm {
                 "New Quick Change",
                 "Start",
                 format!(
-                    "For a snag, a tweak or a one-line fix: Claude Code starts on it straight away in {}, with a worktree and branch of its own, as Work on This does for an issue. No issue is filed for it.",
+                    "For a snag, a tweak or a one-line fix: {agent_name} starts on it straight away in {}, with a worktree and branch of its own, as Work on This does for an issue. No issue is filed for it.",
                     self.projects.get(self.project).map(|p| p.id.as_str()).unwrap_or("the harness")
                 ),
             ),
@@ -205,6 +215,13 @@ impl Render for LaunchForm {
             }))
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
             .when_some(self.issue.as_ref(), |d, issue| d.child(label(&format!("Planning {}#{}", issue.repo, issue.number))))
+            .child(label("Agent"))
+            .child(div().flex().flex_row().flex_wrap().gap_1().children(crate::agent::Provider::ALL.into_iter().enumerate().map(|(i, p)| {
+                chip(("form-agent", i), p.label().to_string(), self.provider == p).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.provider = p;
+                    cx.notify();
+                }))
+            })))
             .when(self.projects.len() > 1, |d| {
                 d.child(label("Project")).child(div().flex().flex_row().flex_wrap().gap_1().children(self.projects.iter().enumerate().map(|(i, p)| {
                     chip(("form-project", i), p.name.clone(), i == self.project).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -271,7 +288,10 @@ impl Render for LaunchForm {
                             }))
                             .child(div().flex().flex_row().child(chip(("form-doc-add", 0), "Add Documents".into(), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_docs(window, cx))))),
                     )
-                    .child(div().text_xs().text_color(theme.tertiary).child("Claude reads them in the session. Only those ticked go into the harness with the plan, where git keeps them: leave anything sensitive unticked."))
+                    .child(div().text_xs().text_color(theme.tertiary).child(format!(
+                        "{} reads them in the session. Only those ticked go into the harness with the plan, where git keeps them: leave anything sensitive unticked.",
+                        self.provider.name()
+                    )))
             })
             .when(self.flow != Flow::Ask, |d| {
                 d.child(label(if self.flow == Flow::Plan { "Prompt" } else { "Title" })).child(field(&self.extra))

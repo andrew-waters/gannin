@@ -47,7 +47,7 @@ pub struct PlanningPanel {
     review: Option<Review>,
     reviewing: bool,
     /// The model the next security review runs on.
-    review_model: &'static str,
+    review_model: String,
     /// What claude's doing, as the session's hooks last wrote it:
     /// starting, working, needs-you, idle or exited.
     claude: Option<String>,
@@ -200,9 +200,10 @@ impl PlanningPanel {
                                 this.approvals.reopen(now);
                                 this.approvals.save(&this.dir);
                                 let why = state.as_ref().and_then(|s| s.back.as_ref()).filter(|b| Stage::parse(&b.to) == Some(now)).map(|b| b.why.trim().trim_end_matches('.').to_string()).filter(|w| !w.is_empty());
+                                let agent = this.launch.provider.name();
                                 this.info = Some(match why {
-                                    Some(why) => format!("Claude took this back from {} to {}: {why}. It and every stage after need approving again.", before.title(), now.title()),
-                                    None => format!("Claude took this back from {} to {}. It and every stage after need approving again.", before.title(), now.title()),
+                                    Some(why) => format!("{agent} took this back from {} to {}: {why}. It and every stage after need approving again.", before.title(), now.title()),
+                                    None => format!("{agent} took this back from {} to {}. It and every stage after need approving again.", before.title(), now.title()),
                                 });
                             }
                             // Arrived at Agree: the room walks through it first.
@@ -255,7 +256,11 @@ impl PlanningPanel {
             folder,
             screen: None,
             reviewing: false,
-            review_model: security::MODELS[0].0,
+            review_model: security::models_for(crate::agent::default_provider())
+                .into_iter()
+                .next()
+                .map(|(id, _)| id)
+                .unwrap_or_else(|| security::MODELS[0].0.to_string()),
             claude: None,
             awaiting: None,
             resumed_from,
@@ -426,7 +431,8 @@ impl PlanningPanel {
         let text = self.comment.read(cx).text(cx).trim().to_string();
         let asked = self.state.as_ref().and_then(|s| s.back.clone()).filter(|b| Stage::parse(&b.to) == Some(to));
         if let (true, Some(asked)) = (text.is_empty(), asked) {
-            return self.back_because(to, format!("as Claude asked, {}", asked.why), window, cx);
+            let agent = self.launch.provider.name();
+            return self.back_because(to, format!("as {agent} asked, {}", asked.why), window, cx);
         }
         let why = if text.is_empty() { "the room sent it back".to_string() } else { self.take_comment(window, cx) };
         self.back_because(to, why, window, cx);
@@ -520,13 +526,14 @@ impl PlanningPanel {
     /// Claude's questions to the room, each option a button.
     fn question_box(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let single = self.questions.len() == 1 && !self.questions[0].multi;
+        let agent = self.launch.provider.name();
         let blocks = self.questions.iter().enumerate().map(|(qi, q)| {
             let picks = self.picked.get(qi).cloned().unwrap_or_default();
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().text_color(theme.secondary).child(if q.header.is_empty() { "Claude asks the room".to_string() } else { format!("Claude asks the room · {}", q.header) }))
+                .child(div().text_xs().text_color(theme.secondary).child(if q.header.is_empty() { format!("{agent} asks the room") } else { format!("{agent} asks the room · {}", q.header) }))
                 .child(div().text_base().font_weight(FontWeight::MEDIUM).child(q.question.clone()))
                 .when(q.multi, |d| d.child(div().text_xs().text_color(theme.tertiary).child("Pick any that apply.")))
                 .children(q.options.iter().enumerate().map(|(oi, (label, description, recommended))| {
@@ -588,6 +595,7 @@ impl PlanningPanel {
     fn back_request(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let asked = state.back.clone()?;
         let to = Stage::parse(&asked.to).filter(|s| s.index() < state.stage().index())?;
+        let agent = self.launch.provider.name();
         let why = asked.why.clone();
         Some(
             div()
@@ -599,7 +607,7 @@ impl PlanningPanel {
                 .border_1()
                 .border_color(theme.orange().opacity(0.6))
                 .bg(theme.orange().opacity(0.08))
-                .child(div().text_xs().text_color(theme.orange()).child(format!("Claude asks to go back to {}", to.title())))
+                .child(div().text_xs().text_color(theme.orange()).child(format!("{agent} asks to go back to {}", to.title())))
                 .when(!why.is_empty(), |d| d.child(div().text_sm().child(why.clone())))
                 .child(
                     div()
@@ -609,14 +617,14 @@ impl PlanningPanel {
                         .gap_2()
                         .child(div().flex_1().min_w_0().text_xs().text_color(theme.tertiary).child(format!("{} and every stage after it will need approving again.", to.title())))
                         .child(button("plan-back-asked", format!("Go Back to {}", to.title()), true, theme).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.back_because(to, format!("as Claude asked, {why}"), window, cx)
+                            this.back_because(to, format!("as {agent} asked, {why}"), window, cx)
                         }))),
                 )
                 .into_any_element(),
         )
     }
 
-    /// What Claude last said, when it's the room's turn.
+    /// What the agent last said, when it's the room's turn.
     fn said(&self, theme: &Theme, panel: &gpui::WeakEntity<PlanningPanel>) -> Option<gpui::AnyElement> {
         if !matches!(self.claude.as_deref(), Some("idle")) {
             return None;
@@ -632,7 +640,7 @@ impl PlanningPanel {
                 .border_1()
                 .border_color(theme.selected.opacity(0.5))
                 .bg(theme.selected.opacity(0.06))
-                .child(div().text_xs().text_color(theme.secondary).child("Claude says"))
+                .child(div().text_xs().text_color(theme.secondary).child(format!("{} says", self.launch.provider.name())))
                 .child(rich("plan-last-said", &text, theme, panel))
                 .child(div().text_xs().text_color(theme.tertiary).child("Answer below, or use the buttons."))
                 .into_any_element(),
@@ -695,7 +703,7 @@ impl PlanningPanel {
         let at = at.min(slides.len().saturating_sub(1));
         let slide = slides[at];
         let panel = cx.entity().downgrade();
-        let ctx = crate::planning_recap::Context { state: &state, review: self.review.as_ref(), approvals: &self.approvals, folder: &self.folder, panel: &panel };
+        let ctx = crate::planning_recap::Context { state: &state, review: self.review.as_ref(), approvals: &self.approvals, folder: &self.folder, panel: &panel, agent: self.launch.provider.name() };
         let count = slides.len();
         let content = crate::planning_recap::slide(slide, &ctx, theme);
         let step = move |this: &mut Self, by: i32, cx: &mut Context<Self>| {
@@ -816,7 +824,8 @@ impl PlanningPanel {
                 .border_l_1()
                 .border_color(theme.border)
                 .child(div().flex_none().px_4().pt_4().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.tertiary).child("CONVERSATION"))
-                .child(
+                .child({
+                    let agent = self.launch.provider.name();
                     div()
                         .id("plan-thread")
                         .flex_1()
@@ -828,8 +837,8 @@ impl PlanningPanel {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .when(self.thread.is_empty(), |d| d.child(quiet("The room and Claude's conversation shows here.".into(), theme)))
-                        // A chat: Claude's on the left in grey, the room's on the right.
+                        .when(self.thread.is_empty(), |d| d.child(quiet(format!("The room and {agent}'s conversation shows here."), theme)))
+                        // A chat: the agent's on the left in grey, the room's on the right.
                         .children(self.thread.iter().enumerate().map(|(i, (room, text))| {
                             div()
                                 .flex()
@@ -837,7 +846,7 @@ impl PlanningPanel {
                                 .gap_0p5()
                                 .when(*room, |d| d.pl(px(28.)).items_end())
                                 .when(!*room, |d| d.pr(px(28.)))
-                                .child(div().text_xs().text_color(if *room { theme.selected } else { theme.secondary }).child(if *room { "The room" } else { "Claude" }))
+                                .child(div().text_xs().text_color(if *room { theme.selected } else { theme.secondary }).child(if *room { "The room" } else { agent }))
                                 .child(if *room {
                                     div().px_3().py_2().rounded_lg().bg(theme.selected.opacity(0.14)).text_sm().child(text.clone()).into_any_element()
                                 } else {
@@ -845,8 +854,8 @@ impl PlanningPanel {
                                 })
                         }))
                         // What's happening now, at the foot of the thread.
-                        .children(self.live(theme, cx)),
-                )
+                        .children(self.live(theme, cx))
+                })
                 .when(self.composer_in_thread(), |d| d.child(div().flex_none().p_3().border_t_1().border_color(theme.border).child(self.composer(theme, cx))))
                 .into_any_element(),
         )
@@ -857,13 +866,14 @@ impl PlanningPanel {
     /// a stage to go back to).
     fn live(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut out = Vec::new();
+        let agent = self.launch.provider.name();
         let bubble = |text: String| -> gpui::AnyElement {
             div()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .pr(px(28.))
-                .child(div().text_xs().text_color(theme.secondary).child("Claude"))
+                .child(div().text_xs().text_color(theme.secondary).child(agent))
                 .child(
                     div()
                         .flex()
@@ -880,7 +890,7 @@ impl PlanningPanel {
                 .into_any_element()
         };
         if self.reviewing {
-            out.push(bubble(format!("{} is reviewing the shape and the design for security", security::model_name(self.review_model))));
+            out.push(bubble(format!("{} is reviewing the shape and the design for security", security::model_name(&self.review_model))));
         }
         if let Some(card) = self.permission_box(theme, cx) {
             out.push(card);
@@ -990,14 +1000,16 @@ impl PlanningPanel {
     /// buttons, as the Work panel shows it.
     fn permission_box(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (tool, text, choices) = self.permission.clone()?;
+        let agent = self.launch.provider.name();
+        let esc = if self.launch.provider == crate::agent::Provider::Agy { b"\x1b".as_slice() } else { b"\x1b[27u".as_slice() };
         let title = match tool.as_str() {
-            "Bash" => "Claude wants to run a command".to_string(),
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "Claude wants to change a file".to_string(),
-            "WebFetch" | "WebSearch" => "Claude wants to go online".to_string(),
-            "" => "Claude needs your permission".to_string(),
-            other => format!("Claude wants to use {other}"),
+            "Bash" => format!("{agent} wants to run a command"),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => format!("{agent} wants to change a file"),
+            "WebFetch" | "WebSearch" => format!("{agent} wants to go online"),
+            "" => format!("{agent} needs your permission"),
+            other => format!("{agent} wants to use {other}"),
         };
-        let buttons = div().flex().flex_row().flex_wrap().justify_end().gap_1p5().child(button("plan-perm-deny", "Deny", false, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press(b"\x1b[27u".to_vec(), cx)))).map(|row| {
+        let buttons = div().flex().flex_row().flex_wrap().justify_end().gap_1p5().child(button("plan-perm-deny", "Deny", false, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.press(esc.to_vec(), cx)))).map(|row| {
             if choices.is_empty() {
                 row.child(button("plan-perm-allow", "Allow", true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press(b"\r".to_vec(), cx))))
             } else {
@@ -1038,28 +1050,30 @@ impl PlanningPanel {
             .border_color(theme.selected.opacity(0.5))
             .bg(theme.selected.opacity(0.06))
             .child(spinner("plan-taking-spinner", px(14.), theme.selected))
-            .child(div().text_sm().child("Claude is taking in what the room said"))
+            .child(div().text_sm().child(format!("{} is taking in what the room said", self.launch.provider.name())))
             .into_any_element()
     }
 
-    /// What's happening now, beside the stages: a spinner while claude (or
+    /// What's happening now, beside the stages: a spinner while the agent (or
     /// the security review) is at work, else whose turn it is.
     fn activity(&self, theme: &Theme) -> Option<gpui::AnyElement> {
         let stage = self.stage().title().to_lowercase();
+        let agent = self.launch.provider.name();
+        let label = self.launch.provider.label();
         let (text, busy, tint): (String, bool, gpui::Hsla) = if self.reviewing {
-            (format!("{} is reviewing the shape and the design for security", security::model_name(self.review_model)), true, theme.selected)
+            (format!("{} is reviewing the shape and the design for security", security::model_name(&self.review_model)), true, theme.selected)
         } else {
             match self.claude.as_deref() {
-                _ if !self.questions.is_empty() => ("Claude is waiting for the room".into(), false, theme.orange()),
-                None | Some("starting") => ("Claude is starting the session".into(), true, theme.selected),
+                _ if !self.questions.is_empty() => (format!("{agent} is waiting for the room"), false, theme.orange()),
+                None | Some("starting") => (format!("{agent} is starting the session"), true, theme.selected),
                 Some("working") => match self.state.as_ref().and_then(|s| s.scouting_now.as_ref()) {
-                    Some(s) => (format!("Claude is reading the code: {}", s.why), true, theme.selected),
-                    None if self.state.is_none() => ("Claude is reading the topic and what was shared".into(), true, theme.selected),
-                    None => (format!("Claude is working on {stage}"), true, theme.selected),
+                    Some(s) => (format!("{agent} is reading the code: {}", s.why), true, theme.selected),
+                    None if self.state.is_none() => (format!("{agent} is reading the topic and what was shared"), true, theme.selected),
+                    None => (format!("{agent} is working on {stage}"), true, theme.selected),
                 },
-                Some("needs-you") if self.permission.is_some() => ("Claude needs permission".into(), false, theme.orange()),
-                Some("needs-you") => ("Claude is waiting for the room".into(), false, theme.orange()),
-                Some("exited") => ("Claude Code has stopped: resume it in the terminal".into(), false, theme.critical()),
+                Some("needs-you") if self.permission.is_some() => (format!("{agent} needs permission"), false, theme.orange()),
+                Some("needs-you") => (format!("{agent} is waiting for the room"), false, theme.orange()),
+                Some("exited") => (format!("{label} has stopped: resume it in the terminal"), false, theme.critical()),
                 Some(_) => ("The room's turn".into(), false, theme.secondary),
             }
         };
@@ -1091,6 +1105,7 @@ impl PlanningPanel {
     /// and the room's comments go to claude about it.
     fn shape_view(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let shape = &state.shape;
+        let agent = self.launch.provider.name();
         let panel = cx.entity().downgrade();
         // Only what's missing, called out: with everything there, nothing.
         let missing: Vec<&str> = [(shape.tools.node == Some(false), "Node"), (shape.tools.browser == Some(false), "a headless browser")].into_iter().filter(|(m, _)| *m).map(|(_, n)| n).collect();
@@ -1105,7 +1120,7 @@ impl PlanningPanel {
                 .border_color(theme.orange().opacity(0.6))
                 .bg(theme.orange().opacity(0.08))
                 .child(div().text_sm().text_color(theme.orange()).child(format!(
-                    "The machine running this session has no {}, so the screens are wireframes Claude draws, not screenshots of a running mock.",
+                    "The machine running this session has no {}, so the screens are wireframes {agent} draws, not screenshots of a running mock.",
                     missing.join(" and no ")
                 )))
                 .when(!shape.tools.note.is_empty(), |d| d.child(div().text_xs().text_color(theme.secondary).child(shape.tools.note.clone())))
@@ -1174,10 +1189,10 @@ impl PlanningPanel {
                 )
                 .child(match s.image_path() {
                     Some(path) => div().h(px(420.)).rounded_md().bg(gpui::white()).child(gpui::img(self.folder.join(path)).size_full().object_fit(gpui::ObjectFit::Contain)).into_any_element(),
-                    None if s.wireframe.trim().is_empty() => quiet("Claude hasn't drawn this screen yet.".into(), theme).into_any_element(),
+                    None if s.wireframe.trim().is_empty() => quiet(format!("{agent} hasn't drawn this screen yet."), theme).into_any_element(),
                     None => markdown(&format!("plan-screen-large-{}", s.id), &s.wireframe, theme).into_any_element(),
                 })
-                .child(quiet(format!("What the room says now goes to Claude about {}.", s.id), theme))
+                .child(quiet(format!("What the room says now goes to {agent} about {}.", s.id), theme))
         });
         let cards = shape.screens.iter().map(|s| {
             let id = s.id.clone();
@@ -1243,7 +1258,7 @@ impl PlanningPanel {
                 .rounded_md()
                 .bg(theme.tile)
                 .child(div().flex_1().min_w_0().text_xs().text_color(theme.secondary).child(format!("{ids} {} listed but not drawn yet.", if undrawn.len() == 1 { "is" } else { "are" })))
-                .child(button("plan-draw-screens", "Ask Claude to Draw Them", true, theme).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                .child(button("plan-draw-screens", format!("Ask {agent} to Draw Them"), true, theme).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.send(
                         format!("From the room, on shape: draw the screens now ({ids}). Draw each as an SVG wireframe at `shape/<id>.svg` beside the state file, unless the room has asked for a running mock, and set each screen's `image`."),
                         window,
@@ -1260,17 +1275,19 @@ impl PlanningPanel {
             .when(!shape.flows.is_empty(), |d| d.child(heading("Flows", theme)).children(flows))
             .when(!shape.screens.is_empty(), |d| d.child(heading("Screens", theme)).children(draw).children(large).child(div().flex().flex_row().flex_wrap().gap_2().children(cards)))
             .when(!unshaped.is_empty() && !shape.is_empty(), |d| d.child(div().text_xs().text_color(theme.orange()).child(format!("Not in any flow or screen yet: {}", unshaped.join(", ")))))
-            .when(shape.is_empty(), |d| d.child(quiet("Nothing yet: Claude draws the flows, then the screens, as the room answers.".into(), theme)))
+            .when(shape.is_empty(), |d| d.child(quiet(format!("Nothing yet: {agent} draws the flows, then the screens, as the room answers."), theme)))
             .into_any_element()
     }
 
     /// The security review: the model to run it on, Run, and what it found
     /// with claude's answer to each.
     fn security_view(&self, state: &State, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let models = div().flex().flex_row().gap_1().children(security::MODELS.iter().map(|(id, name)| {
-            let id: &'static str = id;
-            button(SharedString::from(format!("plan-review-model-{id}")), *name, self.review_model == id, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.review_model = id;
+        let model_list = security::models_for(crate::agent::default_provider());
+        let models = div().flex().flex_row().flex_wrap().gap_1().children(model_list.into_iter().map(|(id, name)| {
+            let on = self.review_model == id;
+            let picked = id.clone();
+            button(SharedString::from(format!("plan-review-model-{id}")), name, on, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.review_model = picked.clone();
                 cx.notify();
             }))
         }));
@@ -1282,13 +1299,14 @@ impl PlanningPanel {
             "Run Security Review".to_string()
         };
         let status = match &self.review {
-            _ if self.reviewing => Some(format!("{} is reading the shape, the design and the code it touches.", security::model_name(self.review_model))),
+            _ if self.reviewing => Some(format!("{} is reading the shape, the design and the code it touches.", security::model_name(&self.review_model))),
             None => Some("Another model reviews the shape and the design before the room approves it.".to_string()),
             Some(r) if r.error.is_some() => Some(format!("The review didn't finish: {}", r.error.clone().unwrap_or_default())),
             Some(r) if r.fingerprint != security::fingerprint(state) => Some(format!("{} reviewed an earlier version: the shape or design has changed since.", security::model_name(&r.model))),
             Some(r) if r.findings.is_empty() => Some(format!("{} found nothing.", security::model_name(&r.model))),
             Some(r) => Some(format!("{} found {}.", security::model_name(&r.model), r.findings.len())),
         };
+        let agent = self.launch.provider.name();
         let findings = self.review.iter().flat_map(|r| r.findings.iter()).map(|f| {
             let answer = state.security.iter().find(|a| a.id.eq_ignore_ascii_case(&f.id));
             let tint = match f.severity.to_lowercase().as_str() {
@@ -1314,8 +1332,8 @@ impl PlanningPanel {
                 .when(!f.place.is_empty(), |d| d.child(quiet(format!("Where: {}", f.place), theme)))
                 .when(!f.recommendation.is_empty(), |d| d.child(quiet(format!("Recommends: {}", f.recommendation), theme)))
                 .child(match answer {
-                    Some(a) => div().text_sm().text_color(theme.selected).child(format!("Claude: {}", a.response)),
-                    None if f.blocking() => div().text_xs().text_color(theme.orange()).child("Waiting for Claude's answer."),
+                    Some(a) => div().text_sm().text_color(theme.selected).child(format!("{agent}: {}", a.response)),
+                    None if f.blocking() => div().text_xs().text_color(theme.orange()).child(format!("Waiting for {agent}'s answer.")),
                     None => quiet("No answer needed before approving.".into(), theme),
                 })
         });
@@ -1473,7 +1491,7 @@ impl Render for PlanningPanel {
                             cx.notify();
                         }))),
                 )
-                .when_some(big.screen.clone(), |d, id| d.child(div().px_4().pt_2().text_xs().text_color(theme.secondary).child(format!("What the room says now goes to Claude about {id}."))))
+                .when_some(big.screen.clone(), |d, id| d.child(div().px_4().pt_2().text_xs().text_color(theme.secondary).child(format!("What the room says now goes to {} about {id}.", self.launch.provider.name()))))
                 // Pinned inside the card, so it's fitted to the space rather
                 // than drawn at its own size.
                 .child(if big.fit {
@@ -1532,7 +1550,7 @@ impl Render for PlanningPanel {
                 } else {
                     None
                 })
-                .child(quiet("The plan shows here as Claude writes it, from the room's answers.".into()))
+                .child(quiet(format!("The plan shows here as {} writes it, from the room's answers.", self.launch.provider.name())))
                 .into_any_element(),
             Some(state) => {
                 // Left: the stage in hand, in full, with what's happening now.
@@ -1574,11 +1592,12 @@ impl Render for PlanningPanel {
                     } else if let Some(asked) = self.back_request(state, &theme, cx) {
                         Some(asked)
                     } else if self.questions.is_empty() {
-                        self.said(&theme, &cx.entity().downgrade()).or_else(|| now_box(state, &theme))
+                        self.said(&theme, &cx.entity().downgrade()).or_else(|| now_box(state, self.launch.provider.name(), &theme))
                     } else {
                         Some(self.question_box(&theme, cx))
                     }
                 };
+                let agent = self.launch.provider.name();
                 let left = div()
                     .id("plan-stage")
                     .flex_1().min_w_0()
@@ -1593,8 +1612,8 @@ impl Render for PlanningPanel {
                     .children(now)
                     .child(match shown {
                         Stage::Shape => self.shape_view(state, &theme, cx),
-                        Stage::Design => div().flex().flex_col().gap_1().child(stage_view(shown, state, &self.approvals, &theme, &cx.entity().downgrade())).child(self.security_view(state, &theme, cx)).into_any_element(),
-                        _ => stage_view(shown, state, &self.approvals, &theme, &cx.entity().downgrade()),
+                        Stage::Design => div().flex().flex_col().gap_1().child(stage_view(shown, state, &self.approvals, agent, &theme, &cx.entity().downgrade())).child(self.security_view(state, &theme, cx)).into_any_element(),
+                        _ => stage_view(shown, state, &self.approvals, agent, &theme, &cx.entity().downgrade()),
                     })
                     .children(decisions(state, shown, &theme));
                 // Right: what's been settled, compact, so the room keeps it in view.
@@ -1663,7 +1682,7 @@ impl Render for PlanningPanel {
                             button(SharedString::from(format!("plan-back-{}", s.key())), format!("Go Back to {}", s.title()), false, &theme).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.back(s, window, cx)))
                         }))
                         .child(div().flex_1().min_w_0())
-                        .when(approved, |d| d.child(div().text_xs().text_color(theme.secondary).child("Approved; waiting for Claude to move on.")))
+                        .when(approved, |d| d.child(div().text_xs().text_color(theme.secondary).child(format!("Approved; waiting for {} to move on.", self.launch.provider.name()))))
                         .when(!approved && !unmet.is_empty(), |d| {
                             d.child(button("plan-approve-anyway", "Approve Anyway", false, &theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.approve(true, window, cx))))
                         })
@@ -1944,23 +1963,23 @@ fn ided(id: &str, text: &str, tint: gpui::Hsla) -> gpui::Div {
 
 /// What's happening now: the question waiting for the room, what claude's
 /// reading, or that it's the room's turn to say whether the stage is right.
-fn now_box(state: &State, theme: &Theme) -> Option<gpui::AnyElement> {
+fn now_box(state: &State, agent: &str, theme: &Theme) -> Option<gpui::AnyElement> {
     let boxed = || div().flex().flex_col().gap_1().p_3().rounded_md().border_1().border_color(theme.selected.opacity(0.5)).bg(theme.selected.opacity(0.06));
     if let Some(s) = &state.scouting_now {
-        return Some(boxed().child(div().text_xs().text_color(theme.secondary).child("Claude is reading the code")).child(s.why.clone()).into_any_element());
+        return Some(boxed().child(div().text_xs().text_color(theme.secondary).child(format!("{agent} is reading the code"))).child(s.why.clone()).into_any_element());
     }
     let stage = state.stage();
     (stage != Stage::Agree && state.unmet(stage).is_empty())
-        .then(|| boxed().child(div().text_sm().child(format!("Is {} right? Say so below, or tell Claude what to change.", stage.title().to_lowercase()))).into_any_element())
+        .then(|| boxed().child(div().text_sm().child(format!("Is {} right? Say so below, or tell {agent} what to change.", stage.title().to_lowercase()))).into_any_element())
 }
 
 /// A stage in full, as the room works on it.
-fn stage_view(stage: Stage, state: &State, _approvals: &Approvals, theme: &Theme, panel: &gpui::WeakEntity<PlanningPanel>) -> gpui::AnyElement {
+fn stage_view(stage: Stage, state: &State, _approvals: &Approvals, agent: &str, theme: &Theme, panel: &gpui::WeakEntity<PlanningPanel>) -> gpui::AnyElement {
     let o = &state.outcome;
     let r = &state.requirement;
     let uncovered: Vec<String> = state.uncovered().iter().map(|c| c.id.clone()).collect();
     let col = div().flex().flex_col().gap_1();
-    let nothing = |what: &str| quiet(format!("Nothing yet: Claude fills in {what} as the room answers."), theme);
+    let nothing = |what: &str| quiet(format!("Nothing yet: {agent} fills in {what} as the room answers."), theme);
     match stage {
         Stage::Outcome => col
             .when(!state.title.is_empty(), |d| d.child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(state.title.clone())))

@@ -73,6 +73,13 @@ pub struct Launch {
     /// The server it runs on (from the window's folder); None is this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<crate::servers::Server>,
+    /// Which CLI runs this session; persisted so restarts resume on the same
+    /// provider even if the global default changes.
+    #[serde(default)]
+    pub provider: crate::agent::Provider,
+    /// Optional model override for this session (None = CLI default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Launch {
@@ -91,11 +98,20 @@ impl Launch {
             // Set from the window's folder (`Workspace::place`): a session
             // runs where the window's harness is.
             server: None,
+            provider: crate::agent::default_provider(),
+            model: None,
         }
     }
 
     pub fn claude_id(&self) -> String {
-        self.id.to_lowercase()
+        match self.provider {
+            crate::agent::Provider::Claude => self.id.to_lowercase(),
+            crate::agent::Provider::Agy => std::fs::read_to_string(self.dir().join("agent_id"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.id.to_lowercase()),
+        }
     }
 
     /// The session's own folder. `~/.gannin/sessions/<id>` indexes them:
@@ -148,6 +164,41 @@ impl Launch {
         std::fs::read_to_string(self.dir().join("pr")).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
     }
 
+    fn write_agy_hooks(&self, disallow_edits: bool, gate: bool) -> std::io::Result<()> {
+        let dir = self.dir();
+        let hook_path = dir.join("agy-hook.py");
+        let script = crate::agent::agy_hook_script(&dir, Some(&self.id), disallow_edits, gate, self.unattended, None);
+        if std::fs::read_to_string(&hook_path).ok().as_deref() != Some(script.as_str()) {
+            std::fs::write(&hook_path, script)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
+        }
+        let hooks = crate::agent::agy_hooks_json(&hook_path.to_string_lossy());
+        let hooks_path = dir.join("hooks.json");
+        if std::fs::read_to_string(&hooks_path).ok().as_deref() != Some(hooks.as_str()) {
+            std::fs::write(&hooks_path, hooks)?;
+        }
+        Ok(())
+    }
+
+    /// Refreshes generated `agy` hook files when reopening an existing session.
+    pub fn refresh_hooks(&self) {
+        if self.provider != crate::agent::Provider::Agy {
+            return;
+        }
+        let prev = std::fs::read_to_string(self.dir().join("agy-hook.py")).unwrap_or_default();
+        let disallow_edits = if prev.is_empty() {
+            matches!(self.flow, Flow::Review | Flow::Ask)
+        } else {
+            prev.contains("DISALLOW_EDITS = True")
+        };
+        let gate = prev.contains("GATE = True");
+        let _ = self.write_agy_hooks(disallow_edits, gate);
+    }
+
     /// Writes the brief, the hooks and the start script, and the session's
     /// record; `extra` adds files the flow needs (Ask's context README).
     pub fn prepare(&self, brief: &str, prompt: &str, disallow_edits: bool, gate: bool) -> std::io::Result<()> {
@@ -163,8 +214,15 @@ impl Launch {
             std::os::unix::fs::symlink(&dir, &entry)?;
         }
         std::fs::write(dir.join("brief.md"), brief)?;
-        let gap = self.unattended.map(|minutes| crate::schedule::gap_hook(&self.id, minutes));
-        std::fs::write(dir.join("settings.json"), settings_json(&dir, gate, gap))?;
+        match self.provider {
+            crate::agent::Provider::Claude => {
+                let gap = self.unattended.map(|minutes| crate::schedule::gap_hook(&self.id, minutes));
+                std::fs::write(dir.join("settings.json"), settings_json(&dir, gate, gap))?;
+            }
+            crate::agent::Provider::Agy => {
+                self.write_agy_hooks(disallow_edits, gate)?;
+            }
+        }
         std::fs::write(dir.join("start.sh"), self.start_script(prompt, disallow_edits))?;
         std::fs::write(dir.join("state"), "starting")?;
         std::fs::write(dir.join("session.json"), serde_json::to_vec_pretty(self).unwrap_or_default())?;
@@ -173,6 +231,9 @@ impl Launch {
 
     /// `SessionScript.harnessStart`, as Gannin writes it.
     pub fn start_script(&self, prompt: &str, disallow_edits: bool) -> String {
+        if self.provider == crate::agent::Provider::Agy {
+            return self.agy_start_script(prompt, disallow_edits);
+        }
         // Unattended: auto mode (never a laxer one), and it can't merge.
         let disallowed = match (disallow_edits, self.unattended.is_some()) {
             (true, false) => " --disallowedTools 'Edit,MultiEdit,Write,NotebookEdit'".to_string(),
@@ -244,9 +305,9 @@ fi
 cd "$harness" || fail "The harness isn't there."
 command -v claude >/dev/null 2>&1 || fail "claude isn't on your PATH. Install Claude Code, then Resume the session."
 if [ -e "$session/started" ]; then
-  claude --resume "$id"{disallowed} --settings "$folder/.gannin/settings.json"
+  claude --resume "$id"{disallowed}{model_flag} --settings "$folder/.gannin/settings.json"
 else
-  claude --session-id "$id"{disallowed} --settings "$folder/.gannin/settings.json" {prompt}
+  claude --session-id "$id"{disallowed}{model_flag} --settings "$folder/.gannin/settings.json" {prompt}
 fi
 printf exited > "$session/state"
 note "Claude Code has exited. This shell is in the harness; run claude --resume $id to go on."
@@ -257,7 +318,107 @@ exec "${{SHELL:-bash}}" -l
             harness_repo = quote(&self.harness_repo),
             id = quote(&self.claude_id()),
             branch = quote(&format!(".worktrees/{}", self.branch)),
+            model_flag = self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(|m| format!(" --model {}", quote(m))).unwrap_or_default(),
             prompt = quote(prompt),
+        )
+    }
+
+    fn agy_start_script(&self, prompt: &str, disallow_edits: bool) -> String {
+        let mode_flag = match (disallow_edits, self.unattended.is_some()) {
+            (true, _) => " --mode plan",
+            (false, true) => " --mode auto",
+            (false, false) => "",
+        };
+        let about = match &self.subject {
+            Some(s) => format!("{}#{}", s.repo, s.number),
+            None => self.title.clone(),
+        };
+        let mut copies = String::new();
+        if self.flow == Flow::Ask {
+            copies.push_str("mkdir -p \"$folder/files\"\nrm -rf \"$folder/context\" && cp -R \"$session/context\" \"$folder/context\"\n");
+        }
+        if self.flow == Flow::QuickChange {
+            copies.push_str("if [ -d \"$session/attachments\" ]; then mkdir -p \"$folder/.gannin/attachments\" && cp -R \"$session/attachments/.\" \"$folder/.gannin/attachments/\"; fi\n");
+        }
+        if self.flow == Flow::Plan {
+            copies.push_str("mkdir -p \"$folder/docs\"\nif [ -d \"$session/docs\" ]; then cp -R \"$session/docs/.\" \"$folder/docs/\"; fi\n");
+        }
+        // Prefix paths in the prompt relative to $harness if running from $folder, or
+        // keep $harness as workspace via --add-dir while cwd=$folder isolates .agents/hooks.json.
+        let agy_prompt = format!(
+            "{prompt}\n\nNote: the team's harness is at {harness_disp} (added to your workspace); this session's folder is . (relative to your cwd, or {branch} inside the harness).",
+            harness_disp = self.harness_path.display(),
+            branch = format!(".worktrees/{}", self.branch),
+        );
+        format!(
+            r#"# Written by the Gannin pilot (agy) for {about}. Run in the session's terminal.
+session={session}
+harness={harness}
+harness_repo={harness_repo}
+folder="$harness"/{branch}
+
+note() {{ printf '\033[90m%s\033[0m\n' "$1"; }}
+warn() {{ printf '\033[33mGannin: %s\033[0m\n' "$1"; }}
+fail() {{
+  printf '\033[31mGannin: %s\033[0m\n' "$1"
+  if [ -d "$harness" ]; then cd "$harness"; else cd; fi
+  exec "${{SHELL:-bash}}" -l
+}}
+
+if [ ! -e "$harness/.git" ]; then
+  note "Cloning the harness, $harness_repo, into $harness"
+  mkdir -p "$(dirname "$harness")"
+  if command -v gh >/dev/null 2>&1; then
+    gh repo clone "$harness_repo" "$harness" || fail "Couldn't clone the harness, $harness_repo."
+  else
+    git clone "https://github.com/$harness_repo.git" "$harness" || fail "Couldn't clone the harness, $harness_repo."
+  fi
+else
+  note "Updating the harness"
+  git -C "$harness" pull --ff-only --quiet || warn "Couldn't fast-forward the harness, so it's as it was. Pull it when you can."
+fi
+exclude="$(git -C "$harness" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+mkdir -p "$(dirname "$exclude")"
+for kept in projects .worktrees; do
+  git -C "$harness" check-ignore -q "$kept/x" || echo "/$kept/" >> "$exclude"
+done
+
+mkdir -p "$folder/.gannin" "$folder/.agents" || fail "Couldn't make $folder."
+cp "$session/brief.md" "$folder/.gannin/"
+{copies}if [ -f "$folder/.agents/hooks.json" ]; then
+  python3 -c 'import json,sys
+try:
+  cur = json.load(open(sys.argv[1]))
+except Exception:
+  cur = {{}}
+if not isinstance(cur, dict): cur = {{}}
+cur.update(json.load(open(sys.argv[2])))
+json.dump(cur, open(sys.argv[1], "w"), indent=2)' "$folder/.agents/hooks.json" "$session/hooks.json" || cp "$session/hooks.json" "$folder/.agents/hooks.json"
+else
+  cp "$session/hooks.json" "$folder/.agents/hooks.json"
+fi
+if [ -e "$session/preparing" ]; then
+  note "Waiting for the workflow's prepare steps"
+  while [ -e "$session/preparing" ]; do sleep 1; done
+  cp "$session/brief.md" "$folder/.gannin/"
+fi
+cd "$folder" || fail "The session folder isn't there."
+command -v agy >/dev/null 2>&1 || fail "agy isn't on your PATH. Install Antigravity CLI, then Resume the session."
+if [ -e "$session/agent_id" ] && [ -s "$session/agent_id" ]; then
+  agy --resume "$(cat "$session/agent_id")"{mode_flag}{model_flag} --add-dir "$harness"
+else
+  agy{mode_flag}{model_flag} --add-dir "$harness" -i {prompt}
+fi
+printf exited > "$session/state"
+note "Antigravity has exited. This shell is in the session folder."
+exec "${{SHELL:-bash}}" -l
+"#,
+            session = quote_path(&self.dir()),
+            harness = quote_path(&self.harness_path),
+            harness_repo = quote(&self.harness_repo),
+            branch = quote(&format!(".worktrees/{}", self.branch)),
+            model_flag = self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(|m| format!(" --model {}", quote(m))).unwrap_or_default(),
+            prompt = quote(&agy_prompt),
         )
     }
 }
@@ -677,4 +838,27 @@ Say what you wrote, what you couldn't map and why, and anything that looked wron
 
 pub fn map_prompt(branch: &str) -> String {
     format!("You're mapping how the team's systems fit together, to write the harness's architecture documents. Read .worktrees/{branch}/.gannin/brief.md first: it says where the code is, what to write and where. Start by listing the repos you'll read and the systems you expect to find, and ask me if that's the right scope before you go deep.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_script_includes_model_when_set() {
+        let mut launch = Launch::new(Flow::Work, "Test".into(), "org", "org/harness", "branch".into(), None);
+        launch.provider = crate::agent::Provider::Claude;
+        launch.model = Some("opus".into());
+        let claude_script = launch.start_script("hi", false);
+        assert!(claude_script.contains("--model 'opus'"));
+
+        launch.provider = crate::agent::Provider::Agy;
+        launch.model = Some("gemini-4-hydrogen-high".into());
+        let agy_script = launch.start_script("hi", false);
+        assert!(agy_script.contains("--model 'gemini-4-hydrogen-high'"));
+
+        launch.model = None;
+        let default_script = launch.start_script("hi", false);
+        assert!(!default_script.contains("--model"));
+    }
 }

@@ -13,7 +13,7 @@ use crate::charts::Theme;
 use crate::launch::Launch;
 use crate::markdown::markdown;
 use crate::review::{self, Draft, Finding, ReviewResult, Snapshot};
-use gpui::{div, prelude::*, px, AnyView, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla, KeyDownEvent, SharedString, Task, Window};
+use gpui::{anchored, deferred, div, prelude::*, px, AnyView, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla, KeyDownEvent, MouseDownEvent, SharedString, Task, Window};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -172,6 +172,7 @@ pub struct ReviewPanel {
     composer: Entity<editor::Editor>,
     /// The team's prompt shortcuts beside the composer.
     shortcuts: Entity<crate::shortcuts::ShortcutBar>,
+    review_menu_open: bool,
     post: Option<Post>,
     posted: Option<Posted>,
     /// When the result's posted content was last new (`review::content_since`).
@@ -305,10 +306,17 @@ impl ReviewPanel {
         bar
     }
 
-    fn composer(window: &mut Window, cx: &mut Context<Self>) -> Entity<editor::Editor> {
+    fn provider(&self) -> crate::agent::Provider {
+        match &self.source {
+            Source::Live { launch, .. } => launch.provider,
+            Source::Preview { .. } | Source::Pull { .. } => crate::agent::default_provider(),
+        }
+    }
+
+    fn composer(provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) -> Entity<editor::Editor> {
         cx.new(|cx| {
             let mut editor = editor::Editor::single_line(window, cx);
-            editor.set_placeholder_text("Tell claude something", window, cx);
+            editor.set_placeholder_text(&format!("Tell {} something", provider.name()), window, cx);
             editor
         })
     }
@@ -435,6 +443,7 @@ impl ReviewPanel {
             .detach();
         }
         let shortcuts = Self::shortcut_bar(Some((&launch.org, &launch.harness_repo)), window, cx);
+        let provider = launch.provider;
         let pr_state = launch.dir().join("merged").exists().then(|| "MERGED".to_string());
         Self {
             focus: cx.focus_handle(),
@@ -474,8 +483,9 @@ impl ReviewPanel {
             activity: None,
             conversation_height: 260.,
             resizing: None,
-            composer: Self::composer(window, cx),
+            composer: Self::composer(provider, window, cx),
             shortcuts,
+            review_menu_open: false,
             post: None,
             _poll: Some(poll),
             _watch: Some(Self::watch(cx)),
@@ -536,8 +546,9 @@ impl ReviewPanel {
             activity: None,
             conversation_height: 260.,
             resizing: None,
-            composer: Self::composer(window, cx),
+            composer: Self::composer(crate::agent::default_provider(), window, cx),
             shortcuts: Self::shortcut_bar(None, window, cx),
+            review_menu_open: false,
             post,
             _poll: None,
             _watch: None,
@@ -1460,12 +1471,12 @@ impl ReviewPanel {
             })))
     }
 
-    /// Where claude is, for the header.
+    /// Where the agent is, for the header.
     fn status(&self, theme: &Theme) -> (String, Hsla) {
         match self.claude_state().as_deref() {
             Some("exited") | Some("stopped") => ("Not running".into(), theme.secondary),
             Some("needs-you") => ("Needs you".into(), theme.orange()),
-            Some("starting") if self.result.is_some() => ("Starting Claude Code".into(), theme.secondary),
+            Some("starting") if self.result.is_some() => (format!("Starting {}", self.provider().label()), theme.secondary),
             _ if self.working() => (if self.result.is_some() { "Reviewing again".into() } else { "Reading the PR".into() }, theme.secondary),
             _ if self.result.is_some() => ("Review ready".into(), theme.good()),
             _ => (String::new(), theme.secondary),
@@ -1727,19 +1738,100 @@ impl ReviewPanel {
                         )
                     })
                     .when(!ended, |d| {
+                        let default = crate::agent::default_provider();
+                        let other = default.other();
+                        let menu_open = self.review_menu_open;
+                        let pr_other = pr.clone();
                         d.child(
-                            Self::button("review-start", "Review with Claude", true, true, theme)
+                            div()
+                                .relative()
                                 .flex_1()
                                 .flex()
-                                .justify_center()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::PullAction::Review(pr.clone())))),
+                                .flex_row()
+                                .items_center()
+                                .rounded_md()
+                                .bg(theme.selected)
+                                .text_color(theme.on_selected)
+                                .child(
+                                    div()
+                                        .id("review-start")
+                                        .flex_1()
+                                        .flex()
+                                        .justify_center()
+                                        .px_2p5()
+                                        .py_1()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.review_menu_open = false;
+                                            cx.emit(crate::pull_page::PullAction::Review(pr.clone(), default));
+                                        }))
+                                        .child(format!("Review with {}", default.short_label())),
+                                )
+                                .child(
+                                    div()
+                                        .id("review-start-more")
+                                        .px_2()
+                                        .py_1()
+                                        .border_l_1()
+                                        .border_color(theme.on_selected.opacity(0.25))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.review_menu_open = !this.review_menu_open;
+                                            cx.notify();
+                                        }))
+                                        .child("▾"),
+                                )
+                                .when(menu_open, |d| {
+                                    d.child(
+                                        deferred(
+                                            anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(
+                                                div()
+                                                    .id("review-start-menu")
+                                                    .occlude()
+                                                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                                        this.review_menu_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .mt(px(30.))
+                                                    .py_1()
+                                                    .min_w(px(195.))
+                                                    .bg(theme.popover)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .rounded_lg()
+                                                    .shadow_lg()
+                                                    .text_sm()
+                                                    .text_color(theme.fg)
+                                                    .child(
+                                                        div()
+                                                            .id("review-start-other")
+                                                            .mx_1()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.row_selected))
+                                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                                this.review_menu_open = false;
+                                                                cx.emit(crate::pull_page::PullAction::Review(pr_other.clone(), other));
+                                                            }))
+                                                            .child(format!("Review with {}", other.label())),
+                                                    ),
+                                            ),
+                                        )
+                                        .with_priority(2),
+                                    )
+                                }),
                         )
                         .child(
                             Self::button("review-stack", "Review Stack", false, true, theme)
                                 .flex_1()
                                 .flex()
                                 .justify_center()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::PullAction::ReviewStack(stack.clone())))),
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::PullAction::ReviewStack(stack.clone(), default)))),
                         )
                     })
                     .into_any_element()
@@ -2044,7 +2136,7 @@ impl ReviewPanel {
             .when(self.working(), |d| d.child(Self::spinner("review-waiting", 28., theme)))
             .child(div().text_lg().font_weight(FontWeight::MEDIUM).text_color(if needs_you { status_tint } else { theme.fg }).child(if status.is_empty() { "Reviewing".to_string() } else { status }))
             .child(div().max_w(px(520.)).text_center().text_sm().text_color(theme.secondary).child(match (&self.activity, needs_you) {
-                (_, true) => "Claude is asking something in its terminal.".to_string(),
+                (_, true) => format!("{} is asking something in its terminal.", self.provider().name()),
                 (Some(activity), _) => activity.clone(),
                 (None, _) => "The summary, walkthrough and findings show here once it's done.".to_string(),
             }))
@@ -2077,8 +2169,8 @@ impl ReviewPanel {
             _ => String::new(),
         };
         let text = match (&self.activity, needs_you) {
-            (_, true) => "Claude is asking something in its terminal.".to_string(),
-            _ if pending => format!("{changes}Sent to Claude; it's starting on it."),
+            (_, true) => format!("{} is asking something in its terminal.", self.provider().name()),
+            _ if pending => format!("{changes}Sent to {}; it's starting on it.", self.provider().name()),
             (Some(activity), _) => activity.clone(),
             (None, _) => "The new result replaces this one once it's done.".to_string(),
         };
@@ -2589,7 +2681,7 @@ impl ReviewPanel {
                 .when(self.working(), |d| d.child(Self::spinner("merged-activity", 14., theme)))
                 .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if needs_you { tint } else { theme.fg }).child(if said.is_empty() { "Reviewing".to_string() } else { said }))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.secondary).child(match (&self.activity, needs_you) {
-                    (_, true) => "Claude is asking something in its terminal.".to_string(),
+                    (_, true) => format!("{} is asking something in its terminal.", self.provider().name()),
                     (Some(activity), _) => activity.clone(),
                     (None, _) => "The summary, walkthrough and findings show here once it's done.".to_string(),
                 }))
@@ -2886,7 +2978,7 @@ impl ReviewPanel {
                         .justify_center()
                         .text_sm()
                         .text_color(theme.secondary)
-                        .child("Claude's terminal shows here in a real review."),
+                        .child(format!("{}'s terminal shows here in a real review.", self.provider().name())),
                 ),
             })
             .child(
@@ -2919,7 +3011,7 @@ impl ReviewPanel {
                                 if self.takes_input() {
                                     d.child(self.composer.clone())
                                 } else {
-                                    d.flex().flex_row().items_center().gap_2().text_sm().text_color(theme.secondary).child(Self::spinner("composer-starting", 12., theme)).child("Claude Code is starting")
+                                    d.flex().flex_row().items_center().gap_2().text_sm().text_color(theme.secondary).child(Self::spinner("composer-starting", 12., theme)).child(format!("{} is starting", self.provider().label()))
                                 }
                             }),
                     )

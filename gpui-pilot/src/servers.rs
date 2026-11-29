@@ -315,6 +315,7 @@ pub fn check(server: &Server) -> Check {
 printf 'os=%s\n' "$( (sw_vers -productVersion 2>/dev/null || uname -sr) | head -1) $(uname -m)"
 if [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then echo git=; else printf 'git=%s\n' "$(git --version 2>/dev/null)"; fi
 printf 'claude=%s\n' "$(claude --version 2>/dev/null | head -1)"
+printf 'agy=%s\n' "$(agy --version 2>/dev/null | head -1)"
 printf 'gh=%s\n' "$(gh --version 2>/dev/null | head -1)"
 printf 'ghauth=%s\n' "$(gh auth status 2>&1 | sed -n 's/.*Logged in to \([^ ]*\) account \([^ ]*\).*/\2/p' | head -1)"
 printf 'container=%s\n' "$(container --version 2>/dev/null | head -1)"
@@ -339,6 +340,7 @@ fn probe(server: &Server, script_text: &str) -> Check {
         item("Connected", get("os"), "", true),
         item("git", get("git"), "Missing. On a Mac: xcode-select --install", true),
         item("Claude Code", get("claude"), "Missing. curl -fsSL https://claude.ai/install.sh | bash", true),
+        item("Antigravity (agy)", get("agy"), "Not installed. Only agy sessions need it.", false),
         item("gh", get("gh").map(|v| v.replace("gh version ", "")), "Missing. Sessions use it for pull requests.", false),
         item("gh signed in", get("ghauth").map(|login| format!("as {login}")), "Not signed in. Run gh auth login there.", false),
         item("Apple container", get("container"), "Not installed. Only sandboxed sessions need it.", false),
@@ -373,7 +375,7 @@ pub const GIT_ENV: &str = "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.https:
 pub fn start_command(server: &Server, launch: &crate::launch::Launch) -> String {
     let local = launch.dir();
     let remote = crate::launch::quote_path(&local);
-    let keep = ["state", "started", "changed", "pr", "tool.json", "transcript.jsonl", "risk.json", "auto-posted", "posted.json", "decisions.json", "gate"];
+    let keep = ["state", "started", "changed", "pr", "tool.json", "agent_id", "transcript_path", "transcript.jsonl", "risk.json", "auto-posted", "posted.json", "decisions.json", "gate"];
     let excludes: String = keep.iter().map(|f| format!(" --exclude {}", crate::launch::quote(&format!("./{f}")))).collect();
     let unpack = format!("mkdir -p {remote} && tar -C {remote} -xf - && printf starting > {remote}/state");
     // git's own helper there is the macOS keychain, which ssh can't unlock
@@ -431,9 +433,15 @@ fn pull(job: &Watched) -> Result<(), String> {
     let have = std::fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0);
     let probe = format!(
         r#"cd {remote} 2>/dev/null || exit 0
-for f in state tool.json pr changed started gate/request; do [ -f "$f" ] && printf '%s %s\n' "$f" "$(base64 < "$f" | tr -d '\n')"; done
-t=$(ls "$HOME"/.claude/projects/*/{id}.jsonl 2>/dev/null | head -1)
-if [ -n "$t" ]; then printf 'size %s\n' "$(wc -c < "$t" | tr -d ' ')"; printf 'transcript %s\n' "$(tail -c +{from} "$t" | base64 | tr -d '\n')"; fi
+for f in state tool.json pr changed started agent_id gate/request; do [ -f "$f" ] && printf '%s %s\n' "$f" "$(base64 < "$f" | tr -d '\n')"; done
+t=""
+if [ -f transcript_path ]; then t=$(cat transcript_path); fi
+if [ -z "$t" ] || [ ! -f "$t" ]; then t=$(ls "$HOME"/.claude/projects/*/{id}.jsonl 2>/dev/null | head -1); fi
+if ([ -z "$t" ] || [ ! -f "$t" ]) && [ -f agent_id ]; then
+  aid=$(cat agent_id)
+  t=$(ls "$HOME/.gemini/antigravity-cli/brain/$aid/.system_generated/logs/transcript_full.jsonl" "$HOME/.gemini/antigravity-cli/brain/$aid/.system_generated/logs/transcript.jsonl" 2>/dev/null | head -1)
+fi
+if [ -n "$t" ] && [ -f "$t" ]; then printf 'size %s\n' "$(wc -c < "$t" | tr -d ' ')"; printf 'transcript %s\n' "$(tail -c +{from} "$t" | base64 | tr -d '\n')"; fi
 w={work}
 if [ -d "$w" ]; then for f in "$w"/planning.json "$w"/shape/* "$w"/architecture/*; do [ -f "$f" ] && printf 'sum %s %s\n' "$(cksum < "$f" | cut -d' ' -f1-2 | tr ' ' '-')" "$(printf %s "${{f#$w/}}" | base64 | tr -d '\n')"; done; fi
 # A glob matching nothing leaves the loop's last test false: that's no failure.
@@ -478,7 +486,7 @@ exit 0
                     file.write_all(&bytes).map_err(|e| e.to_string())?;
                 }
             }
-            "state" | "tool.json" | "pr" | "changed" | "started" | "gate/request" => {
+            "state" | "tool.json" | "pr" | "changed" | "started" | "agent_id" | "gate/request" => {
                 let Some(bytes) = decode(value) else { continue };
                 let path = job.local.join(name);
                 // A workflow's held push asks for its round in gate/.

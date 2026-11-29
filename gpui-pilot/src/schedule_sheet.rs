@@ -21,10 +21,13 @@ impl EventEmitter<SheetEvent> for ScheduleSheet {}
 pub struct ScheduleSheet {
     name: String,
     items: Vec<IssueRef>,
+    harness: Option<String>,
     schedule: Schedule,
     day: NaiveDate,
     start: Option<u32>,
     interval: u32,
+    provider: Option<crate::agent::Provider>,
+    model: Option<String>,
     focus: gpui::FocusHandle,
 }
 
@@ -33,13 +36,13 @@ fn clock(m: u32) -> String {
 }
 
 impl ScheduleSheet {
-    pub fn new(name: String, items: Vec<IssueRef>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(name: String, items: Vec<IssueRef>, harness: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let now = Local::now();
         let next = (now.hour() * 60 + now.minute()) / 30 * 30 + 30;
         let (day, start) = if next >= LAST { (now.date_naive().succ_opt().unwrap_or(now.date_naive()), FIRST + 3 * 60) } else { (now.date_naive(), next.max(FIRST)) };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { name, items, schedule: Schedule::load(), day, start: Some(start), interval: 120, focus }
+        Self { name, items, harness, schedule: Schedule::load(), day, start: Some(start), interval: 120, provider: None, model: None, focus }
     }
 
     /// When each item would start, as a local date and minute.
@@ -65,6 +68,8 @@ impl ScheduleSheet {
             items: self.items.clone(),
             paused: false,
             interval: self.interval,
+            provider: self.provider,
+            model: self.model.clone(),
         });
         sched.save();
         cx.emit(SheetEvent);
@@ -100,7 +105,7 @@ impl Render for ScheduleSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_window(window);
         let today = Local::now().date_naive();
-        let busy = self.schedule.busy(self.day);
+        let busy = self.schedule.busy_for(self.day, self.harness.as_deref());
         let planned = self.planned();
         let new_tint: Hsla = gpui::rgb(0xA259FF).into();
         let days = div().flex().flex_row().flex_wrap().gap_1().children((0..7).map(|n| {
@@ -110,7 +115,7 @@ impl Render for ScheduleSheet {
                 1 => "Tomorrow".to_string(),
                 _ => date.format("%a %-d").to_string(),
             };
-            let count = self.schedule.busy(date).iter().filter(|b| b.kind != "window").count();
+            let count = self.schedule.busy_for(date, self.harness.as_deref()).iter().filter(|b| b.kind != "window").count();
             Self::chip(format!("day-{n}"), if count > 0 { format!("{label} · {count}") } else { label }, date == self.day, &theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.day = date;
                 cx.notify();
@@ -135,6 +140,47 @@ impl Render for ScheduleSheet {
             .children([60u32, 90, 120, 180].map(|m| {
                 Self::chip(format!("int-{m}"), format!("{}h{}", m / 60, if m % 60 == 0 { String::new() } else { format!("{:02}", m % 60) }), interval == m, &theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.interval = m;
+                    cx.notify();
+                }))
+            }));
+        let effective_provider = self.provider.unwrap_or_else(crate::agent::default_provider);
+        let default_label = format!("Default ({})", crate::agent::default_provider().short_label());
+        let agents = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_sm().text_color(theme.secondary).pr_1().child("Agent"))
+            .child(Self::chip("agent-default", default_label, self.provider.is_none(), &theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let prev = this.provider.unwrap_or_else(crate::agent::default_provider);
+                this.provider = None;
+                if prev != crate::agent::default_provider() {
+                    this.model = None;
+                }
+                cx.notify();
+            })))
+            .children(crate::agent::Provider::ALL.into_iter().map(|p| {
+                Self::chip(format!("agent-{}", p.key()), p.label(), self.provider == Some(p), &theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let prev = this.provider.unwrap_or_else(crate::agent::default_provider);
+                    this.provider = Some(p);
+                    if prev != p {
+                        this.model = None;
+                    }
+                    cx.notify();
+                }))
+            }));
+        let models = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_sm().text_color(theme.secondary).pr_1().child("Model"))
+            .children(crate::agent::models_for(effective_provider).into_iter().enumerate().map(|(i, (label, id))| {
+                let on = self.model == id;
+                Self::chip(format!("sheet-model-{i}"), label, on, &theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.model = id.clone();
                     cx.notify();
                 }))
             }));
@@ -245,7 +291,9 @@ impl Render for ScheduleSheet {
                     .border_color(theme.border)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Schedule {}", self.name)))
                     .child(days)
-                    .child(intervals),
+                    .child(intervals)
+                    .child(agents)
+                    .child(models),
             )
             .child(
                 div()
