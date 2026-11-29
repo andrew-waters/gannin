@@ -193,6 +193,35 @@ struct ReviewRunStoreTests {
         #expect(sessions.sessions[made.id]?.reviewResult == merged)
     }
 
+    @Test func aRoundPromptAsksForTheEarlierFindingsToBeKeptExactly() throws {
+        let pr = PullRequestReference(org: "o", id: "1", number: 7, title: "T", repo: "o/r", url: try #require(URL(string: "https://github.com/o/r/pull/7")))
+        let major = SessionTranscript.Finding(path: "a.swift", line: 3, comment: "Bad.", severity: "major", reviewer: "Security")
+        let prompt = SessionStore.roundPrompt(pr, round: 2, of: 3, found: [major])
+        #expect(prompt.contains(#"{"comment":"Bad.","line":3,"path":"a.swift","severity":"major"}"#))
+        #expect(prompt.contains("copied exactly"))
+        #expect(!prompt.contains("Security"))
+        #expect(!prompt.contains("Don't repeat"))
+    }
+
+    @Test func aRoundThatRepeatsEarlierFindingsOnlyAddsTheNewOne() {
+        let first = result("Round 1.", finding: "First round.", line: 3)
+        let repeated = SessionTranscript.ReviewResult(
+            summary: "Round 2.", verdict: "comment",
+            findings: first.findings + [SessionTranscript.Finding(path: "a.swift", line: 5, comment: "Second round.")]
+        )
+        #expect(ReviewRunMerge.added(repeated, after: [first]).map(\.comment) == ["Second round."])
+
+        var step = step("lead", state: .running)
+        step.rounds = 3
+        step.results = [first, repeated]
+        #expect(ReviewRunMerge.wantsAnotherRound(step))
+
+        // A reply that only copies the earlier findings found nothing new.
+        step.results.append(SessionTranscript.ReviewResult(summary: "Round 3.", verdict: "comment", findings: repeated.findings))
+        #expect(!ReviewRunMerge.wantsAnotherRound(step))
+        #expect(step.findings.count == 2)
+    }
+
     @Test func aLaterStageStartsOnceTheEarlierOneFinishesAndSeesItsFindings() throws {
         defer { clean() }
         let sessions = store()
