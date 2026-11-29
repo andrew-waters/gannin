@@ -1,0 +1,193 @@
+import Foundation
+
+/// The decisions of a workflow's local review: the checks on a session's
+/// work, in the worktree on this Mac, that run before a push or a pull
+/// request leaves it. The steps are those of the workflow's `local` stages
+/// (`AgentWorkflow.StageTiming.local`): reviewers, which answer once with a
+/// list of findings, and commands, which must pass. A round runs every step
+/// still owed a round; the gate is clear once the commands pass and nothing
+/// that holds the push is open, or once no reviewer has a round left (its
+/// findings still go to the session).
+///
+/// This is the logic alone, with no process or hook in it, so it can be
+/// tested: the round's steps are run elsewhere and handed back as results.
+nonisolated enum LocalReview {
+    /// The severities that hold a push unless a reviewer's step says every
+    /// finding does (`AgentStep.holds` of `all`).
+    static let blockingSeverities: Set<String> = ["blocker", "major"]
+
+    /// A step's outcome in one round.
+    struct StepResult: Codable, Hashable, Sendable {
+        enum Kind: String, Codable, Sendable {
+            case command
+            case reviewer
+        }
+
+        enum Status: String, Codable, Sendable {
+            case done
+            /// A command that didn't pass, or a reviewer that gave no list
+            /// of findings (it found nothing, so it doesn't hold the push).
+            case failed
+            /// A reviewer with a finding that holds the push.
+            case holding
+        }
+
+        var stepID: String
+        /// The command as written, or who the reviewer is.
+        var label: String
+        var kind: Kind
+        /// "Command", or the reviewer's provider.
+        var provider: String
+        var status: Status
+        var summary: String
+        var findings: [SessionTranscript.Finding] = []
+        /// Every finding of this reviewer's holds the push, not only
+        /// blockers and majors.
+        var holdsAll = false
+    }
+
+    /// A round's results as the gate reads them.
+    struct Verdict: Hashable, Sendable {
+        /// The results, a reviewer with a finding that still holds the push
+        /// marked `holding`.
+        var results: [StepResult]
+        var isClear: Bool
+    }
+
+    // MARK: Steps
+
+    /// The steps of the workflow's `local` stages, in order.
+    static func steps(of workflow: AgentWorkflow) -> [AgentStep] {
+        workflow.stages(running: .local).flatMap(\.steps)
+    }
+
+    /// Whether a reviewer step is owed round `round` (counted from 1): it
+    /// runs for its `rounds`, then sits out the later ones. Commands run
+    /// every round.
+    static func isOwedRound(_ step: AgentStep, round: Int) -> Bool {
+        step.isCommand || round <= step.roundCount
+    }
+
+    /// What a reviewer that has had all its rounds shows for this one.
+    static func sittingOut(_ step: AgentStep, label: String, provider: String) -> StepResult {
+        let rounds = step.roundCount
+        return StepResult(
+            stepID: step.id, label: label, kind: .reviewer, provider: provider, status: .done,
+            summary: "Its \(rounds) round\(rounds == 1 ? " is" : "s are") done.", holdsAll: step.holds == "all"
+        )
+    }
+
+    // MARK: Findings
+
+    /// The findings in the fenced JSON list a reviewer ends its reply with
+    /// (the last one), each credited to `reviewer`; nil when the reply has no
+    /// list, so "found nothing" (`[]`) isn't taken for "didn't answer". A
+    /// finding with no comment is left out, a missing severity is "minor",
+    /// and a missing path is empty.
+    static func findings(in reply: String, reviewer: String) -> [SessionTranscript.Finding]? {
+        guard let start = reply.range(of: "```json", options: .backwards) else { return nil }
+        let rest = reply[start.upperBound...]
+        guard let end = rest.range(of: "```"),
+              let list = (try? JSONSerialization.jsonObject(with: Data(rest[..<end.lowerBound].utf8))) as? [Any] else { return nil }
+        return list.compactMap { item in
+            guard let object = item as? [String: Any], let comment = object["comment"] as? String else { return nil }
+            return SessionTranscript.Finding(
+                path: object["path"] as? String ?? "",
+                line: (object["line"] as? NSNumber)?.intValue,
+                comment: comment,
+                severity: (object["severity"] as? String ?? "minor").lowercased(),
+                reviewer: reviewer
+            )
+        }
+    }
+
+    /// Whether a finding holds the push: a blocker or a major, or any when
+    /// the reviewer's step holds on every finding.
+    static func holds(_ finding: SessionTranscript.Finding, holdsAll: Bool) -> Bool {
+        holdsAll || blockingSeverities.contains(finding.severity ?? "minor")
+    }
+
+    // MARK: A round
+
+    /// Decides a round from its results. The gate is clear when every command
+    /// passed and either nothing that holds the push is open or no reviewer
+    /// has a round left after this one: a reviewer out of rounds can't be
+    /// asked to look again, so its findings stop holding the push. Junie
+    /// counts as a reviewer here, as Gannin runs it.
+    static func assess(_ results: [StepResult], steps: [AgentStep], round: Int) -> Verdict {
+        let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
+        let anyHolding = results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
+        let roundsLeft = steps.contains { !$0.isCommand && round < $0.roundCount }
+        let isClear = commandsPass && (!anyHolding || !roundsLeft)
+        var results = results
+        if !isClear {
+            for index in results.indices where results[index].kind == .reviewer
+                && results[index].findings.contains(where: { holds($0, holdsAll: results[index].holdsAll) }) {
+                results[index].status = .holding
+            }
+        }
+        return Verdict(results: results, isClear: isClear)
+    }
+
+    // MARK: What the reviewers and the session are told
+
+    /// What a reviewer is asked: to review everything the change has done
+    /// since it left `base`, committed or not, without changing anything, and
+    /// to end with the JSON list of findings. `persona` goes first (who the
+    /// reviewer is and its focus; empty when it has none). Findings from
+    /// earlier rounds are passed on to be checked, not raised again.
+    static func reviewPrompt(persona: String, base: String, earlier: [SessionTranscript.Finding]) -> String {
+        var earlierText = ""
+        if !earlier.isEmpty {
+            earlierText = "\n\nEarlier rounds found these; check whether each is now dealt with (fixed, or answered in the commits) and leave those out:\n"
+                + earlier.map { "- [\($0.severity ?? "minor")] \(place($0)) \($0.comment)" }.joined(separator: "\n")
+        }
+        return persona + """
+            Review the change in this git worktree before it's pushed: everything since it left \(base) (`git diff $(git merge-base HEAD \(base))`), committed or not. Don't change anything. Look for bugs, missed cases, security problems and code that doesn't fit the repo; comment only on what the change touches.\(earlierText)
+
+            End your reply with one fenced ```json block: a list of findings, most important first, each {"path": "<file>", "line": <line in the new file>, "severity": "blocker" | "major" | "minor" | "nit", "comment": "<what's wrong and what to do>"}. Give [] when there's nothing.
+            """
+    }
+
+    /// What the session is told after a round: whether the push is clear or
+    /// held, the commands that failed, the findings that hold it and the rest
+    /// as suggestions that need no further round.
+    static func message(round: Int, sha: String, verdict: Verdict) -> String {
+        let short = String(sha.prefix(7))
+        var out = verdict.isClear
+            ? "Gannin's local review is clear for \(short) (round \(round)): push when you're ready."
+            : "Gannin's local review, round \(round), on \(short), holds the push."
+        let failed = verdict.results.filter { $0.kind == .command && $0.status == .failed }
+            .map { "- `\($0.label)`: \($0.summary)" }
+        if !failed.isEmpty {
+            out += "\n\nCommands that failed (make them pass):\n" + failed.joined(separator: "\n")
+        }
+        let findings = verdict.results.flatMap { result in
+            result.findings.map { (finding: $0, holds: holds($0, holdsAll: result.holdsAll)) }
+        }
+        let holding = findings.filter(\.holds).map { line($0.finding) }
+        let suggestions = findings.filter { !$0.holds }.map { line($0.finding) }
+        if !holding.isEmpty {
+            let everyFinding = verdict.results.contains { $0.holdsAll && !$0.findings.isEmpty }
+            let what = everyFinding ? "Findings that hold the push" : "Blockers and majors"
+            let heading = verdict.isClear
+                ? "\(what) from its last round (its rounds are done, so these no longer hold the push; still deal with them)"
+                : "\(what) (fix them or say why not, commit, then push again)"
+            out += "\n\n\(heading):\n" + holding.joined(separator: "\n")
+        }
+        if !suggestions.isEmpty {
+            out += "\n\nSuggestions (minors and nits; take them or leave them, no need for another round):\n" + suggestions.joined(separator: "\n")
+        }
+        return out
+    }
+
+    /// `path:line`, or the path alone when the finding has no line.
+    private static func place(_ finding: SessionTranscript.Finding) -> String {
+        finding.line.map { "\(finding.path):\($0)" } ?? finding.path
+    }
+
+    private static func line(_ finding: SessionTranscript.Finding) -> String {
+        let by = finding.reviewer.map { " (\($0))" } ?? ""
+        return "- [\(finding.severity ?? "minor")] \(place(finding)): \(finding.comment)\(by)"
+    }
+}
