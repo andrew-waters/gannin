@@ -235,13 +235,83 @@ pub fn screen_choices(screen: &str) -> Vec<String> {
 /// checks, and the feedback others left (reviews with words, and the first
 /// comment of each unresolved thread).
 pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> {
+    urls.iter().filter_map(|u| parse_pr(u)).filter_map(|(repo, number)| one(token, &repo, number, viewer)).collect()
+}
+
+/// The open PRs that sit between a session's own in a stack without being
+/// its own (opened by another session, say): needed by one of them, and
+/// needing one of them in turn, by a written link or a stacked branch.
+/// Shown in the tree so the chain doesn't break where they'd be.
+pub fn gaps(token: &str, listed: &[WorkPr], viewer: &str) -> Vec<WorkPr> {
+    use crate::pr_deps::{same, Key};
+    let key = |p: &WorkPr| (p.repo.clone(), p.number);
+    let has = |set: &[WorkPr], k: &Key| set.iter().any(|p| same(&key(p), k));
+    let mut found: Vec<WorkPr> = Vec::new();
+    let mut tried: Vec<Key> = Vec::new();
+    let mut looked: Vec<Key> = Vec::new();
+    for _ in 0..4 {
+        let mut missing: Vec<Key> = Vec::new();
+        for p in listed.iter().chain(&found) {
+            let mut wants = p.needs.clone();
+            // A branch stacked on one that isn't listed: the PR for that branch.
+            let base_listed = listed.iter().chain(&found).any(|o| o.repo == p.repo && !o.head.is_empty() && o.head == p.base);
+            // Only for one that says nothing it needs and isn't on a usual
+            // default branch: this runs every refresh.
+            let usual = matches!(p.base.as_str(), "main" | "master" | "develop" | "trunk");
+            if !base_listed && !usual && p.needs.is_empty() && !p.base.is_empty() && matches!(p.state, PrState::Open | PrState::Draft) && !looked.iter().any(|l| same(l, &key(p))) {
+                looked.push(key(p));
+                let owner = p.repo.split('/').next().unwrap_or("");
+                let path = format!("repos/{}/pulls?state=open&per_page=1&head={owner}:{}", p.repo, p.base);
+                if let Ok(v) = crate::github::rest_get(token, &path) {
+                    wants.extend(v[0]["number"].as_i64().map(|n| (p.repo.clone(), n)));
+                }
+            }
+            for k in wants {
+                if !has(listed, &k) && !has(&found, &k) && !tried.iter().any(|t| same(t, &k)) && !missing.iter().any(|m| same(m, &k)) {
+                    missing.push(k);
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        for k in missing {
+            tried.push(k.clone());
+            if let Some(pr) = one(token, &k.0, k.1, viewer).filter(|p| matches!(p.state, PrState::Open | PrState::Draft)) {
+                found.push(pr);
+            }
+        }
+    }
+    // Only those that lead back to the session's own.
+    let mut kept: Vec<WorkPr> = Vec::new();
+    loop {
+        let before = kept.len();
+        for p in &found {
+            if has(&kept, &key(p)) {
+                continue;
+            }
+            let leads = p.needs.iter().any(|k| has(listed, k) || has(&kept, k)) || listed.iter().chain(&kept).any(|o| o.repo == p.repo && !o.head.is_empty() && o.head == p.base);
+            if leads {
+                kept.push(p.clone());
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// One PR, read from GitHub; None when it isn't one (an issue, say).
+fn one(token: &str, repo: &str, number: i64, viewer: &str) -> Option<WorkPr> {
+    let repo = repo.to_string();
     let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { title body baseRefName headRefName state isDraft reviewDecision mergeable commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } reviews(last: 30) { nodes { author { login } state body } } reviewThreads(last: 50) { nodes { isResolved path line comments(first: 1) { nodes { author { login } body } } } } } } }";
-    let mut out = Vec::new();
-    for url in urls {
-        let Some((repo, number)) = parse_pr(url) else { continue };
-        let Some((owner, name)) = repo.split_once('/') else { continue };
-        let Ok(data) = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })) else { continue };
+    {
+        let (owner, name) = repo.split_once('/')?;
+        let data = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })).ok()?;
         let pr = &data["repository"]["pullRequest"];
+        if !pr.is_object() {
+            return None;
+        }
         let mut failed = Vec::new();
         let mut pending = Vec::new();
         let mut passed = 0;
@@ -284,7 +354,7 @@ pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> 
                 sent: false,
             });
         }
-        out.push(WorkPr {
+        Some(WorkPr {
             repo: repo.clone(),
             number,
             title: pr["title"].as_str().unwrap_or("").into(),
@@ -304,9 +374,8 @@ pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> 
             needs: crate::pr_deps::needs(pr["body"].as_str().unwrap_or(""), &repo),
             base: pr["baseRefName"].as_str().unwrap_or("").into(),
             head: pr["headRefName"].as_str().unwrap_or("").into(),
-        });
+        })
     }
-    out
 }
 
 /// "owner/name" and the number from a PR's link.

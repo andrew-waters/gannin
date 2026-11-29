@@ -140,6 +140,9 @@ pub struct WorkData {
     pub folder: String,
     pub worktrees: Vec<Worktree>,
     pub prs: Vec<WorkPr>,
+    /// Open PRs between the session's own in a stack that aren't its own
+    /// (`work_live::gaps`): shown in the tree for the chain, nothing more.
+    pub linked: Vec<WorkPr>,
     pub ask: Option<Ask>,
     pub activity: Vec<(String, String)>,
     pub model: String,
@@ -382,6 +385,7 @@ impl WorkPanel {
             folder: launch.folder().to_string_lossy().to_string(),
             worktrees: Vec::new(),
             prs: Vec::new(),
+            linked: Vec::new(),
             ask: None,
             activity: Vec::new(),
             model: String::new(),
@@ -416,7 +420,9 @@ impl WorkPanel {
                             .spawn(async move {
                                 let token = crate::auth::token()?;
                                 let viewer = crate::auth::saved_viewer().map(|v| v.login).unwrap_or_default();
-                                Some(crate::work_live::pull_requests(&token, &urls, &viewer))
+                                let prs = crate::work_live::pull_requests(&token, &urls, &viewer);
+                                let linked = crate::work_live::gaps(&token, &prs, &viewer);
+                                Some((prs, linked))
                             })
                             .await,
                     ),
@@ -437,7 +443,8 @@ impl WorkPanel {
                         this.data.activity = transcript.activity;
                         this.data.model = transcript.model;
                         this.data.context = transcript.context;
-                        if let Some(Some(prs)) = prs {
+                        if let Some(Some((prs, linked))) = prs {
+                            this.data.linked = linked;
                             // Keep what's been sent, by PR.
                             let sent: Vec<(i64, bool)> = this.data.prs.iter().map(|p| (p.number, p.failures_sent)).collect();
                             this.data.prs = prs;
@@ -1939,16 +1946,16 @@ impl WorkPanel {
         let running = d.state.running();
         let auto = self.auto_feedback;
         let any_open = d.prs.iter().any(|p| p.state == PrState::Open);
-        let shown: Vec<&WorkPr> = d.prs.iter().filter(|p| self.pr_state.is_none_or(|s| p.state == s) && self.pr_repo.as_ref().is_none_or(|r| &p.repo == r)).collect();
+        let shown: Vec<&WorkPr> = d.prs.iter().chain(&d.linked).filter(|p| self.pr_state.is_none_or(|s| p.state == s) && self.pr_repo.as_ref().is_none_or(|r| &p.repo == r)).collect();
         let ended = |p: &WorkPr| matches!(p.state, PrState::Merged | PrState::Closed);
         // With no state picked, the ended ones fold under the rest.
         let folding = self.pr_state.is_none();
         let mut active: Vec<&WorkPr> = shown.iter().copied().filter(|p| !folding || !ended(p)).collect();
         let mut done: Vec<&WorkPr> = if folding { shown.iter().copied().filter(|p| ended(p)).collect() } else { Vec::new() };
         // What each needs first, from stacked branches and written links.
-        let nodes: Vec<crate::pr_deps::Node> = d.prs.iter().map(|p| crate::pr_deps::Node { key: (p.repo.clone(), p.number), base: p.base.clone(), head: p.head.clone(), needs: p.needs.clone() }).collect();
+        let nodes: Vec<crate::pr_deps::Node> = d.prs.iter().chain(&d.linked).map(|p| crate::pr_deps::Node { key: (p.repo.clone(), p.number), base: p.base.clone(), head: p.head.clone(), needs: p.needs.clone() }).collect();
         let deps = crate::pr_deps::graph(&nodes);
-        let mut depth: std::collections::HashMap<i64, usize> = Default::default();
+        let mut depth: std::collections::HashMap<(String, i64), usize> = Default::default();
         if self.pr_by_repo {
             active.sort_by(|a, b| a.repo.cmp(&b.repo));
             done.sort_by(|a, b| a.repo.cmp(&b.repo));
@@ -1957,7 +1964,7 @@ impl WorkPanel {
             let keys: Vec<crate::pr_deps::Key> = active.iter().map(|p| (p.repo.clone(), p.number)).collect();
             let ordered = crate::pr_deps::order(&keys, &deps);
             for &(i, d) in &ordered {
-                depth.insert(active[i].number, d);
+                depth.insert((active[i].repo.clone(), active[i].number), d);
             }
             active = ordered.into_iter().map(|(i, _)| active[i]).collect();
         }
@@ -1979,7 +1986,7 @@ impl WorkPanel {
                     list.push(div().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string()).into_any_element());
                 }
                 let needs = deps.get(&(pr.repo.clone(), pr.number)).cloned().unwrap_or_default();
-                let d = depth.get(&pr.number).copied().unwrap_or(0);
+                let d = depth.get(&(pr.repo.clone(), pr.number)).copied().unwrap_or(0);
                 at_depth.truncate(d);
                 let above = at_depth.clone();
                 if at_depth.len() == d {
@@ -2087,7 +2094,7 @@ impl WorkPanel {
     /// approved, while something it needs is still open. Shown as a warning
     /// mark on its line, so it counts what the tree's indent already says.
     fn wait_warning(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key]) -> Option<&'static str> {
-        let waiting = needs.iter().any(|key| self.data.prs.iter().find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key)).is_none_or(|dep| dep.state != PrState::Merged));
+        let waiting = needs.iter().any(|key| self.data.prs.iter().chain(&self.data.linked).find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key)).is_none_or(|dep| dep.state != PrState::Merged));
         match pr.state {
             PrState::Merged if waiting => Some("Merged before what it needs"),
             PrState::Open if waiting && pr.review.as_deref() == Some("APPROVED") => Some("Approved, but wait for what it needs"),
@@ -2106,7 +2113,7 @@ impl WorkPanel {
         let mut row = div().flex().flex_row().flex_wrap().items_center().gap_1().text_xs();
         let mut chips = 0;
         for (n, key) in needs.iter().enumerate() {
-            let listed = self.data.prs.iter().find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key));
+            let listed = self.data.prs.iter().chain(&self.data.linked).find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key));
             let short = format!("{}#{}", key.0.rsplit('/').next().unwrap_or(&key.0), key.1);
             let (text, tint) = match listed {
                 Some(dep) if dep.state == PrState::Merged => (format!("After {short} ✓"), theme.slot(6)),
@@ -2156,6 +2163,8 @@ impl WorkPanel {
         };
         let name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
         let warning = self.wait_warning(pr, needs);
+        // Not the session's own: in the tree for the chain, with nothing to act on.
+        let linked = self.data.linked.iter().any(|p| p.repo == pr.repo && p.number == number);
         // It opens in its drawer, as a PR does everywhere else; the drawer
         // has Open PR and Open on GitHub.
         let opened = crate::prs::PrItem::stub("", &pr.repo, number, &pr.title, &format!("https://github.com/{}/pull/{number}", pr.repo));
@@ -2172,7 +2181,18 @@ impl WorkPanel {
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::OpenPull(opened.clone()))))
             .child(pill)
             .child(div().flex_none().text_color(theme.secondary).child(if self.pr_by_repo { format!("#{number}") } else { format!("{name}#{number}") }))
-            .child(div().flex_1().min_w_0().truncate().child(pr.title.clone()))
+            .child(div().flex_1().min_w_0().truncate().when(linked, |t| t.text_color(theme.secondary)).child(pr.title.clone()))
+            .when(linked, |d| {
+                d.child(
+                    div()
+                        .id(("work-pr-linked", number as usize))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.tertiary)
+                        .child("not this session's")
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Opened elsewhere, but in this stack: a PR here needs it, and it needs one here.".into())).into()),
+                )
+            })
             .when_some(warning, |d, tip| {
                 d.child(
                     div()
@@ -2264,7 +2284,7 @@ impl WorkPanel {
                 );
             }
         }
-        if self.pr_hide_items {
+        if self.pr_hide_items || linked {
             items.clear();
         }
         let has_items = !items.is_empty();
