@@ -67,6 +67,7 @@ mod promise_drop {
 }
 mod review;
 mod review_panel;
+mod review_stack;
 mod review_preview;
 mod review_record;
 mod risk;
@@ -302,6 +303,24 @@ fn main() {
                 let counts = harness::counts(&docs);
                 for kind in harness::HarnessKind::ALL {
                     println!("{}: {} ({} standard)", kind.title(), counts.get(&kind).copied().unwrap_or(0), docs.iter().filter(|d| d.kind == kind && d.standard).count());
+                }
+                return;
+            }
+            // Walks the stack around a PR, as Review Stack does: `--stack <owner/repo> <n>`.
+            "--stack" => {
+                let repo = args.next().unwrap_or_default();
+                let number: i64 = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let Some(token) = auth::token() else { return println!("not signed in") };
+                match review_stack::walk(&token, &(repo, number)) {
+                    Ok(prs) => {
+                        let deps = review_stack::graph(&prs);
+                        for (i, d) in review_stack::ordered(&prs) {
+                            let pr = &prs[i];
+                            let needs: Vec<String> = deps.get(&pr.key).into_iter().flatten().map(|k| format!("{}#{}", k.0, k.1)).collect();
+                            println!("{}{} {:?} {} [needs {}]", "  ".repeat(d), pr.short(), pr.state, pr.title, needs.join(", "));
+                        }
+                    }
+                    Err(e) => println!("{e}"),
                 }
                 return;
             }

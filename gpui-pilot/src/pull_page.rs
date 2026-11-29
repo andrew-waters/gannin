@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 /// starts as from the drawer.
 pub enum PullAction {
     Review(PrItem),
+    /// Review it and the PRs it hangs together with, in order.
+    ReviewStack(PrItem),
     Explain(PrItem),
     /// Pick up the work session that opened it.
     Resume(PrItem),
@@ -812,6 +814,7 @@ impl PullPage {
         cx.subscribe(&panel, |_, _, e: &PullAction, cx| {
             cx.emit(match e {
                 PullAction::Review(pr) => PullAction::Review(pr.clone()),
+                PullAction::ReviewStack(pr) => PullAction::ReviewStack(pr.clone()),
                 PullAction::Resume(pr) => PullAction::Resume(pr.clone()),
                 PullAction::Explain(pr) => PullAction::Explain(pr.clone()),
             })
@@ -1142,7 +1145,9 @@ impl PullPage {
                     .children(chips)
                     .child(div().flex_1())
                     .when(open, |d| {
+                        let stack = review.clone();
                         d.child(Self::button("pull-review", "Review with Claude", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::Review(review.clone())))))
+                            .child(Self::button("pull-review-stack", "Review Stack", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::ReviewStack(stack.clone())))))
                             .child(Self::button("pull-explain", "Explain", theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PullAction::Explain(explain.clone())))))
                     }),
             )

@@ -131,7 +131,12 @@ in `~/.gannin/state.json`. Headless checks: `--harness <org>` prints what the ha
 - **Issue drawer** (`src/shell.rs`, `src/detail.rs`, `src/markdown.rs`): what `IssueWindow` shows,
   with timing under the org's workflow and Markdown through pulldown-cmark. Its bar has Open on
   GitHub, Plan This (Open Planning) and Work on This (Open Session); the PR drawer's has Open on
-  GitHub, Review with Claude (Open Review) and Explain.
+  GitHub, Review with Claude (Open Review), Review Stack and Explain.
+- **Review Stack** (`src/review_stack.rs`): from one PR, walks up what it needs and down what needs
+  it (stacked branches, written links, and PRs whose description names it, found by search), shows
+  the tree to confirm with each PR's box to untick, then reviews each in its own tab in order, the
+  next once the one before has its result. Each review's brief has the stack and what the reviews
+  before it raised. `--stack <owner/repo> <n>` prints the walk from a shell.
 - **Syncing** (`src/sync.rs`, `src/github.rs`, `src/cache.rs`): every 5 minutes while signed in,
   the current org's open and recently merged PRs and open issues, with Gannin's searches, fields
   and merge rules: in full once a day, else what changed. Rate-limited as Gannin is (a refusal

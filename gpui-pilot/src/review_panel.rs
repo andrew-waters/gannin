@@ -1710,6 +1710,7 @@ impl ReviewPanel {
                 let (state, _) = parts.sidebar.read(cx).state_pill(theme);
                 let ended = matches!(state, "Merged" | "Closed") || pr.state != crate::prs::PrState::Open;
                 let resume = pr.clone();
+                let stack = pr.clone();
                 div()
                     .pt_3()
                     .flex()
@@ -1732,6 +1733,13 @@ impl ReviewPanel {
                                 .flex()
                                 .justify_center()
                                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::PullAction::Review(pr.clone())))),
+                        )
+                        .child(
+                            Self::button("review-stack", "Review Stack", false, true, theme)
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::PullAction::ReviewStack(stack.clone())))),
                         )
                     })
                     .into_any_element()

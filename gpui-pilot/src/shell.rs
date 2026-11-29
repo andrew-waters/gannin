@@ -466,6 +466,15 @@ struct Switcher {
     server: Option<crate::servers::Server>,
 }
 
+/// A stack reviewed in order: the PRs, which is under review (claude's
+/// session id), and the results so far, which brief the ones after.
+pub struct StackRun {
+    prs: Vec<crate::review_stack::StackPr>,
+    at: usize,
+    current: Option<String>,
+    done: Vec<(crate::review_stack::StackPr, crate::review::ReviewResult)>,
+}
+
 pub struct Workspace {
     focus: FocusHandle,
     switcher_focus: FocusHandle,
@@ -595,6 +604,11 @@ pub struct Workspace {
     schedule_sheet: Option<(Entity<crate::schedule_sheet::ScheduleSheet>, Subscription)>,
     /// Explain's sheet, while it's open.
     explain: Option<(Entity<crate::explain::ExplainSheet>, Subscription)>,
+    /// Review Stack's confirm sheet, while it's open.
+    review_stack_sheet: Option<(Entity<crate::review_stack::ReviewStackSheet>, Subscription)>,
+    /// A stack being reviewed in order, and the watch on its current review.
+    stack_run: Option<StackRun>,
+    _stack_poll: Option<gpui::Task<()>>,
     sync: SyncStatus,
     _sync_loop: Option<gpui::Task<()>>,
     /// What was last written, so unchanged state isn't written again.
@@ -1021,6 +1035,9 @@ impl Workspace {
             new_issue: None,
             pr_picker: None,
             explain: None,
+            review_stack_sheet: None,
+            stack_run: None,
+            _stack_poll: None,
             schedule_sheet: None,
             scouting: Default::default(),
             prepared: None,
@@ -1243,6 +1260,7 @@ impl Workspace {
             Page::Pull(page) => vec![
                 cx.subscribe_in(page, window, |this, _, event: &crate::pull_page::PullAction, window, cx| match event {
                     crate::pull_page::PullAction::Review(pr) => this.review_pr(pr.clone(), window, cx),
+                    crate::pull_page::PullAction::ReviewStack(pr) => this.review_stack(pr.clone(), window, cx),
                     crate::pull_page::PullAction::Resume(pr) => {
                         if let Some(launch) = this.work_session_for_pr(pr, cx) {
                             this.resume_launch(launch, window, cx);
@@ -2082,7 +2100,7 @@ impl Workspace {
     /// Review with Claude, attended or started by a review window
     /// (`unattended`): that one posts by itself when it's done.
     fn review_pr_with(&mut self, pr: PrItem, unattended: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        self.review_subject(crate::launch::Subject { id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url }, unattended, window, cx);
+        self.review_subject(crate::launch::Subject { id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url }, unattended, None, window, cx);
     }
 
     /// How well this window suits reviewing a PR in `repo`, for Marra to
@@ -2101,7 +2119,7 @@ impl Workspace {
 
     /// Review with Claude, from Marra's Needs you: a review request.
     pub fn review_for_marra(&mut self, subject: crate::launch::Subject, window: &mut Window, cx: &mut Context<Self>) {
-        self.review_subject(subject, None, window, cx);
+        self.review_subject(subject, None, None, window, cx);
     }
 
     /// The window to review a PR in `repo` from: one whose harness lists
@@ -2138,17 +2156,28 @@ impl Workspace {
         self.open_item(ItemLink { id: None, repo: repo.clone(), number: *number as i64, title: String::new(), url: link.url().unwrap_or_default(), pull: Some(pull), open: None }, cx);
     }
 
-    fn review_subject(&mut self, pr: crate::launch::Subject, unattended: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts (or shows) a review of `pr`, `context` added to its brief
+    /// (a stack's), and gives claude's session id for it: None when there's
+    /// no harness for the repo.
+    fn review_subject(&mut self, pr: crate::launch::Subject, unattended: Option<u32>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         use crate::launch::{self, Flow, Subject};
         let repo_name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
-        if unattended.is_none() && self.show_session(&pr.id, Flow::Review, window, cx) {
-            return;
+        if unattended.is_none() {
+            let open = self.session_for(&pr.id, Flow::Review, cx).and_then(|i| match self.tabs[i].nav {
+                Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.claude_id())),
+                _ => None,
+            });
+            let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+            let existing = open.or_else(|| launch::saved().into_iter().find(|l| l.flow == Flow::Review && l.server == server && l.subject.as_ref().is_some_and(|s| s.id == pr.id)).map(|l| l.claude_id()));
+            if self.show_session(&pr.id, Flow::Review, window, cx) {
+                return existing;
+            }
         }
         let (Some(org), Some(harness)) = (self.org.clone(), self.harness_for(&pr.repo)) else {
             if unattended.is_none() {
                 Self::no_harness(window, cx);
             }
-            return;
+            return None;
         };
         let branch = format!("review-{}-{}", repo_name, pr.number);
         let subject = Subject { id: pr.id.clone(), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone() };
@@ -2159,10 +2188,93 @@ impl Workspace {
             let _ = std::fs::create_dir_all(launch.dir());
             let _ = std::fs::write(launch.dir().join("auto-post"), "");
         }
-        let brief = format!("# Review of {}#{}: {}\n\n{}\n", pr.repo, pr.number, pr.title, pr.url);
+        let brief = format!("# Review of {}#{}: {}\n\n{}\n{}", pr.repo, pr.number, pr.title, pr.url, context.as_deref().unwrap_or(""));
         let sensitive = crate::risk::sensitive_paths(&launch.harness_path, &pr.repo);
-        let prompt = launch::review_prompt(&pr.repo, pr.number, &pr.title, &pr.url, &branch, &sensitive);
+        let mut prompt = launch::review_prompt(&pr.repo, pr.number, &pr.title, &pr.url, &branch, &sensitive);
+        if context.is_some() {
+            prompt.push_str(&format!("\n\nThis PR is part of a stack reviewed in order. Read the Stack section of .worktrees/{branch}/.gannin/brief.md before reviewing: it lists the stack and what the reviews before this one raised."));
+        }
+        let id = launch.claude_id();
         self.start_launch(launch, &brief, &prompt, true, window, cx);
+        Some(id)
+    }
+
+    /// Review Stack: walk the stack around `pr`, have the person confirm
+    /// it, then review each in order.
+    fn review_stack(&mut self, pr: PrItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.stack_run.as_ref() {
+            let detail = format!("{} of {} reviewed. Stop it to start another; the reviews already started keep their tabs.", run.done.len(), run.prs.len());
+            let answer = window.prompt(gpui::PromptLevel::Info, "A stack is already being reviewed", Some(&detail), &["Keep Going", "Stop It"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(1) {
+                    this.update(cx, |this, cx| {
+                        this.stack_run = None;
+                        this._stack_poll = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
+        }
+        let sheet = cx.new(|cx| crate::review_stack::ReviewStackSheet::new((pr.repo.clone(), pr.number), window, cx));
+        let subscription = cx.subscribe_in(&sheet, window, |this, _, event: &crate::review_stack::StackEvent, window, cx| {
+            this.review_stack_sheet = None;
+            if let crate::review_stack::StackEvent::Start(prs) = event {
+                this.stack_run = Some(StackRun { prs: prs.clone(), at: 0, current: None, done: Vec::new() });
+                this.stack_next(window, cx);
+            }
+            this.focus_current(window, cx);
+            cx.notify();
+        });
+        self.review_stack_sheet = Some((sheet, subscription));
+        cx.notify();
+    }
+
+    /// Starts the stack's next review, and watches for its result to move
+    /// on; ends the run after the last.
+    fn stack_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.stack_run.as_ref() else { return };
+        if run.at >= run.prs.len() {
+            let n = run.done.len();
+            self.stack_run = None;
+            self._stack_poll = None;
+            let answer = window.prompt(gpui::PromptLevel::Info, "Stack reviewed", Some(&format!("{n} review{} done, each in its tab. Nothing is posted until you post it from there.", if n == 1 { "" } else { "s" })), &["OK"], cx);
+            cx.spawn(async move |_, _| {
+                let _ = answer.await;
+            })
+            .detach();
+            return;
+        }
+        let context = crate::review_stack::context(&run.prs, run.at, &run.done);
+        let subject = run.prs[run.at].subject();
+        let Some(id) = self.review_subject(subject, None, Some(context), window, cx) else {
+            // No harness for its repo: the prompt's been shown; stop here.
+            self.stack_run = None;
+            self._stack_poll = None;
+            return;
+        };
+        if let Some(run) = self.stack_run.as_mut() {
+            run.current = Some(id.clone());
+        }
+        self._stack_poll = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+            let read = id.clone();
+            let result = cx.background_executor().spawn(async move { crate::review::read_result(&read) }).await;
+            let Some(result) = result else { continue };
+            this.update_in(cx, |this, window, cx| {
+                if let Some(run) = this.stack_run.as_mut().filter(|r| r.current.as_deref() == Some(id.as_str())) {
+                    let pr = run.prs[run.at].clone();
+                    run.done.push((pr, result));
+                    run.at += 1;
+                    run.current = None;
+                    this.stack_next(window, cx);
+                }
+            })
+            .ok();
+            return;
+        }));
     }
 
     /// Work on This for several issues picked together: each in a tab of
@@ -2540,7 +2652,7 @@ impl Workspace {
             let here = self.window_handle.and_then(|h| h.downcast::<Workspace>());
             cx.defer(move |cx| {
                 let Some(target) = Self::review_window_for(&subject.repo, cx).or(here) else { return };
-                let _ = target.update(cx, |workspace, window, cx| workspace.review_subject(subject, Some(gap), window, cx));
+                let _ = target.update(cx, |workspace, window, cx| workspace.review_subject(subject, Some(gap), None, window, cx));
             });
         }
     }
@@ -7782,6 +7894,9 @@ impl Render for Workspace {
             .when_some(self.sign_in.as_ref(), |d, step| d.child(self.sign_in_sheet(step, &theme, cx)))
             .when_some(self.schedule_sheet.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
                 d.child(div().id("schedule-sheet-scrim").absolute().top_0().left_0().right_0().bottom_0().occlude().bg(gpui::black().opacity(0.35)).flex().justify_center().pt(px(50.)).child(sheet))
+            })
+            .when_some(self.review_stack_sheet.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
+                d.child(div().id("review-stack-scrim").absolute().top_0().left_0().right_0().bottom_0().occlude().bg(gpui::black().opacity(0.35)).flex().justify_center().pt(px(50.)).child(sheet))
             })
             .when_some(self.explain.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
                 d.child(
