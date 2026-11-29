@@ -1862,7 +1862,8 @@ impl WorkPanel {
                     cx.notify();
                 })))
                 .when(open_menu, |d| {
-                    d.child(
+                    // Deferred so it paints over the PR rows that follow it.
+                    d.child(gpui::deferred(
                         div()
                             .absolute()
                             .top(px(22.))
@@ -1897,7 +1898,7 @@ impl WorkPanel {
                                 this.repo_menu = false;
                                 cx.notify();
                             }))),
-                    )
+                    ).with_priority(1))
                 })
             })
     }
