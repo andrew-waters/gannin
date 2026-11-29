@@ -136,8 +136,7 @@ enum ReviewRunMerge {
     static func combined(_ run: ReviewRun, lead: UUID) -> SessionTranscript.ReviewResult {
         let answered = run.steps.filter { !$0.results.isEmpty }
         // The lead's rounds, latest first, then everyone else's: a later
-        // round asks only for what's new, so its headline or walkthrough
-        // may be missing.
+        // round's reply may leave out its headline or walkthrough.
         let leadRounds = (answered.first { $0.session == lead } ?? answered.first)?.results.reversed() ?? []
         func latest<T>(_ field: (SessionTranscript.ReviewResult) -> T?) -> T? {
             leadRounds.lazy.compactMap(field).first ?? answered.lazy.flatMap { $0.results.reversed() }.compactMap(field).first
@@ -256,16 +255,37 @@ extension SessionStore {
     /// findings too, so a review read from the session's last reply alone
     /// is complete; `ReviewRunMerge` drops the repeats by `Finding.key`.
     static func roundPrompt(_ pr: PullRequestReference, round: Int, of rounds: Int, found: [SessionTranscript.Finding]) -> String {
-        let list = found.isEmpty ? "Nothing yet." : findingList(found)
+        guard !found.isEmpty else {
+            return """
+                Round \(round) of \(rounds): look at \(pr.repo)#\(pr.number) again for what you've missed so far, keeping to your focus. \
+                This is still a review: don't edit any files. Your earlier rounds found nothing. End the same way with the fenced JSON block \
+                and a summary of this round.
+                """
+        }
         return """
             Round \(round) of \(rounds): look at \(pr.repo)#\(pr.number) again for what you've missed so far, keeping to your focus. \
-            This is still a review: don't edit any files. Your earlier rounds found:
+            This is still a review: don't edit any files. Your earlier rounds found these, as the JSON objects you gave:
 
-            \(list)
+            \(findingObjects(found))
 
-            Don't look for those again, but keep them: end the same way with the fenced JSON block, with those earlier findings \
-            copied unchanged and any new ones after them in `findings`, and a summary of this round.
+            Don't look for those again, but keep them: end the same way with the fenced JSON block, with each of those objects \
+            copied exactly as written (same `path`, `line`, `comment` and `severity`) and any new findings after them in `findings`, \
+            and a summary of this round.
             """
+    }
+
+    /// Findings as the JSON objects a review's `findings` holds, one per
+    /// line, so a reviewer asked to keep them copies each one exactly. The
+    /// reviewer label is left off: it's added when steps are merged, not by
+    /// the reviewer.
+    static func findingObjects(_ findings: [SessionTranscript.Finding]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return findings.map { finding in
+            var finding = finding
+            finding.reviewer = nil
+            return (try? encoder.encode(finding)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }.joined(separator: "\n")
     }
 
     // MARK: Moving a run on
