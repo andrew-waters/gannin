@@ -92,7 +92,7 @@ protocol InteractiveProvider: AgentProvider {
     /// `remoteControl` false keeps the session from connecting to the
     /// provider's remote control, which the user's own config may turn on
     /// for every session.
-    func settings(directory: String, isRemote: Bool, allowing: [String], rules: String?, sandboxed: Bool, concise: Bool, remoteControl: Bool) -> String
+    func settings(directory: String, isRemote: Bool, allowing: [String], rules: String?, sandboxed: Bool, concise: Bool, remoteControl: Bool, gate: String?) -> String
 
     /// The scripts the settings' hooks run, by file name. Written beside the
     /// settings file, wherever it is written, so `settings` can name them in

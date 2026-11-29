@@ -1072,7 +1072,7 @@ final class SessionStore {
                 directory: remoteDirectory,
                 script: SessionScript.start(session, root: SessionScript.shellPath(session.harnessPath ?? session.remoteWorkspace ?? Self.defaultWorkspace), directory: remoteDirectory),
                 brief: brief,
-                settings: session.agent.settings(directory: remoteDirectory, isRemote: true, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: remoteDirectory, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer),
+                settings: session.agent.settings(directory: remoteDirectory, isRemote: true, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: remoteDirectory, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: nil),
                 files: session.agent.hookScripts.merging(session.isSandboxed ? ["inner.sh": SandboxLaunch.innerScript(session)] : [:]) { $1 }
             )
             command = SessionScript.connecting(connect, to: remote)
@@ -1096,7 +1096,7 @@ final class SessionStore {
                 localSecrets = (session.org, real.appending(path: "secrets.env"))
             }
             // A sandbox's statusLine can't run the user's own command, which is on the Mac.
-            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer).utf8).write(to: directory.appending(path: "settings.json"))
+            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: nil).utf8).write(to: directory.appending(path: "settings.json"))
             for (name, text) in session.agent.hookScripts {
                 // Atomic, so a hook never runs a half-written script.
                 try? Data(text.utf8).write(to: directory.appending(path: name), options: .atomic)

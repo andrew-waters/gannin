@@ -129,7 +129,7 @@ struct ClaudeCodeProvider: InteractiveProvider, AskingProvider {
     /// false`, which overrides a user-level `true` (Claude Code has no
     /// per-session flag to turn it off); true leaves the key out, so the
     /// user's own setting applies.
-    func settings(directory dir: String, isRemote: Bool, allowing: [String] = [], rules: String? = nil, sandboxed: Bool = false, concise: Bool = false, remoteControl: Bool = true) -> String {
+    func settings(directory dir: String, isRemote: Bool, allowing: [String] = [], rules: String? = nil, sandboxed: Bool = false, concise: Bool = false, remoteControl: Bool = true, gate: String? = nil) -> String {
         let signalCode = SessionScript.signalCode
         func signal(_ payload: String) -> String {
             #"printf '\033]\#(signalCode);\#(payload)\007' > /dev/tty 2>/dev/null"#
@@ -147,6 +147,10 @@ struct ClaudeCodeProvider: InteractiveProvider, AskingProvider {
         // Session rules: Claude Code runs every matching hook at once, and a
         // deny wins whatever the order.
         let ruleGroups = rules.map { [group([command($0)], matcher: SessionRules.matcher)] } ?? []
+        // The local review gate (`LocalReviewGate.hookCommand`) holds a push
+        // until its round is clear; a group of its own, since its tool is one
+        // call and the rules' matcher is another.
+        let gateGroups = gate.map { [group([command($0)], matcher: LocalReviewGate.matcher)] } ?? []
         var hooks: [String: Any] = [
             "SessionStart": [group([write(.idle)])],
             "UserPromptSubmit": [group([command("touch \(dir)/started"), write(.working)])],
@@ -164,7 +168,7 @@ struct ClaudeCodeProvider: InteractiveProvider, AskingProvider {
             // A permission prompt clears the moment its tool is let through,
             // not once it's finished running: a slow command would otherwise
             // leave the card up for as long as the command takes.
-            "PreToolUse": ruleGroups + [
+            "PreToolUse": ruleGroups + gateGroups + [
                 group([write(.working)], matcher: "*"),
                 // Its questions, as they're shown; listed after "*" so this
                 // wins when both match AskUserQuestion's own tool call.
