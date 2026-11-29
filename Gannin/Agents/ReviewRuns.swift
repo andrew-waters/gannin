@@ -252,7 +252,9 @@ extension SessionStore {
     }
 
     /// Asks a step's session to look again for what its rounds so far
-    /// missed. Nothing is edited.
+    /// missed. Nothing is edited. The reply's JSON carries the earlier
+    /// findings too, so a review read from the session's last reply alone
+    /// is complete; `ReviewRunMerge` drops the repeats by `Finding.key`.
     static func roundPrompt(_ pr: PullRequestReference, round: Int, of rounds: Int, found: [SessionTranscript.Finding]) -> String {
         let list = found.isEmpty ? "Nothing yet." : findingList(found)
         return """
@@ -261,8 +263,8 @@ extension SessionStore {
 
             \(list)
 
-            Don't repeat those. End the same way with the fenced JSON block, with only new findings in `findings` (an empty list \
-            if there are none) and a summary of this round.
+            Don't look for those again, but keep them: end the same way with the fenced JSON block, with those earlier findings \
+            copied unchanged and any new ones after them in `findings`, and a summary of this round.
             """
     }
 
