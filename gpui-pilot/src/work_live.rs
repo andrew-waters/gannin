@@ -195,7 +195,10 @@ pub fn ask(session_dir: &Path, screen: &str) -> Ask {
     Ask::Permission { tool: name, text, choices: screen_choices(screen) }
 }
 
-/// An AskUserQuestion's questions, from its input.
+/// A question tool's questions, from its input: Claude's AskUserQuestion
+/// (options as `{label, description}`, `multiSelect`, "(Recommended)" at
+/// the label's end) or Antigravity's ask_question (options as plain
+/// strings, `is_multi_select`, "(Recommended)" at the start).
 pub fn questions_in(input: &Value) -> Vec<Question> {
     input["questions"]
             .as_array()
@@ -204,19 +207,40 @@ pub fn questions_in(input: &Value) -> Vec<Question> {
             .map(|q| Question {
                 header: q["header"].as_str().unwrap_or("").to_string(),
                 question: q["question"].as_str().unwrap_or("").to_string(),
-                multi: q["multiSelect"].as_bool().unwrap_or(false),
+                multi: q["multiSelect"].as_bool().or(q["is_multi_select"].as_bool()).unwrap_or(false),
                 options: q["options"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(|o| {
-                        let label = o["label"].as_str().unwrap_or("").to_string();
+                        let label = o.as_str().or(o["label"].as_str()).unwrap_or("").trim();
                         let recommended = label.contains("(Recommended)");
-                        (label.replace(" (Recommended)", ""), o["description"].as_str().unwrap_or("").to_string(), recommended)
+                        let label = label.replace("(Recommended)", "").split_whitespace().collect::<Vec<_>>().join(" ");
+                        (label, o["description"].as_str().unwrap_or("").to_string(), recommended)
                     })
                     .collect(),
             })
             .collect()
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    #[test]
+    fn claude_and_antigravity_questions_read_the_same() {
+        let claude = serde_json::json!({ "questions": [{ "question": "Q?", "header": "H", "multiSelect": true, "options": [
+            { "label": "A (Recommended)", "description": "why" }, { "label": "B", "description": "" }
+        ] }] });
+        let agy = serde_json::json!({ "questions": [{ "question": "Q?", "is_multi_select": true, "options": [
+            "(Recommended) A", "B"
+        ] }] });
+        for (input, description) in [(claude, "why"), (agy, "")] {
+            let q = &questions_in(&input)[0];
+            assert!(q.multi);
+            assert_eq!(q.options, vec![("A".to_string(), description.to_string(), true), ("B".to_string(), String::new(), false)]);
+        }
+    }
 }
 
 /// The numbered choices at the end of the screen, as "1. Yes" and so on,
