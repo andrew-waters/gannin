@@ -643,8 +643,25 @@ impl ReviewPanel {
     /// Review Again was pressed and claude hasn't shown it's started yet.
     /// Given up on after a while, so a prompt claude never took doesn't
     /// leave the button off.
-    fn again_pending(&self) -> bool {
+    pub fn again_pending(&self) -> bool {
         self.again_sent.is_some_and(|at| at.elapsed() < AGAIN_PATIENCE) && self.idle()
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// Whether an unattended review has its result and finished auto-posting
+    /// (or failed to post with a note, or wasn't flagged `auto-post`).
+    pub fn unattended_done(&self) -> bool {
+        if self.result.is_none() {
+            return false;
+        }
+        let auto_post = match &self.source {
+            Source::Live { launch, .. } => launch.dir().join("auto-post").exists(),
+            _ => false,
+        };
+        !auto_post || self.posted_latest().is_some() || self.record_note.is_some()
     }
 
     fn working(&self) -> bool {

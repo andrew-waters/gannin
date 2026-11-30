@@ -73,6 +73,12 @@ enum View {
     Month,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideMenu {
+    HarnessPrompt,
+    Model,
+}
+
 /// Adding an issue start or a sequence: open issues to pick from.
 struct Picking {
     kind: Kind,
@@ -98,6 +104,11 @@ pub struct SchedulePage {
     deciding: bool,
     show_submitted: bool,
     picking: Option<Picking>,
+    harness_prompts: Vec<crate::harness::Doc>,
+    harness_prompts_loading: bool,
+    harness_prompts_generation: u64,
+    open_menu: Option<SideMenu>,
+    closed_menu: Option<(SideMenu, std::time::Instant)>,
     name_field: Entity<editor::Editor>,
     time_field: Entity<editor::Editor>,
     text_field: Entity<editor::Editor>,
@@ -216,7 +227,7 @@ impl SchedulePage {
                 return;
             }
         });
-        Self {
+        let mut page = Self {
             org,
             harness,
             harnesses,
@@ -228,6 +239,11 @@ impl SchedulePage {
             deciding: false,
             show_submitted: false,
             picking: None,
+            harness_prompts: Vec::new(),
+            harness_prompts_loading: false,
+            harness_prompts_generation: 0,
+            open_menu: None,
+            closed_menu: None,
             name_field,
             time_field,
             text_field,
@@ -236,10 +252,49 @@ impl SchedulePage {
             _reload: reload,
             week_scroll: gpui::ScrollHandle::new(),
             scrolled: false,
-        }
+        };
+        page.load_harness_prompts(cx);
+        page
+    }
+
+    fn load_harness_prompts(&mut self, cx: &mut Context<Self>) {
+        self.harness_prompts_generation += 1;
+        let generation = self.harness_prompts_generation;
+        let Some(org) = self.org.clone() else {
+            self.harness_prompts.clear();
+            self.harness_prompts_loading = false;
+            return;
+        };
+        self.harness_prompts_loading = true;
+        cx.spawn(async move |this, cx| {
+            let mut docs: Vec<crate::harness::Doc> = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::harness::load(&org).into_iter().filter(|d| d.kind == crate::harness::HarnessKind::Prompts).collect()
+                })
+                .await;
+            docs.sort_by(|a, b| {
+                a.title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| a.harness.to_lowercase().cmp(&b.harness.to_lowercase()))
+                    .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+            });
+            this.update(cx, |this, cx| {
+                if this.harness_prompts_generation != generation {
+                    return;
+                }
+                this.harness_prompts = docs;
+                this.harness_prompts_loading = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn set_context(&mut self, org: Option<String>, harness: Option<String>, harnesses: Vec<String>, cx: &mut Context<Self>) {
+        let org_changed = self.org != org;
         self.org = org;
         self.harness = harness;
         self.harnesses = harnesses;
@@ -249,6 +304,10 @@ impl SchedulePage {
                     self.selected = None;
                 }
             }
+        }
+        if org_changed {
+            self.harness_prompts.clear();
+            self.load_harness_prompts(cx);
         }
         cx.notify();
     }
@@ -488,27 +547,41 @@ impl SchedulePage {
         body.into_any_element()
     }
 
+    fn prompt_text_placeholder(sourced: bool) -> &'static str {
+        if sourced {
+            "Optional context added after the harness prompt"
+        } else {
+            "What the agent should do, as you'd ask it"
+        }
+    }
+
     fn select(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = id.clone();
         self.adding = None;
         self.deciding = false;
+        self.open_menu = None;
+        self.closed_menu = None;
         let s = &self.schedule;
-        let (name, time, text) = match id.as_deref() {
+        let (name, time, text, sourced) = match id.as_deref() {
             Some(id) => {
                 if let Some(w) = s.windows.iter().find(|w| w.id == id) {
-                    (w.name.clone(), clock(w.start), String::new())
+                    (w.name.clone(), clock(w.start), String::new(), None)
                 } else if let Some(p) = s.prompts.iter().find(|p| p.id == id) {
-                    (p.name.clone(), clock(p.start), p.text.clone())
+                    (p.name.clone(), clock(p.start), p.text.clone(), Some(p.source_prompt.is_some()))
                 } else if let Some(st) = s.starts.iter().find(|x| x.id == id) {
-                    (st.issue.label(), clock(local(st.at).1), String::new())
+                    (st.issue.label(), clock(local(st.at).1), String::new(), None)
                 } else if let Some(q) = s.sequences.iter().find(|q| q.id == id) {
-                    (q.name.clone(), clock(local(q.start).1), String::new())
+                    (q.name.clone(), clock(local(q.start).1), String::new(), None)
                 } else {
                     Default::default()
                 }
             }
             None => Default::default(),
         };
+        if let Some(sourced) = sourced {
+            let placeholder = Self::prompt_text_placeholder(sourced);
+            self.text_field.update(cx, |e, cx| e.set_placeholder_text(placeholder, window, cx));
+        }
         self.name_field.update(cx, |e, cx| e.set_text(name, window, cx));
         self.time_field.update(cx, |e, cx| e.set_text(time, window, cx));
         self.text_field.update(cx, |e, cx| e.set_text(text, window, cx));
@@ -516,17 +589,31 @@ impl SchedulePage {
     }
 
     fn add(&mut self, kind: Kind, date: NaiveDate, minute: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.closed_menu = None;
         let id = schedule::new_id();
         let weekday = date.weekday().num_days_from_monday();
         match kind {
             Kind::Window => {
                 let days = if weekday < 5 { vec![0, 1, 2, 3, 4] } else { vec![weekday] };
-                let new = ReviewWindow { id: id.clone(), name: "Reviews".into(), weekdays: days, start: minute, length: 60, paused: false, provider: None, model: None, harness: self.harness.clone() };
+                let new = ReviewWindow { id: id.clone(), name: "Reviews".into(), weekdays: days, start: minute, length: 60, paused: false, provider: None, model: None, harness: self.harness.clone(), exclude_bots: true };
                 self.change_all(cx, |s| s.windows.push(new));
                 self.select(Some(id), window, cx);
             }
             Kind::Prompt => {
-                let new = Prompt { id: id.clone(), name: "New prompt".into(), text: String::new(), weekdays: vec![weekday], start: minute, paused: false, last: None, provider: None, model: None };
+                let new = Prompt {
+                    id: id.clone(),
+                    name: "New prompt".into(),
+                    text: String::new(),
+                    source_prompt: None,
+                    source_harness: None,
+                    weekdays: vec![weekday],
+                    start: minute,
+                    paused: false,
+                    last: None,
+                    provider: None,
+                    model: None,
+                };
                 self.change_all(cx, |s| s.prompts.push(new));
                 self.select(Some(id), window, cx);
             }
@@ -649,6 +736,110 @@ impl SchedulePage {
             .child(label.into())
     }
 
+    fn toggle_menu(&mut self, menu: SideMenu, cx: &mut Context<Self>) {
+        let just_closed = self.closed_menu.take().is_some_and(|(m, at)| m == menu && at.elapsed() < std::time::Duration::from_millis(300));
+        if self.open_menu == Some(menu) || just_closed {
+            self.open_menu = None;
+        } else {
+            self.open_menu = Some(menu);
+            if menu == SideMenu::HarnessPrompt && !self.harness_prompts_loading && self.harness_prompts.is_empty() {
+                self.load_harness_prompts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn menu_row(id: impl Into<SharedString>, title: impl Into<SharedString>, subtitle: Option<String>, selected: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(gpui::ElementId::Name(id.into()))
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_1p5()
+            .text_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.row_selected))
+            .child(div().w(px(14.)).flex_none().text_color(theme.selected).child(if selected { "✓" } else { "" }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_color(if selected { theme.selected } else { theme.fg }).child(title.into()))
+                    .when_some(subtitle, |d, sub| d.child(div().text_xs().text_color(theme.secondary).truncate().child(sub))),
+            )
+    }
+
+    fn dropdown(&self, menu: SideMenu, id: impl Into<SharedString>, label: impl Into<SharedString>, active: bool, rows: Vec<gpui::AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let open = self.open_menu == Some(menu);
+        let menu_id = match menu {
+            SideMenu::HarnessPrompt => "side-menu-harness-prompt",
+            SideMenu::Model => "side-menu-model",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(gpui::ElementId::Name(id.into()))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if open || active { theme.selected } else { theme.border })
+                    .bg(if open { theme.row_selected } else { theme.bg })
+                    .hover(|s| s.bg(theme.row_selected))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_menu(menu, cx)))
+                    .child(div().flex_1().min_w_0().truncate().child(label.into()))
+                    .child(div().flex_none().text_xs().text_color(theme.secondary).child("▾")),
+            )
+            .when(open, |d| {
+                d.child(
+                    gpui::deferred(
+                        gpui::anchored().snap_to_window_with_margin(px(8.)).child(
+                            div()
+                                .id(menu_id)
+                                .mt_1()
+                                .w(px(288.))
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .py_1()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded_lg()
+                                .shadow_lg()
+                                .occlude()
+                                .on_mouse_down_out(cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                                    if this.open_menu.take().is_some() {
+                                        this.closed_menu = Some((menu, std::time::Instant::now()));
+                                        cx.notify();
+                                    }
+                                }))
+                                .children(rows),
+                        ),
+                    )
+                    .with_priority(2),
+                )
+            })
+            .into_any_element()
+    }
+
     fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let label = match self.view {
             View::Week => {
@@ -705,6 +896,7 @@ impl SchedulePage {
                         this.deciding = !this.deciding;
                         this.adding = None;
                         this.selected = None;
+                        this.open_menu = None;
                         cx.notify();
                     }))
             })
@@ -1063,14 +1255,142 @@ impl SchedulePage {
                                 }
                             })))),
                     )
+                    .child(label("Pull requests"))
+                    .child(
+                        div().flex().flex_row().flex_wrap().gap_1().child(
+                            Self::button("win-exclude-bots", "Exclude bot PRs", w.exclude_bots, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.change(cx, |s, id| {
+                                    if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                                        w.exclude_bots = !w.exclude_bots;
+                                    }
+                                });
+                            })),
+                        ),
+                    )
                     .child(div().text_xs().text_color(theme.secondary).child(format!(
-                        "Reviews of pull requests{scope_note} where you're a requested reviewer start in it, {} at once, and post by themselves{}.",
+                        "Reviews of pull requests{scope_note} where you're a requested reviewer{} start in it, {} at once, and post by themselves{}.",
+                        if w.exclude_bots { " (excluding bot PRs)" } else { "" },
                         s.settings.reviews_at_once,
                         if s.settings.approve_by_itself { ", approving when the review says to" } else { "; an approval posts as a comment for you to approve" }
                     )));
             }
             Kind::Prompt => {
                 let p = s.prompts.iter().find(|p| p.id == id).cloned().unwrap_or_default();
+                let matched_doc = p.source_prompt.as_deref().and_then(|path| {
+                    self.harness_prompts
+                        .iter()
+                        .find(|d| d.path == path && p.source_harness.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(&d.harness)))
+                });
+                let prev_title = matched_doc.map(|d| d.title.clone());
+                let dropdown_label = match (&p.source_prompt, matched_doc) {
+                    (None, _) => "None (custom prompt)".to_string(),
+                    (Some(_), Some(doc)) => doc.title.clone(),
+                    (Some(path), None) => path.rsplit('/').next().unwrap_or(path).to_string(),
+                };
+                let multi_harness = {
+                    let mut harnesses: Vec<&str> = self.harness_prompts.iter().map(|d| d.harness.as_str()).collect();
+                    harnesses.sort_unstable();
+                    harnesses.dedup();
+                    harnesses.len() > 1
+                };
+                let mut ordered_prompts: Vec<&crate::harness::Doc> = self.harness_prompts.iter().collect();
+                if let Some(active) = self.harness.as_deref() {
+                    ordered_prompts.sort_by_key(|d| !d.harness.eq_ignore_ascii_case(active));
+                }
+                let mut prompt_rows: Vec<gpui::AnyElement> = vec![
+                    Self::menu_row(
+                        "sched-prompt-none",
+                        "None (custom prompt)",
+                        Some("Write your own prompt below".to_string()),
+                        p.source_prompt.is_none(),
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_menu = None;
+                        this.closed_menu = None;
+                        this.change(cx, |s, id| {
+                            if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
+                                p.source_prompt = None;
+                                p.source_harness = None;
+                            }
+                        });
+                        this.text_field.update(cx, |e, cx| e.set_placeholder_text(Self::prompt_text_placeholder(false), window, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                    div().mx_2().my_1().h(px(1.)).bg(theme.border).into_any_element(),
+                ];
+                if self.harness_prompts_loading && ordered_prompts.is_empty() {
+                    prompt_rows.push(div().px_3().py_1p5().text_xs().text_color(theme.secondary).child("Reading harness prompts…").into_any_element());
+                } else if ordered_prompts.is_empty() {
+                    prompt_rows.push(div().px_3().py_1p5().text_xs().text_color(theme.secondary).child("No prompts in the harness (prompts/*.md).").into_any_element());
+                } else {
+                    for (i, doc) in ordered_prompts.into_iter().enumerate() {
+                        let is_selected = p.source_prompt.as_deref() == Some(doc.path.as_str())
+                            && p.source_harness.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(&doc.harness));
+                        let sub = match (&doc.summary, multi_harness || self.harness.as_deref().is_some_and(|h| !h.eq_ignore_ascii_case(&doc.harness))) {
+                            (Some(sum), true) => Some(format!("{} · {}", doc.harness, sum)),
+                            (Some(sum), false) => Some(sum.clone()),
+                            (None, true) => Some(format!("{} · {}", doc.harness, doc.path)),
+                            (None, false) => Some(doc.path.clone()),
+                        };
+                        let doc_path = doc.path.clone();
+                        let doc_harness = doc.harness.clone();
+                        let doc_title = doc.title.clone();
+                        let prev_title = prev_title.clone();
+                        prompt_rows.push(
+                            Self::menu_row(format!("sched-prompt-opt-{i}"), doc.title.clone(), sub, is_selected, theme)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.open_menu = None;
+                                    this.closed_menu = None;
+                                    let doc_path = doc_path.clone();
+                                    let doc_harness = doc_harness.clone();
+                                    let doc_title = doc_title.clone();
+                                    let prev_title = prev_title.clone();
+                                    let mut renamed = false;
+                                    this.change(cx, |s, id| {
+                                        if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
+                                            p.source_prompt = Some(doc_path);
+                                            p.source_harness = Some(doc_harness);
+                                            if p.name == "New prompt" || p.name.trim().is_empty() || prev_title.as_deref() == Some(p.name.as_str()) {
+                                                p.name = doc_title.clone();
+                                                renamed = true;
+                                            }
+                                        }
+                                    });
+                                    if renamed {
+                                        this.name_field.update(cx, |e, cx| e.set_text(doc_title, window, cx));
+                                    }
+                                    this.text_field.update(cx, |e, cx| e.set_placeholder_text(Self::prompt_text_placeholder(true), window, cx));
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                let prompt_dropdown = self.dropdown(SideMenu::HarnessPrompt, "sched-harness-prompt", dropdown_label, p.source_prompt.is_some(), prompt_rows, theme, cx);
+                let source_caption = p.source_prompt.as_ref().map(|path| {
+                    if let Some(doc) = matched_doc {
+                        let where_text = match &p.source_harness {
+                            Some(h) if self.harness.as_deref().is_none_or(|cur| !cur.eq_ignore_ascii_case(h)) => format!("{h} · {path}"),
+                            _ => path.clone(),
+                        };
+                        match &doc.summary {
+                            Some(sum) => div().text_xs().text_color(theme.secondary).child(format!("{where_text} — {sum}")),
+                            None => div().text_xs().text_color(theme.secondary).child(where_text),
+                        }
+                    } else if self.harness_prompts_loading {
+                        div().text_xs().text_color(theme.secondary).child(path.clone())
+                    } else {
+                        div().text_xs().text_color(theme.orange()).child(format!("Not in the current harness snapshot — will read {path} when it runs."))
+                    }
+                });
+                let text_label = if p.source_prompt.is_some() { "Additional context (optional)" } else { "Prompt" };
+                let foot = if p.source_prompt.is_some() {
+                    "Reads the prompt from the harness each time it runs, adds any context above, and opens an Ask unattended."
+                } else {
+                    "Opens an Ask with it, unattended, in this window's project."
+                };
                 body = body
                     .child(label("Name"))
                     .child(input(&self.name_field))
@@ -1078,9 +1398,12 @@ impl SchedulePage {
                     .child(weekdays_row(p.weekdays.clone(), cx))
                     .child(label("At"))
                     .child(input(&self.time_field))
-                    .child(label("Prompt"))
+                    .child(label("Harness prompt"))
+                    .child(prompt_dropdown)
+                    .when_some(source_caption, |d, c| d.child(c))
+                    .child(label(text_label))
                     .child(input(&self.text_field))
-                    .child(div().text_xs().text_color(theme.secondary).child("Opens an Ask with it, unattended, in this window's project."));
+                    .child(div().text_xs().text_color(theme.secondary).child(foot));
             }
             Kind::Start => {
                 let x = s.starts.iter().find(|x| x.id == id).cloned().unwrap_or_default();
@@ -1181,6 +1504,8 @@ impl SchedulePage {
         let effective = item_provider.unwrap_or_else(crate::agent::default_provider);
         let default_label = format!("Default ({})", crate::agent::default_provider().short_label());
         let set_provider = |picked: Option<crate::agent::Provider>, this: &mut Self, cx: &mut Context<Self>| {
+            this.open_menu = None;
+            this.closed_menu = None;
             this.change(cx, |s, id| {
                 let update = |prov: &mut Option<crate::agent::Provider>, model: &mut Option<String>| {
                     let prev = prov.unwrap_or_else(crate::agent::default_provider);
@@ -1217,32 +1542,48 @@ impl SchedulePage {
                     set_provider(Some(p), this, cx);
                 }))
             }));
-        let model_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_1()
-            .children(crate::agent::models_for(effective).into_iter().enumerate().map(|(i, (m_label, value))| {
-                let on = item_model == value;
-                Self::button(format!("sched-model-{i}"), m_label, on, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let value = value.clone();
-                    this.change(cx, |s, id| {
-                        if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
-                            w.model = value.clone();
-                        }
-                        if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
-                            p.model = value.clone();
-                        }
-                        if let Some(x) = s.starts.iter_mut().find(|x| x.id == id) {
-                            x.model = value.clone();
-                        }
-                        if let Some(q) = s.sequences.iter_mut().find(|q| q.id == id) {
-                            q.model = value.clone();
-                        }
-                    });
-                }))
-            }));
-        body = body.child(label("Agent")).child(agent_row).child(label("Model")).child(model_row);
+        let model_options = crate::agent::models_for(effective);
+        let model_label = model_options
+            .iter()
+            .find(|(_, v)| *v == item_model)
+            .map(|(l, _)| l.clone())
+            .or_else(|| item_model.clone())
+            .unwrap_or_else(|| format!("{}'s default", effective.name()));
+        let mut model_rows: Vec<gpui::AnyElement> = model_options
+            .iter()
+            .enumerate()
+            .map(|(i, (m_label, value))| {
+                let on = item_model == *value;
+                let value = value.clone();
+                Self::menu_row(format!("sched-model-{i}"), m_label.clone(), None, on, theme)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_menu = None;
+                        this.closed_menu = None;
+                        let value = value.clone();
+                        this.change(cx, |s, id| {
+                            if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                                w.model = value.clone();
+                            }
+                            if let Some(p) = s.prompts.iter_mut().find(|p| p.id == id) {
+                                p.model = value.clone();
+                            }
+                            if let Some(x) = s.starts.iter_mut().find(|x| x.id == id) {
+                                x.model = value.clone();
+                            }
+                            if let Some(q) = s.sequences.iter_mut().find(|q| q.id == id) {
+                                q.model = value.clone();
+                            }
+                        });
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        if let Some(other) = item_model.as_ref().filter(|m| !model_options.iter().any(|(_, v)| v.as_deref() == Some(m.as_str()))) {
+            model_rows.push(Self::menu_row("sched-model-custom", other.clone(), None, true, theme).into_any_element());
+        }
+        let model_dropdown = self.dropdown(SideMenu::Model, "sched-model-dropdown", model_label, item_model.is_some(), model_rows, theme, cx);
+        body = body.child(label("Agent")).child(agent_row).child(label("Model")).child(model_dropdown);
         body = body.child(
             div()
                 .flex()

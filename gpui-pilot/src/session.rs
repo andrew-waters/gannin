@@ -534,6 +534,52 @@ impl SessionPage {
         self.terminal.read(cx).working_directory().unwrap_or_else(|| self.folder.clone())
     }
 
+    /// Whether this session is an unattended review still occupying a
+    /// review-window slot (running, or waiting on auto-post / startup).
+    pub fn is_active_unattended_review(&self, cx: &App) -> bool {
+        let Some(launch) = &self.launch else { return false };
+        if launch.flow != crate::launch::Flow::Review || launch.unattended.is_none() {
+            return false;
+        }
+        let panel = self.review.as_ref().map(|r| r.read(cx));
+        unattended_review_active(
+            self.state,
+            self.since,
+            chrono::Local::now(),
+            panel.is_some(),
+            panel.is_some_and(|p| p.has_result()),
+            panel.is_some_and(|p| p.unattended_done()),
+            panel.is_some_and(|p| p.again_pending()),
+        )
+    }
+}
+
+fn unattended_review_active(
+    state: State,
+    since: chrono::DateTime<chrono::Local>,
+    now: chrono::DateTime<chrono::Local>,
+    has_panel: bool,
+    has_result: bool,
+    unattended_done: bool,
+    again_pending: bool,
+) -> bool {
+    match state {
+        State::Ended => false,
+        State::Working | State::NeedsYou => true,
+        State::YourTurn => {
+            if !has_panel {
+                return false;
+            }
+            if unattended_done && !again_pending {
+                return false;
+            }
+            again_pending || has_result || (now - since) < chrono::Duration::seconds(20)
+        }
+    }
+}
+
+impl SessionPage {
+
     /// Types a message into claude's terminal, then Return.
     pub fn tell(&mut self, text: &str, cx: &mut Context<Self>) {
         let (terminal, text) = (self.terminal.clone(), text.to_string());
@@ -787,5 +833,39 @@ impl Render for SessionPage {
                 Show::Changes => d.child(changes),
                 Show::Both => d.child(terminal).child(div().w(px(1.)).h_full().bg(theme.border)).child(changes),
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_review_slot_follows_review_status() {
+        let now = chrono::Local::now();
+        let just_now = now - chrono::Duration::seconds(5);
+        let stale = now - chrono::Duration::seconds(30);
+
+        // Actively working or needing input always occupies a slot.
+        assert!(unattended_review_active(State::Working, stale, now, true, false, false, false));
+        assert!(unattended_review_active(State::Working, stale, now, true, true, true, false));
+        assert!(unattended_review_active(State::NeedsYou, stale, now, true, false, false, false));
+
+        // Ended never occupies a slot.
+        assert!(!unattended_review_active(State::Ended, just_now, now, true, false, false, false));
+
+        // Completed & auto-posted while tab stays open (State::YourTurn) frees the slot.
+        assert!(!unattended_review_active(State::YourTurn, just_now, now, true, true, true, false));
+
+        // Still posting after result arrived keeps the slot occupied.
+        assert!(unattended_review_active(State::YourTurn, stale, now, true, true, false, false));
+
+        // Briefly idle right after SessionStart/Stop holds the slot while hooks/transcript catch up,
+        // then releases if no result ever arrives.
+        assert!(unattended_review_active(State::YourTurn, just_now, now, true, false, false, false));
+        assert!(!unattended_review_active(State::YourTurn, stale, now, true, false, false, false));
+
+        // Review Again pressed on a finished tab holds the slot again.
+        assert!(unattended_review_active(State::YourTurn, stale, now, true, true, true, true));
     }
 }

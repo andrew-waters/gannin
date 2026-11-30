@@ -2663,7 +2663,7 @@ impl Workspace {
                 }
                 match due(crate::schedule::at(today, prompt.start), now) {
                     Some(true) => {
-                        let started = self.start_prompt(&prompt.name, &prompt.text, prompt.provider, prompt.model.clone(), window, cx);
+                        let started = self.start_prompt(&prompt, window, cx);
                         sched.prompts[i].last = Some(today);
                         sched.note(&prompt.id, &prompt.name, if started { "started" } else { "failed" }, "");
                     }
@@ -2872,15 +2872,7 @@ impl Workspace {
             return;
         }
         // Running in any window: a review it starts may go to another.
-        let counts = |sessions: &[Entity<SessionPage>], cx: &App| {
-            sessions
-                .iter()
-                .filter(|s| {
-                    let s = s.read(cx);
-                    s.state != State::Ended && s.launch.as_ref().is_some_and(|l| l.flow == crate::launch::Flow::Review && l.unattended.is_some())
-                })
-                .count()
-        };
+        let counts = |sessions: &[Entity<SessionPage>], cx: &App| sessions.iter().filter(|s| s.read(cx).is_active_unattended_review(cx)).count();
         let own = window.window_handle();
         let others: usize = cx
             .windows()
@@ -2902,6 +2894,9 @@ impl Workspace {
                 }
                 let (target, harness) = self.review_target(&p.repo, cx)?;
                 let win = crate::schedule::ReviewWindow::pick(windows, &harness)?;
+                if !win.allows_pr(p.author_is_bot, p.author.as_deref()) {
+                    return None;
+                }
                 Some((p, target, win.provider, win.model.clone()))
             })
         });
@@ -2919,37 +2914,82 @@ impl Workspace {
 
     /// A recurring prompt, as an Ask started by the schedule. Whether it
     /// started.
-    fn start_prompt(&mut self, name: &str, text: &str, provider: Option<crate::agent::Provider>, model: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (Some(org), Some(harness)) = (self.org.clone(), self.project.clone().or_else(|| self.projects.first().map(|p| p.id.clone()))) else { return false };
+    fn start_prompt(&mut self, prompt: &crate::schedule::Prompt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(org) = self.org.clone() else { return false };
+        let preferred = prompt.source_harness.as_deref().and_then(|sh| self.projects.iter().find(|p| p.id.eq_ignore_ascii_case(sh)).map(|p| p.id.clone()));
+        let Some(harness) = preferred.or_else(|| self.project.clone()).or_else(|| self.projects.first().map(|p| p.id.clone())) else { return false };
         // In a window with the same harness on a server, when this one's
         // folder is on this Mac.
         let fit = |ws: &Workspace| (ws.org.as_deref() == Some(org.as_str()) && ws.projects.iter().any(|p| p.id.eq_ignore_ascii_case(&harness))).then(|| (true, ws.on_server()));
         if let Some(other) = self.better_window(fit, cx) {
-            let (name, text) = (name.to_string(), text.to_string());
-            return other.update(cx, |ws, window, cx| ws.start_prompt_in(&name, &text, &org, &harness, provider, model, window, cx)).unwrap_or(false);
+            let prompt = prompt.clone();
+            return other.update(cx, |ws, window, cx| ws.start_prompt_in(&prompt, &org, &harness, window, cx)).unwrap_or(false);
         }
-        self.start_prompt_in(name, text, &org, &harness, provider, model, window, cx)
+        self.start_prompt_in(prompt, &org, &harness, window, cx)
     }
 
     /// A recurring prompt, started in this window's harness.
-    #[allow(clippy::too_many_arguments)]
-    fn start_prompt_in(&mut self, name: &str, text: &str, org: &str, harness: &str, provider: Option<crate::agent::Provider>, model: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn start_prompt_in(&mut self, prompt: &crate::schedule::Prompt, org: &str, harness: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use crate::launch::{self, Flow};
         let (org, harness) = (org.to_string(), harness.to_string());
-        let mut launch = self.new_launch(Flow::Ask, name.to_string(), &org, &harness, String::new(), None);
-        if let Some(provider) = provider {
+        let mut launch = self.new_launch(Flow::Ask, prompt.name.clone(), &org, &harness, String::new(), None);
+        if let Some(provider) = prompt.provider {
             launch.provider = provider;
         }
-        launch.model = model;
+        launch.model = prompt.model.clone();
         launch.branch = format!("ask-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..8].to_lowercase());
         launch.unattended = Some(crate::schedule::Schedule::load().settings.gap_minutes);
-        let mut brief = launch::ask_brief(name, &harness, &launch.harness_path, &launch.branch);
+        let mut brief = launch::ask_brief(&prompt.name, &harness, &launch.harness_path, &launch.branch);
         brief.push_str(crate::schedule::UNATTENDED);
-        let prompt = launch::ask_prompt(text, &launch.branch);
-        let context = launch.dir().join("context");
-        let _ = std::fs::create_dir_all(&context);
-        let _ = std::fs::write(context.join("README.md"), format!("# {org}\n\nStarted by the schedule: {name}.\n"));
-        self.start_launch(launch, &brief, &prompt, false, window, cx);
+        let write_context = |launch: &launch::Launch, org: &str, name: &str| {
+            let context = launch.dir().join("context");
+            let _ = std::fs::create_dir_all(&context);
+            let _ = std::fs::write(context.join("README.md"), format!("# {org}\n\nStarted by the schedule: {name}.\n"));
+        };
+        let Some(source_path) = prompt.source_prompt.clone() else {
+            let ask = launch::ask_prompt(&prompt.text, &launch.branch);
+            write_context(&launch, &org, &prompt.name);
+            self.start_launch(launch, &brief, &ask, false, window, cx);
+            return true;
+        };
+        let source_repo = prompt.source_harness.clone().unwrap_or_else(|| harness.clone());
+        let local_harness = launch.server.is_none().then(|| launch.harness_path.clone());
+        let prompt_id = prompt.id.clone();
+        let prompt_name = prompt.name.clone();
+        let extra_text = prompt.text.clone();
+        let branch = launch.branch.clone();
+        let on_server = launch.server.is_some();
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn({
+                    let org = org.clone();
+                    let source_repo = source_repo.clone();
+                    let source_path = source_path.clone();
+                    async move { crate::schedule::resolve_harness_prompt(&org, &source_repo, &source_path, local_harness.as_deref()) }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let message = match resolved {
+                    Some(resolved) => crate::schedule::combine_prompt(&resolved.body, &resolved.skills, &extra_text, &prompt_name, &branch),
+                    None if on_server => {
+                        let fallback = format!("Read and follow the harness prompt at `{source_path}`.");
+                        crate::schedule::combine_prompt(&fallback, &[], &extra_text, &prompt_name, &branch)
+                    }
+                    None => {
+                        let mut fresh = crate::schedule::Schedule::load();
+                        fresh.note(&prompt_id, &prompt_name, "failed", &format!("Couldn't read `{source_path}` from {source_repo}."));
+                        fresh.save();
+                        return;
+                    }
+                };
+                let ask = launch::ask_prompt(&message, &branch);
+                write_context(&launch, &org, &prompt_name);
+                this.start_launch(launch, &brief, &ask, false, window, cx);
+            })
+            .ok();
+        })
+        .detach();
         true
     }
 
@@ -3043,7 +3083,7 @@ impl Workspace {
             }
             sched.sequences[i] = seq;
         } else if let Some(p) = sched.prompts.iter().find(|p| p.id == id).cloned() {
-            let started = self.start_prompt(&p.name, &p.text, p.provider, p.model.clone(), window, cx);
+            let started = self.start_prompt(&p, window, cx);
             sched.note(id, &p.name, if started { "started" } else { "failed" }, "Run Now");
         }
         sched.save();
