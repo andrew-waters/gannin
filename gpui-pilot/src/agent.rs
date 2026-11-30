@@ -958,22 +958,10 @@ if __name__ == "__main__":
     )
 }
 
-/// Installs a lightweight Antigravity plugin under `~/.gemini/config/plugins/gannin-plain`
-/// so plain `agy` terminal tabs record `conversationId`, `transcriptPath`, and
-/// `state` into `~/.gannin/plain/<key>` without touching the workspace's git tree.
-/// Outside Gannin plain tabs (`GANNIN_PLAIN_KEY` unset), the hook exits immediately.
-pub fn ensure_plain_agy_hook() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
-    let plugin_dir = home.join(".gemini/config/plugins/gannin-plain");
-    let _ = std::fs::create_dir_all(&plugin_dir);
-    let plugin_json = serde_json::json!({
-        "name": "gannin-plain",
-        "description": "Captures session state and conversation IDs for Gannin plain Antigravity tabs."
-    });
-    let hook_path = plugin_dir.join("hook.py");
-    let hooks_json = agy_hooks_json(&hook_path.to_string_lossy());
-    let plain_dir_q = serde_json::to_string(&crate::paths::app_dir().join("plain").to_string_lossy()).unwrap_or_else(|_| "\"\"".into());
-    let script = format!(
+/// The plain tabs' hook: what `ensure_plain_agy_hook` installs. Writes to
+/// `~/.gannin/plain` on whichever machine the tab's agy runs.
+fn plain_agy_hook_script() -> String {
+    format!(
         r#"#!/usr/bin/env python3
 import json, os, sys
 
@@ -983,7 +971,7 @@ if not KEY:
     print(json.dumps({{"decision": "allow"}}) if event == "PreToolUse" else "{{}}")
     raise SystemExit(0)
 
-PLAIN_DIR = {plain_dir_q}
+PLAIN_DIR = os.path.expanduser("~/.gannin/plain")
 try:
     payload = json.load(sys.stdin)
 except Exception:
@@ -1027,7 +1015,60 @@ elif event == "Stop":
 
 print(json.dumps({{"decision": "allow"}}) if event == "PreToolUse" else "{{}}")
 "#
+    )
+}
+
+/// A shell command installing the plain tabs' hook where it runs, as
+/// `ensure_plain_agy_hook` does on this Mac. A plain tab on a server runs
+/// agy there, whose plugins are the server's own: without this it never
+/// records its conversation, so every reopen started a new one.
+pub fn plain_agy_hook_install_shell() -> String {
+    use base64::Engine;
+    let literal = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    let plugin = serde_json::to_string_pretty(&json!({ "name": "gannin-plain", "description": "Captures session state and conversation IDs for Gannin plain Antigravity tabs." })).unwrap_or_default();
+    let script = base64::engine::general_purpose::STANDARD.encode(plain_agy_hook_script());
+    let installer = format!(
+        r#"import base64, json, os
+d = os.path.expanduser("~/.gemini/config/plugins/gannin-plain")
+os.makedirs(d, exist_ok=True)
+hook = os.path.join(d, "hook.py")
+def put(path, text, executable=False):
+    try:
+        if open(path, encoding="utf-8").read() == text:
+            return
+    except Exception:
+        pass
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    if executable:
+        os.chmod(path, 0o755)
+put(os.path.join(d, "plugin.json"), {plugin})
+put(os.path.join(d, "hooks.json"), {hooks}.replace("@@HOOK@@", json.dumps(hook)[1:-1]))
+put(hook, base64.b64decode({script}).decode("utf-8"), True)
+"#,
+        plugin = literal(&plugin),
+        hooks = literal(&agy_hooks_json("@@HOOK@@")),
+        script = literal(&script),
     );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(installer);
+    format!("python3 -c \"$(echo {encoded} | base64 -d)\" >/dev/null 2>&1 || true")
+}
+
+/// Installs a lightweight Antigravity plugin under `~/.gemini/config/plugins/gannin-plain`
+/// so plain `agy` terminal tabs record `conversationId`, `transcriptPath`, and
+/// `state` into `~/.gannin/plain/<key>` without touching the workspace's git tree.
+/// Outside Gannin plain tabs (`GANNIN_PLAIN_KEY` unset), the hook exits immediately.
+pub fn ensure_plain_agy_hook() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let plugin_dir = home.join(".gemini/config/plugins/gannin-plain");
+    let _ = std::fs::create_dir_all(&plugin_dir);
+    let plugin_json = serde_json::json!({
+        "name": "gannin-plain",
+        "description": "Captures session state and conversation IDs for Gannin plain Antigravity tabs."
+    });
+    let hook_path = plugin_dir.join("hook.py");
+    let hooks_json = agy_hooks_json(&hook_path.to_string_lossy());
+    let script = plain_agy_hook_script();
     let write_if_changed = |path: &Path, content: &str, executable: bool| {
         if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
             let _ = std::fs::write(path, content);
@@ -1075,6 +1116,27 @@ if changed:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_agy_hook_installs_anywhere() {
+        let home = std::env::temp_dir().join(format!("gannin-plain-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new("sh").arg("-c").arg(plain_agy_hook_install_shell()).env("HOME", &home).status().unwrap();
+        assert!(status.success());
+        let dir = home.join(".gemini/config/plugins/gannin-plain");
+        let hooks = std::fs::read_to_string(dir.join("hooks.json")).unwrap();
+        assert!(hooks.contains(&format!("python3 '{}' SessionStart", dir.join("hook.py").display())), "{hooks}");
+        let hook = std::fs::read_to_string(dir.join("hook.py")).unwrap();
+        assert!(hook.contains("os.path.expanduser(\"~/.gannin/plain\")"));
+        // The hook records a conversation under the tab's key.
+        let mut child = std::process::Command::new("python3").arg(dir.join("hook.py")).arg("SessionStart").env("HOME", &home).env("GANNIN_PLAIN_KEY", "k1").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(br#"{"conversationId":"conv-9"}"#).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(home.join(".gannin/plain/k1")).unwrap(), "conv-9");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn parses_agy_models_output() {

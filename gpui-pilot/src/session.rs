@@ -156,7 +156,8 @@ impl gpui::EventEmitter<crate::harness::OpenDoc> for SessionPage {}
 fn plain_agent(kind: Kind, claude_id: Option<&str>) -> String {
     if kind == Kind::Agy {
         crate::agent::ensure_plain_agy_hook();
-        let trust = crate::agent::agy_trust_shell(r#""$PWD""#);
+        // The hook goes in wherever agy runs: on a server, that's the server.
+        let trust = format!("{}; {}", crate::agent::plain_agy_hook_install_shell(), crate::agent::agy_trust_shell(r#""$PWD""#));
         let Some(id) = claude_id else { return format!("{trust}; exec agy") };
         let id_q = crate::launch::quote(id);
         let file = format!("\"$HOME/.gannin/plain/{id}\"");
