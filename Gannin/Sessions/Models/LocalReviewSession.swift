@@ -35,6 +35,16 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
 }
 
 extension LocalReviewRun {
+    /// Takes back a round that never finished (it was stopped, or the app
+    /// quit): the check is idle, and the round isn't counted. Counting it
+    /// would run the reviewers' rounds out sooner, and `LocalReview.assess`
+    /// lets a reviewer with no round left stop holding, so a commit could be
+    /// let through with its findings still open, or with no review at all.
+    mutating func interrupt() {
+        status = .idle
+        round = max(round - 1, 0)
+    }
+
     /// Every key is optional, so a build that adds a field still reads what an
     /// older one saved instead of losing the whole review.
     nonisolated init(from decoder: Decoder) throws {
@@ -162,10 +172,12 @@ extension SessionStore {
         await Task.detached { writeClear(sha, in: directory) }.value
     }
 
+    /// Appends `sha` to `gate-clear`. The session's folder isn't made here:
+    /// the hook made it to write its request, and a session removed while this
+    /// ran would have its deleted folder made again.
     nonisolated private static func writeClear(_ sha: String, in directory: URL) -> String? {
         let file = directory.appending(path: LocalReviewGate.clearFile)
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             var held = ""
             do {
                 held = try String(contentsOf: file, encoding: .utf8)
@@ -183,39 +195,66 @@ extension SessionStore {
     /// requests a finished round took or dropped, so reading the file again
     /// can't start a round on them. A request written since is left.
     nonisolated private static func remove(requests tokens: Set<String>, in directory: URL) {
-        Task.detached {
-            let file = directory.appending(path: LocalReviewGate.requestFile)
-            guard let text = try? String(contentsOf: file, encoding: .utf8), let token = LocalReviewGate.request(from: text)?.token, tokens.contains(token) else { return }
-            try? FileManager.default.removeItem(at: file)
-        }
+        Task.detached { removeRequests(tokens, in: directory) }
+    }
+
+    /// The synchronous part of `remove(requests:in:)`. The file is moved
+    /// aside before it is read: reading it and then removing it by name could
+    /// remove a request the hook wrote in between, which nobody would run.
+    nonisolated static func removeRequests(_ tokens: Set<String>, in directory: URL) {
+        let manager = FileManager.default
+        let file = directory.appending(path: LocalReviewGate.requestFile)
+        let aside = directory.appending(path: "\(LocalReviewGate.requestFile).taken-\(UUID().uuidString)")
+        guard (try? manager.moveItem(at: file, to: aside)) != nil else { return }
+        defer { try? manager.removeItem(at: aside) }
+        guard let text = try? String(contentsOf: aside, encoding: .utf8), let token = LocalReviewGate.request(from: text)?.token, !tokens.contains(token) else { return }
+        // Not one of these: put it back. Moving fails when the hook has written
+        // a newer request meanwhile, which then stands.
+        try? manager.moveItem(at: aside, to: file)
     }
 
     /// Lets the commit the review last held through without waiting for it,
-    /// and stops a round still running on it.
+    /// and stops a round still running on it. The file is written off the
+    /// main actor, so the check shows clear a moment later.
     func pushAnyway(_ id: UUID) {
-        guard let session = sessions[id], gatesPushes(session), var run = session.localReview, let sha = run.sha else { return }
+        guard let session = sessions[id], gatesPushes(session), let held = session.localReview, let sha = held.sha else { return }
         cancelLocalReview(id)
-        if let problem = Self.writeClear(sha, in: Self.directory(for: id)) {
-            deliver("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
-            return
+        Task {
+            let problem = await Self.record(clear: sha, in: Self.directory(for: id))
+            // Gone while it wrote, or a round for a newer commit has started.
+            guard var run = sessions[id]?.localReview, run.sha == sha else { return }
+            if let problem {
+                deliver("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
+                return
+            }
+            run.status = .clear
+            run.overridden = true
+            update(id) { $0.localReview = run }
+            deliver("Gannin is letting \(sha.prefix(7)) through without waiting for its local review: push when you're ready.", to: id)
         }
-        run.status = .clear
-        run.overridden = true
-        update(id) { $0.localReview = run }
-        deliver("Gannin is letting \(sha.prefix(7)) through without waiting for its local review: push when you're ready.", to: id)
     }
 
-    /// Stops a round in progress, and the reviewers it started. The session's
-    /// check is left idle, so the next push asks again.
-    func cancelLocalReview(_ id: UUID) {
-        guard let round = localRounds.removeValue(forKey: id) else { return }
+    /// Stops a round in progress, and the reviewers it started. The check is
+    /// left idle with the round not counted (`LocalReviewRun.interrupt`), and
+    /// the requests the round took or dropped are removed from `gate-request`,
+    /// so a relaunch can't start a round on one of them. Returns the commit
+    /// the round was for, nil if none was running.
+    @discardableResult
+    func cancelLocalReview(_ id: UUID) -> String? {
+        guard let round = localRounds.removeValue(forKey: id) else { return nil }
         round.task.cancel()
         for script in LocalReviewRunner.cancelScripts(entries: round.entries, tagPrefix: round.tag) {
             Task.detached { _ = ScriptRunner.run(script, place: .local) }
         }
+        var sha: String?
         if var run = sessions[id]?.localReview, run.status == .running {
-            run.status = .idle
+            sha = run.sha
+            var tokens = localDroppedTokens[id] ?? []
+            if let token = run.requestToken { tokens.insert(token) }
+            Self.remove(requests: tokens, in: Self.directory(for: id))
+            run.interrupt()
             update(id) { $0.localReview = run }
         }
+        return sha
     }
 }

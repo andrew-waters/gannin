@@ -613,9 +613,10 @@ final class SessionStore {
                 _ = session.pairing?.abandonRunningExtras("Gannin quit while it was running.")
                 // Its round died with the app. The request it was started for
                 // is still on disk, and the agent is waiting on the round's
-                // message, so forgetting the token lets that request run again.
+                // message, so forgetting the token lets that request run again,
+                // as the round it never finished.
                 if session.localReview?.status == .running {
-                    session.localReview?.status = .idle
+                    session.localReview?.interrupt()
                     session.localReview?.requestToken = nil
                 }
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
@@ -983,10 +984,16 @@ final class SessionStore {
     }
 
     /// Ends claude and the shell it runs in, and stops a local review round
-    /// under way, which nothing is left to answer. The worktree stays.
+    /// under way, which nothing is left to answer. The worktree stays. The
+    /// agent was told to wait for that round's message, so it is told the round
+    /// was stopped when it next starts, not left waiting.
     func end(_ id: UUID) {
-        cancelLocalReview(id)
+        let stopped = cancelLocalReview(id)
         terminals[id]?.terminate()
+        if let stopped {
+            let note = "Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked."
+            pendingPrompts[id] = [pendingPrompts[id], note].compactMap { $0 }.joined(separator: "\n\n")
+        }
     }
 
     /// Ends the shell left after claude exited and starts claude again,
@@ -1021,6 +1028,7 @@ final class SessionStore {
         }
         changesPanes[id] = nil
         filesPanes[id] = nil
+        localDroppedTokens[id] = nil
         unflag(id)
         sessions[id] = nil
         // After the session is gone, so ending the terminal doesn't stop the
