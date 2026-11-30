@@ -591,6 +591,72 @@ impl SessionPage {
         .detach();
     }
 
+    /// A paste into a session on a server, when the clipboard holds an
+    /// image or files: Zed's terminal would send Ctrl+V for the agent to
+    /// read the clipboard itself, but there it reads the server's (and
+    /// fails without X forwarding), and pasted files' paths are this Mac's.
+    /// So they're copied up over the server's ssh connection, into
+    /// `~/.gannin/pastes/`, and their paths there are typed in, which
+    /// Claude Code attaches as images. False when there's nothing to do
+    /// here, so the terminal pastes as usual.
+    fn paste_on_server(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(server) = self.server() else { return false };
+        let Some(clipboard) = cx.read_from_clipboard() else { return false };
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut files: Vec<(String, PathBuf, Option<Vec<u8>>)> = Vec::new();
+        for (i, entry) in clipboard.entries().iter().enumerate() {
+            match entry {
+                gpui::ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                    files.push((format!("paste-{stamp}-{i}.{}", crate::issue_parts::extension(image.format)), PathBuf::new(), Some(image.bytes.clone())));
+                }
+                gpui::ClipboardEntry::ExternalPaths(paths) => {
+                    for path in paths.paths().iter().filter(|p| p.is_file()) {
+                        let name: String = path.file_name().map(|n| n.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect()).unwrap_or_default();
+                        files.push((format!("{stamp}-{name}"), path.clone(), None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if files.is_empty() {
+            return false;
+        }
+        let terminal = self.terminal.clone();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let uploaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut remote = Vec::new();
+                    for (name, path, bytes) in files {
+                        let bytes = match bytes {
+                            Some(bytes) => bytes,
+                            None => std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?,
+                        };
+                        let file = format!(".gannin/pastes/{name}");
+                        let command = format!("mkdir -p \"$HOME\"/.gannin/pastes && cat > \"$HOME\"/{q} && printf %s \"$HOME\"/{q}", q = crate::launch::quote(&file));
+                        let out = crate::servers::command(&server, &command, Some(&bytes))?;
+                        remote.push(String::from_utf8_lossy(&out).trim().to_string());
+                    }
+                    Ok::<_, String>(remote)
+                })
+                .await;
+            match uploaded {
+                Ok(paths) => {
+                    let text: String = paths.iter().map(|p| format!(" {}", crate::launch::quote(p))).collect::<String>() + " ";
+                    terminal.update(cx, |t, _| t.paste(&text));
+                }
+                Err(error) => {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't paste to the server", Some(&error), &["OK"], cx);
+                    });
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
     /// Stops the agent mid-turn, as Esc in its terminal does. Claude Code
     /// turns on the kitty keyboard protocol, so Esc goes as `CSI 27 u`.
     /// Claude Code's Stop hook doesn't run on an interrupt, so a launched
@@ -823,6 +889,25 @@ impl Render for SessionPage {
             .flex()
             .flex_col()
             .bg(theme.bg)
+            // Pastes (⌘V, Edit › Paste, or Ctrl+V as Claude Code suggests)
+            // reach the terminal through here first: on a server, images
+            // and files go up to it (`paste_on_server`).
+            .capture_action(cx.listener(|this, _: &terminal::Paste, window, cx| {
+                if this.paste_on_server(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &editor::actions::Paste, window, cx| {
+                if this.paste_on_server(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let m = &event.keystroke.modifiers;
+                if event.keystroke.key == "v" && m.control && !m.platform && !m.alt && !m.shift && this.paste_on_server(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .when_some(self.moving.clone(), |d, (title, step)| d.child(Self::moving_cover(title, step, &theme)))
             // A review's own header says all this, in one row.
             .when(self.review.is_none() && self.work.is_none(), |d| d.child(header))
