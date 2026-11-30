@@ -821,6 +821,90 @@ def normalize_args(args):
             out["file_path"] = out[k]
     return out
 
+PR_URL = r"https://github\.com/[^\"'\\\s]+/pull/[0-9]+"
+PENDING = os.path.join(SESSION_DIR, "pr-pending")
+
+def opens_pr(name, cmd):
+    """Whether a tool call opens a pull request: gh pr create, an MCP
+    create_pull_request, or a gh api write to /pulls (not a read of one,
+    whose output names other PRs)."""
+    if "create_pull_request" in name:
+        return True
+    if name not in ("run_command", "execute_command", "Bash"):
+        return False
+    if re.search(r"gh\s+pr\s+create", cmd):
+        return True
+    for part in re.findall(r"gh api [^&;|]*", cmd):
+        if re.search(r"/pulls([\s'\"]|$)", part) and re.search(r"(-X ?|--method[ =])POST|\s(-[fF]|--field|--raw-field|--input)[ =]", part) and not re.search(r"(-X ?|--method[ =])GET", part):
+            return True
+    return False
+
+def add_prs(urls):
+    pr_file = os.path.join(SESSION_DIR, "pr")
+    existing = set()
+    if os.path.exists(pr_file):
+        existing = {{l.strip() for l in open(pr_file, encoding="utf-8") if l.strip()}}
+    for url in urls:
+        if url not in existing:
+            existing.add(url)
+            with open(pr_file, "a", encoding="utf-8") as f:
+                f.write(url + "\n")
+            try:
+                with open("/dev/tty", "w") as tty:
+                    tty.write(f"\033]7777;pr:{{url}}\007")
+            except Exception:
+                pass
+
+def prs_from_transcript(payload, since):
+    """The PRs in the output of each PR-opening call since `since` (an ISO
+    time), read from agy's transcript, and whether any is still running.
+    The hook's own payload can lack the output: a command past its
+    WaitMsBeforeAsync carries on in the background and prints the URL later."""
+    tpath = payload.get("transcriptPath") or ""
+    if not tpath:
+        try:
+            tpath = open(os.path.join(SESSION_DIR, "transcript_path"), encoding="utf-8").read().strip()
+        except Exception:
+            return [], True
+    try:
+        entries = [json.loads(l) for l in open(tpath, encoding="utf-8") if l.strip()]
+    except Exception:
+        return [], True
+    urls, running = [], False
+    for i, e in enumerate(entries):
+        calls = e.get("tool_calls") or []
+        if not calls or (e.get("created_at") or "") < since:
+            continue
+        # The calls' outputs follow in order, up to the next model turn.
+        outputs = []
+        for o in entries[i + 1:]:
+            if o.get("tool_calls") or o.get("type") == "PLANNER_RESPONSE":
+                break
+            outputs.append(o.get("content") or "")
+        for j, c in enumerate(calls):
+            args = normalize_args(c.get("args") or {{}})
+            if not opens_pr(c.get("name") or "", args.get("command") or ""):
+                continue
+            out = outputs[j] if j < len(outputs) else ""
+            if "exited with code" not in out and "create_pull_request" not in (c.get("name") or ""):
+                running = True
+            urls.extend(u for u in re.findall(PR_URL, out) if u not in urls)
+    return urls, running
+
+def check_pending(payload):
+    try:
+        started = float(open(PENDING, encoding="utf-8").read().strip())
+    except Exception:
+        return
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started - 60))
+    urls, running = prs_from_transcript(payload, since)
+    add_prs(urls)
+    if not running or time.time() - started > 30 * 60:
+        try:
+            os.remove(PENDING)
+        except FileNotFoundError:
+            pass
+
 def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
@@ -829,6 +913,11 @@ def main():
         payload = {{}}
 
     record_meta(payload)
+    if not PLAIN_KEY and os.path.exists(PENDING):
+        try:
+            check_pending(payload)
+        except Exception:
+            pass
 
     if event == "SessionStart":
         write_state("idle")
@@ -930,23 +1019,16 @@ def main():
         if not PLAIN_KEY:
             if name in EDIT_TOOLS or name in ("run_command", "execute_command", "Bash"):
                 write_file("changed", f"{{int(time.time())}}-{{os.getpid()}}")
-            if ("gh pr create" in cmd or "create_pull_request" in name or ("gh api" in cmd and "/pulls" in cmd)):
-                raw = json.dumps(payload)
-                urls = re.findall(r"https://github\.com/[^\"\\\s]+/pull/[0-9]+", raw)
-                pr_file = os.path.join(SESSION_DIR, "pr")
-                existing = set()
-                if os.path.exists(pr_file):
-                    existing = {{l.strip() for l in open(pr_file, encoding="utf-8") if l.strip()}}
-                for url in urls:
-                    if url not in existing:
-                        existing.add(url)
-                        with open(pr_file, "a", encoding="utf-8") as f:
-                            f.write(url + "\n")
-                        try:
-                            with open("/dev/tty", "w") as tty:
-                                tty.write(f"\033]7777;pr:{{url}}\007")
-                        except Exception:
-                            pass
+            if opens_pr(name, cmd):
+                add_prs(re.findall(PR_URL, json.dumps(payload).replace("\\r", " ").replace("\\n", " ")))
+                # And from the transcript, now and on later events until
+                # the call's output is complete.
+                if not os.path.exists(PENDING):
+                    write_file("pr-pending", str(time.time()))
+                try:
+                    check_pending(payload)
+                except Exception:
+                    pass
         print("{{}}")
         return
 
@@ -1261,6 +1343,45 @@ mod tests {
             }),
         );
         assert_eq!(denied_cmd["decision"].as_str(), Some("deny"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_hook_finds_prs_its_payload_lacks() {
+        let dir = std::env::temp_dir().join(format!("gannin-agy-pr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("agy-hook.py");
+        std::fs::write(&script_path, agy_hook_script(&dir, None, false, false, None, None)).unwrap();
+        let transcript = dir.join("transcript.jsonl");
+        let run = |event: &str, payload: serde_json::Value| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("python3").arg(&script_path).arg(event).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            child.stdin.as_mut().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let create = serde_json::json!({ "name": "run_command", "args": { "CommandLine": "cd clients && gh pr create --title T --body B", "WaitMsBeforeAsync": 10000 } });
+        let read = serde_json::json!({ "name": "run_command", "args": { "CommandLine": "gh api repos/o/r/pulls/9/comments" } });
+        let planner = serde_json::json!({ "type": "PLANNER_RESPONSE", "created_at": now, "tool_calls": [read, create] });
+        let output = |text: &str| serde_json::json!({ "type": "GENERIC", "created_at": now, "content": text }).to_string();
+        let write = |second: &str| std::fs::write(&transcript, format!("{planner}\n{}\n{}\n", output("Command exited with code 0.\n\nCommand output:\nhttps://github.com/o/r/pull/9\r\n"), output(second))).unwrap();
+        let payload = |call: &serde_json::Value| serde_json::json!({ "transcriptPath": transcript, "toolCall": call, "result": "Tool is running as a background command" });
+
+        // The read names a PR without opening one.
+        write("Tool is running as a background command.\nWorking...\r\n");
+        run("PostToolUse", payload(&read));
+        assert!(!dir.join("pr").exists());
+        // The create went to the background before printing its URL.
+        run("PostToolUse", payload(&create));
+        assert!(!dir.join("pr").exists());
+        assert!(dir.join("pr-pending").exists());
+        // It finishes; the next event reads the URL from the transcript.
+        write("Command exited with code 0.\n\nCommand output:\nWorking...\r\nhttps://github.com/o/r/pull/12\r\n");
+        run("Stop", serde_json::json!({ "transcriptPath": transcript }));
+        assert_eq!(std::fs::read_to_string(dir.join("pr")).unwrap(), "https://github.com/o/r/pull/12\n");
+        assert!(!dir.join("pr-pending").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
