@@ -76,12 +76,8 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
     /// If the result has no fenced list, the session it names (`sessionId`)
     /// is asked once more for it, within `timeout` in all.
     ///
-    /// A worktree's `.git` file points at its admin directory in the main
-    /// clone, so a git command run in a plain copy would change the real
-    /// index, HEAD and branch. Each `.git` file in the copy is pointed at a
-    /// private copy of that admin directory and of the clone's refs and
-    /// config instead, borrowing the clone's objects read only (an
-    /// alternate), so commits, checkouts and resets stay in the copy.
+    /// The copy is `WorktreeCopy`'s, with its git re-pointed so commits,
+    /// checkouts and resets in it can't move the real branch.
     ///
     /// `slack` is how many seconds past `timeout` the CLI is left before it
     /// is stopped, if it hasn't stopped itself.
@@ -92,32 +88,13 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
         switch self {
         case .junie:
             let source = SessionScript.quoted(folder.path)
-            return [
+            let lines: [String] = [
                 "d=\(workFolder(tag: tag))",
                 #"mkdir -m 700 "$d" || exit 1"#,
                 #"trap 'rm -rf "$d"' EXIT"#,
                 "src=\(source)",
                 "command -v junie >/dev/null 2>&1 || { echo 'junie is not installed on this Mac (not found on PATH)' >&2; exit 127; }",
-                // A copy-on-write clone where the volume has them, which is
-                // quick however big the worktrees are.
-                #"cp -cRP "$src" "$d/project" 2>/dev/null || { rm -rf "$d/project"; cp -RP "$src" "$d/project"; } || { echo "Couldn't copy the worktree" >&2; exit 1; }"#,
-                #"n=0"#,
-                #"find "$d/project" -maxdepth 3 -name .git -type f | while IFS= read -r f; do"#,
-                #"  n=$((n + 1))"#,
-                #"  gitdir=$(sed -n 's/^gitdir: //p' "$f")"#,
-                // A relative gitdir is relative to where the file was copied from.
-                #"  case "$gitdir" in /*) ;; *) gitdir="$(dirname "$src${f#"$d/project"}")/$gitdir" ;; esac"#,
-                // Only a linked worktree has a commondir. A submodule's or a
-                // separate git dir's `.git` is left as it was, so isn't isolated.
-                #"  [ -f "$gitdir/commondir" ] || continue"#,
-                #"  common=$(cd "$gitdir" && cd "$(cat "$gitdir/commondir")" && pwd -P) || exit 1"#,
-                #"  g="$d/git/$n""#,
-                #"  mkdir -p "$g" || exit 1"#,
-                #"  rsync -a --exclude /objects --exclude /worktrees --exclude /lfs "$common/" "$g/common/" || exit 1"#,
-                #"  mkdir -p "$g/common/objects/info" && echo "$common/objects" > "$g/common/objects/info/alternates" || exit 1"#,
-                #"  cp -RP "$gitdir" "$g/admin" || exit 1"#,
-                #"  echo "$g/common" > "$g/admin/commondir" && echo "$f" > "$g/admin/gitdir" && echo "gitdir: $g/admin" > "$f" || exit 1"#,
-                "done || { echo \"Couldn't set up git in the copy\" >&2; exit 1; }",
+            ] + WorktreeCopy.lines + [
                 "printf %s \(Data(prompt.utf8).base64EncodedString()) | base64 -d > \"$d/prompt\"",
                 // Job control, so the CLI and everything it starts are a process
                 // group that can be stopped together. It stops bash giving a
@@ -168,13 +145,15 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
                 #"  [ "$status" -eq 0 ] && [ -s "$d/retry.json" ] && mv "$d/retry.json" "$d/result.json""#,
                 "fi",
                 #"cat "$d/result.json""#,
-            ].joined(separator: "\n") + "\n"
+            ]
+            return lines.joined(separator: "\n") + "\n"
         }
     }
 
-    /// Where a run's copy and files are, as a shell word.
+    /// Where a run's copy and files are, as a shell word. `tag` goes
+    /// through `WorktreeCopy.safeName`, as it ends up in a path and a script.
     private func workFolder(tag: String) -> String {
-        #""${TMPDIR:-/tmp}/gannin-\#(rawValue).\#(tag)""#
+        #""${TMPDIR:-/tmp}/gannin-\#(rawValue).\#(WorktreeCopy.safeName(tag))""#
     }
 
     /// A bash script that stops the run `script(tag:)` made, the CLI and
@@ -221,7 +200,17 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
     /// after, and removes the copy). `tag` names the run for `cancelScript`.
     func review(folder: URL, prompt: String, tag: String = UUID().uuidString, limit: TimeInterval = ExtraReviewer.timeout + ExtraReviewer.grace, run: @escaping Runner) async -> Outcome {
         let script = script(folder: folder, prompt: self.prompt(prompt), tag: tag)
-        let finished: Result? = await withCheckedContinuation { continuation in
+        guard let finished = await Self.run(script, limit: limit, with: run) else {
+            return .failed("\(title) timed out after \(Int(Self.timeout / 60)) minutes.")
+        }
+        return outcome(for: finished)
+    }
+
+    /// What `run` gave for `script`, or nil if it hadn't finished `limit`
+    /// seconds in. The script is left running when it's given up on: it is
+    /// up to the script, or a cancel script, to stop what it started.
+    static func run(_ script: String, limit: TimeInterval, with run: @escaping Runner) async -> Result? {
+        await withCheckedContinuation { continuation in
             let once = Once()
             let timer = Task {
                 do { try await Task.sleep(for: .seconds(limit)) } catch { return }
@@ -234,8 +223,6 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
                 timer.cancel()
             }
         }
-        guard let finished else { return .failed("\(title) timed out after \(Int(Self.timeout / 60)) minutes.") }
-        return outcome(for: finished)
     }
 }
 
