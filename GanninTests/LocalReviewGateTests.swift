@@ -164,6 +164,12 @@ struct LocalReviewGateTests {
         "git commit -m \"$(cat <<'EOF'\nGet it ready to push: say \"hi\n\nCo-Authored-By: C <c@example.com>\nEOF\n)\"",
         // Quotes that don't pair up, with no push in the words.
         #"echo "ready"#,
+        // Help, a deletion and a dry run send nothing, whatever else is on the line.
+        "git push --help",
+        "git push origin --delete old-branch",
+        "git push --dry-run origin main",
+        "gh pr ready 5 --undo",
+        "gh pr checkout 5",
     ])
     func aCallThatOnlyMentionsAPushIsLetThrough(command: String) throws {
         let box = try box()
@@ -210,6 +216,25 @@ struct LocalReviewGateTests {
         #"gh pr create --title "t" --body "gh pr create""#,
         "git\tpush",
         #"echo "$(git push)""#,
+        // A word spelt out of pieces: nothing in the call's raw text reads as
+        // `push`, `create` or `ready`.
+        "git pu''sh",
+        #"git p"ush""#,
+        #"git pu\sh"#,
+        "git $'push'",
+        "gh pr cre''ate --fill",
+        // `gh pr create` has this alias.
+        "gh pr new --fill",
+        // Wrappers with an option that takes a value, and git's name in capitals.
+        "timeout 60 git push",
+        "timeout -s KILL 60 git push",
+        "nice -n 5 git push",
+        "sudo -u someone git push",
+        "env -u FOO git push",
+        "exec -a foo git push",
+        "echo origin | xargs git push",
+        "bash -o pipefail -c 'git push'",
+        "GIT push",
     ])
     func everyWayOfSendingTheWorkOutIsHeld(command: String) throws {
         let box = try box()
@@ -226,6 +251,11 @@ struct LocalReviewGateTests {
         "git add -A && git commit -m wip && git push",
         "git checkout -b fix && git push -u origin fix",
         #"git commit -m "x" && gh pr create --fill"#,
+        // Other ways of moving HEAD.
+        "gh pr checkout 5 && git push",
+        "git update-ref refs/heads/x HEAD && git push",
+        "git branch -f side HEAD && git push origin side",
+        "git branch -M renamed && git push",
     ])
     func aPushAfterACommitInTheSameCallIsHeldWithoutARound(command: String) throws {
         let box = try box()
@@ -258,6 +288,73 @@ struct LocalReviewGateTests {
         defer { try? FileManager.default.removeItem(at: box.root) }
         // Run from another repository whose commit is clear, as a harness
         // session's claude is, so a push taken to be the harness's would go.
+        try clear(box.harnessSha, box: box)
+        let result = try decide(filled(command, box), cwd: box.harness, box: box)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(request(box)?.worktree == box.repo.path)
+        #expect(request(box)?.sha == box.sha)
+    }
+
+    /// Makes `side` a branch with a commit of its own and checks the first
+    /// branch out again, returning the commit on `side`.
+    private func sideBranch(_ box: Box) throws -> String {
+        let first = try git(["rev-parse", "--abbrev-ref", "HEAD"], in: box.repo, home: box.root)
+        _ = try git(["checkout", "-q", "-b", "side"], in: box.repo, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "side"], in: box.repo, home: box.root)
+        let sha = try git(["rev-parse", "HEAD"], in: box.repo, home: box.root)
+        _ = try git(["checkout", "-q", first], in: box.repo, home: box.root)
+        return sha
+    }
+
+    @Test(arguments: [
+        "git push origin side",
+        "git push origin +side",
+        "git push origin side:refs/heads/x",
+        "git push -u origin side",
+        "git push --all origin",
+        "git push --mirror",
+    ])
+    func aPushOfABranchThatIsNotCheckedOutIsHeldWithoutARound(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        _ = try sideBranch(box)
+        // The checked out commit being clear doesn't let `side` go.
+        try clear(box.sha, box: box)
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(result.reason.contains("isn't the one checked out"))
+        #expect(request(box) == nil)
+    }
+
+    @Test func aPushNamingTheCheckedOutCommitOrAClearOneOrNoBranchIsJudgedOnItsOwn() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let side = try sideBranch(box)
+        // Naming HEAD, or the branch that is checked out, is a push of HEAD: reviewed.
+        let current = try git(["rev-parse", "--abbrev-ref", "HEAD"], in: box.repo, home: box.root)
+        for command in ["git push origin HEAD:refs/heads/x", "git push origin \(current)"] {
+            forgetRequest(box)
+            #expect(try decide(command, cwd: box.repo, box: box).held, "\(command)")
+            #expect(request(box)?.sha == box.sha, "\(command)")
+        }
+        // A tag, a deletion and a branch whose commit is clear aren't held.
+        _ = try git(["tag", "v1", side], in: box.repo, home: box.root)
+        try clear(box.sha, box: box)
+        for command in ["git push origin v1", "git push origin :side", "git push origin --delete side"] {
+            #expect(try decide(command, cwd: box.repo, box: box).letThrough, "\(command)")
+        }
+        try clear(side, box: box)
+        #expect(try decide("git push origin side", cwd: box.repo, box: box).letThrough)
+    }
+
+    @Test(arguments: [
+        #"GIT_WORK_TREE="{repo}" git push"#,
+        #"GIT_DIR="{repo}/.git" git push"#,
+        #"env GIT_DIR="{repo}/.git" git push"#,
+    ])
+    func aGitDirectoryInFrontOfAPushIsWhereItIsReviewed(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
         try clear(box.harnessSha, box: box)
         let result = try decide(filled(command, box), cwd: box.harness, box: box)
         #expect(result.held, "\(result.output) \(result.error)")
