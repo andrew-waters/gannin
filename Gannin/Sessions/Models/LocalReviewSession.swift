@@ -28,9 +28,31 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
     var earlier: [SessionTranscript.Finding] = []
     /// The last commit was let through by Push Anyway, not by the review.
     var overridden = false
-    /// The last `gate-request` token taken, so one read again after a
-    /// relaunch isn't run twice.
+    /// The token of the `gate-request` the round in hand was started for, so
+    /// the same request read again isn't run twice. Cleared when a relaunch
+    /// finds the round still running, so the request still on disk runs again.
     var requestToken: String?
+}
+
+extension LocalReviewRun {
+    /// Every key is optional, so a build that adds a field still reads what an
+    /// older one saved instead of losing the whole review.
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            status: try container.decodeIfPresent(Status.self, forKey: .status) ?? .idle,
+            round: try container.decodeIfPresent(Int.self, forKey: .round) ?? 0,
+            sha: try container.decodeIfPresent(String.self, forKey: .sha),
+            results: try container.decodeIfPresent([LocalReview.StepResult].self, forKey: .results) ?? [],
+            earlier: try container.decodeIfPresent([SessionTranscript.Finding].self, forKey: .earlier) ?? [],
+            overridden: try container.decodeIfPresent(Bool.self, forKey: .overridden) ?? false,
+            requestToken: try container.decodeIfPresent(String.self, forKey: .requestToken)
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status, round, sha, results, earlier, overridden, requestToken
+    }
 }
 
 extension CodeSession {
@@ -47,19 +69,30 @@ struct LocalRoundInProgress {
 
 extension SessionStore {
     /// Whether the session's pushes wait for its workflow's local review: an
-    /// issue's own session whose workflow has a `local` stage, on this Mac
-    /// outside a sandbox. The hook and the reviewers run here, so a session in
-    /// a sandbox or on a server isn't gated.
+    /// issue's own session (not a quick change or a scheduled run, which
+    /// nobody is there to answer for) whose workflow, as it was when the
+    /// session started, has a `local` stage, on this Mac outside a sandbox.
+    /// The hook and the reviewers run here, so a session in a sandbox or on a
+    /// server isn't gated.
     func gatesPushes(_ session: CodeSession) -> Bool {
-        session.canPairReview && !session.isRemote && !session.isSandboxed && !session.localReviewSteps.isEmpty
+        session.canPairReview && !session.hasNoIssue && !session.isQuickChange && session.routineRun == nil
+            && !session.isRemote && !session.isSandboxed && !session.localReviewSteps.isEmpty
     }
 
     /// The hook's `gate-request` file, read with the others: a round on the
     /// commit it names, unless that request was already taken or a round is
-    /// running (its message answers this push too).
+    /// running. The agent was told to wait for the running round's message, so
+    /// a request seen meanwhile is dropped for good: the file is rewritten by
+    /// each push and read again on every hook-file change, so one left
+    /// unnoticed would start a round on a commit the agent has since moved
+    /// on from.
     func localReviewRequestRead(_ text: String, for id: UUID) {
         guard let session = sessions[id], gatesPushes(session), let request = LocalReviewGate.request(from: text),
-              session.localReview?.requestToken != request.token, localRounds[id] == nil else { return }
+              session.localReview?.requestToken != request.token, !(localDroppedTokens[id]?.contains(request.token) ?? false) else { return }
+        if localRounds[id] != nil {
+            localDroppedTokens[id, default: []].insert(request.token)
+            return
+        }
         startLocalRound(id, request)
     }
 
@@ -82,46 +115,78 @@ extension SessionStore {
 
         let setup = session.harnessRepo.map { HarnessConfig(repo: $0) }
         let specialists = setup.map { self.specialists(org: session.org, setup: $0) } ?? [:]
-        let entries = session.localReviewSteps.map { LocalReviewRunner.Entry(step: $0, participant: LocalReviewRunner.participant(for: $0, specialists: specialists)) }
+        let entries = LocalReviewRunner.entries(stages: session.workflow?.local ?? [], specialists: specialists)
         let tag = UUID().uuidString
         let earlier = run.earlier
         let runner = localReviewRunner
         let task = Task {
             let verdict = await LocalReviewRunner.round(worktree: URL(filePath: request.worktree), entries: entries, round: round, earlier: earlier, tagPrefix: tag, run: runner)
-            finishLocalRound(id, request: request, round: round, verdict: verdict)
+            await finishLocalRound(id, request: request, round: round, verdict: verdict, tag: tag)
         }
         localRounds[id] = LocalRoundInProgress(task: task, entries: entries, tag: tag)
     }
 
-    private func finishLocalRound(_ id: UUID, request: LocalReviewGate.Request, round: Int, verdict: LocalReview.Verdict) {
+    private func finishLocalRound(_ id: UUID, request: LocalReviewGate.Request, round: Int, verdict: LocalReview.Verdict, tag: String) async {
+        // Whatever happens next, this round is over.
+        func end() { if localRounds[id]?.tag == tag { localRounds[id] = nil } }
         // Stopped, or the session removed, while it ran.
-        guard var run = sessions[id]?.localReview, run.status == .running, run.requestToken == request.token else { return }
-        localRounds[id] = nil
+        func current() -> LocalReviewRun? {
+            guard let run = sessions[id]?.localReview, run.status == .running, run.requestToken == request.token else { return nil }
+            return run
+        }
+        guard current() != nil else { return end() }
+        // The file is read and written off the main actor. The round stays
+        // registered meanwhile, so a request arriving now is dropped, not run.
+        let problem = verdict.isClear ? await Self.record(clear: request.sha, in: Self.directory(for: id)) : nil
+        guard var run = current() else { return end() }
         run.results = verdict.results
         run.earlier += verdict.results.flatMap(\.findings)
         run.status = verdict.isClear ? .clear : .holding
         var message = LocalReview.message(round: round, sha: request.sha, verdict: verdict)
-        if verdict.isClear, let problem = allow(request.sha, for: id) {
+        if let problem {
             // The hook would go on holding the push, whatever the message says.
             run.status = .holding
             message += "\n\nGannin couldn't record that this commit is clear (\(problem)), so the push is still held."
         }
         update(id) { $0.localReview = run }
+        end()
+        Self.remove(requests: (localDroppedTokens[id] ?? []).union([request.token]), in: Self.directory(for: id))
         deliver(message, to: id)
     }
 
     /// Lets `sha` through the gate: the hook reads it from `gate-clear` in the
-    /// session's folder. Nil when it did, else why it couldn't.
-    private func allow(_ sha: String, for id: UUID) -> String? {
-        let directory = Self.directory(for: id)
+    /// session's folder, one commit per line. Nil when it did, else why it
+    /// couldn't. A file that can't be read is an error, not an empty list:
+    /// rewriting it from nothing would take the earlier commits back out.
+    nonisolated private static func record(clear sha: String, in directory: URL) async -> String? {
+        await Task.detached { writeClear(sha, in: directory) }.value
+    }
+
+    nonisolated private static func writeClear(_ sha: String, in directory: URL) -> String? {
         let file = directory.appending(path: LocalReviewGate.clearFile)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let held = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            var held = ""
+            do {
+                held = try String(contentsOf: file, encoding: .utf8)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                // Nothing has been let through yet.
+            }
             try (held + sha + "\n").write(to: file, atomically: true, encoding: .utf8)
             return nil
         } catch {
             return error.localizedDescription
+        }
+    }
+
+    /// Removes the `gate-request` file if it holds one of `tokens`, the
+    /// requests a finished round took or dropped, so reading the file again
+    /// can't start a round on them. A request written since is left.
+    nonisolated private static func remove(requests tokens: Set<String>, in directory: URL) {
+        Task.detached {
+            let file = directory.appending(path: LocalReviewGate.requestFile)
+            guard let text = try? String(contentsOf: file, encoding: .utf8), let token = LocalReviewGate.request(from: text)?.token, tokens.contains(token) else { return }
+            try? FileManager.default.removeItem(at: file)
         }
     }
 
@@ -130,7 +195,7 @@ extension SessionStore {
     func pushAnyway(_ id: UUID) {
         guard let session = sessions[id], gatesPushes(session), var run = session.localReview, let sha = run.sha else { return }
         cancelLocalReview(id)
-        if let problem = allow(sha, for: id) {
+        if let problem = Self.writeClear(sha, in: Self.directory(for: id)) {
             deliver("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
             return
         }

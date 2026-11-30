@@ -37,7 +37,8 @@ enum LocalReviewRunner {
         var grace: TimeInterval = ExtraReviewer.grace
     }
 
-    /// Who a reviewer step is: its name in a message, what it is told about
+    /// Who a reviewer step is: its name in a message (never a personal
+    /// specialist's title, see `participant`), what it is told about
     /// itself, and how it runs.
     struct Participant: Sendable, Equatable {
         var label: String
@@ -87,8 +88,11 @@ enum LocalReviewRunner {
             persona = ""
         }
         let model = [step.model, specialist?.model].lazy.compactMap { $0?.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+        // The label is in the message sent to the session's agent, which
+        // writes PR text, so a personal specialist is never named in it.
+        let personal = step.namesPersonalSpecialist || specialist?.isPersonal == true
         return Participant(
-            label: specialist?.title ?? step.specialist ?? (known == nil ? named : nil) ?? (provider == .junie ? provider.title : "Gannin's reviewer"),
+            label: personal ? "Reviewer" : specialist?.title ?? step.specialist ?? (known == nil ? named : nil) ?? (provider == .junie ? provider.title : "Gannin's reviewer"),
             persona: persona,
             model: model ?? (provider == .claudeCode ? settingsModel : nil),
             provider: provider,

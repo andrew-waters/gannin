@@ -529,6 +529,9 @@ final class SessionStore {
     /// Rounds of a workflow's local review in progress, by session
     /// (`LocalReviewSession.swift`).
     @ObservationIgnored var localRounds: [UUID: LocalRoundInProgress] = [:]
+    /// The `gate-request` tokens seen while a round ran and dropped, by
+    /// session, so none is run when the file is read again.
+    @ObservationIgnored var localDroppedTokens: [UUID: Set<String>] = [:]
     /// How a round's scripts run; a test's own.
     @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
     /// A project's agent workflows: the team's, from its harness's team
@@ -608,8 +611,13 @@ final class SessionStore {
             sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
                 var session = session
                 _ = session.pairing?.abandonRunningExtras("Gannin quit while it was running.")
-                // Its round died with the app; the next push asks again.
-                if session.localReview?.status == .running { session.localReview?.status = .idle }
+                // Its round died with the app. The request it was started for
+                // is still on disk, and the agent is waiting on the round's
+                // message, so forgetting the token lets that request run again.
+                if session.localReview?.status == .running {
+                    session.localReview?.status = .idle
+                    session.localReview?.requestToken = nil
+                }
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
                     session.branch = Self.branchName(session.issue)
                 }
@@ -974,8 +982,10 @@ final class SessionStore {
         terminals.filter(\.value.isRunning).compactMap { sessions[$0.key] }.sorted { $0.createdAt < $1.createdAt }
     }
 
-    /// Ends claude and the shell it runs in. The worktree stays.
+    /// Ends claude and the shell it runs in, and stops a local review round
+    /// under way, which nothing is left to answer. The worktree stays.
     func end(_ id: UUID) {
+        cancelLocalReview(id)
         terminals[id]?.terminate()
     }
 

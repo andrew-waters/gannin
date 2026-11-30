@@ -86,6 +86,33 @@ struct LocalReviewSessionTests {
         var none = session()
         none.workflow = nil
         #expect(!sessions.gatesPushes(none))
+        // Nobody answers for a quick change's hold, with or without its issue.
+        var quick = session()
+        quick.quickChange = QuickChangeInfo(note: "Tweak", attachments: [], hasIssue: true)
+        #expect(!sessions.gatesPushes(quick))
+        quick.quickChange = QuickChangeInfo(note: "Tweak", attachments: [], hasIssue: false)
+        #expect(!sessions.gatesPushes(quick))
+    }
+
+    @Test func aRequestToGateAQuickChangeIsIgnored() {
+        let sessions = store(), calls = Calls()
+        var made = session()
+        made.quickChange = QuickChangeInfo(note: "Tweak", attachments: [], hasIssue: true)
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(sessions.sessions[made.id]?.localReview == nil)
+        #expect(calls.all.isEmpty)
+    }
+
+    @Test func aPersonalSpecialistIsCalledReviewerInTheRound() {
+        let personal = HarnessSpecialist(path: "personal/alex", name: "personal/alex", title: "Alex the Coach", summary: nil, provider: nil, model: nil, focus: nil, soul: "Be kind.")
+        let participant = LocalReviewRunner.participant(for: AgentStep(id: "r", specialist: "personal/alex"), specialists: ["personal/alex": personal])
+        #expect(participant.label == "Reviewer")
+        #expect(participant.persona.contains("Be kind."))
+        // Named but not found: still not named in a message.
+        #expect(LocalReviewRunner.participant(for: AgentStep(id: "r", specialist: "personal/gone"), specialists: [:]).label == "Reviewer")
     }
 
     // MARK: A round
@@ -162,6 +189,73 @@ struct LocalReviewSessionTests {
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         #expect(calls.claudeCount == 1)
         #expect(sessions.sessions[made.id]?.localReview?.requestToken == "tok-1")
+
+        // The file is read again after the round, as the app does on every
+        // hook-file change: the dropped request must not start another.
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(sessions.localRounds[made.id] == nil)
+        #expect(calls.claudeCount == 1)
+        #expect(cleared(made.id) == "aaaaaaa1111\n")
+    }
+
+    @Test func theRequestFileIsRemovedOnceItsRoundIsOver() async throws {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        let directory = SessionStore.directory(for: made.id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appending(path: LocalReviewGate.requestFile)
+        try request("tok-1", "aaaaaaa1111").write(to: file, atomically: true, encoding: .utf8)
+
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { try? await Task.sleep(for: .milliseconds(25)) }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func aRequestWrittenAfterTheRoundIsLeftInTheFile() async throws {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        let directory = SessionStore.directory(for: made.id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appending(path: LocalReviewGate.requestFile)
+        // The file holds a token nobody has seen: not this round's to remove.
+        try request("tok-9", "ddddddd4444").write(to: file, atomically: true, encoding: .utf8)
+
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func aCommitThatCantBeRecordedKeepsTheCheckHoldingAndSaysSo() async throws {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        // A directory where the file goes: reading and writing it both fail,
+        // and neither is a missing file.
+        let blocked = SessionStore.directory(for: made.id).appending(path: LocalReviewGate.clearFile, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        #expect(sessions.pendingPrompts[made.id]?.contains("couldn't record") == true)
+    }
+
+    @Test func endingASessionStopsItsRound() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, delay: .milliseconds(300), replies: [empty])
+        sessions.add(made)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(sessions.localRounds[made.id] != nil)
+        sessions.end(made.id)
+        #expect(sessions.localRounds[made.id] == nil)
+        #expect(sessions.sessions[made.id]?.localReview?.status == .idle)
     }
 
     @Test func aSessionThatIsntGatedIgnoresARequest() {
@@ -230,7 +324,12 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.pairing == nil)
     }
 
-    @Test func theReviewIsSavedWithTheSessionAndOneLeftRunningByAQuitIsIdle() throws {
+    @Test func aReviewSavedByAnOlderBuildWithFewerKeysStillDecodes() throws {
+        let run = try JSONDecoder().decode(LocalReviewRun.self, from: Data(#"{"status": "holding", "sha": "abc"}"#.utf8))
+        #expect(run.status == .holding && run.sha == "abc" && run.round == 0 && run.results.isEmpty && run.requestToken == nil)
+    }
+
+    @Test func theReviewIsSavedWithTheSessionAndOneLeftRunningByAQuitIsIdleAndItsRequestRunsAgain() throws {
         defer { clean() }
         let first = store()
         var made = session()
@@ -241,7 +340,8 @@ struct LocalReviewSessionTests {
         let again = store()
         let run = try #require(again.sessions[made.id]?.localReview)
         #expect(run.status == .idle)
-        #expect(run.round == 2 && run.sha == "aaaaaaa1111" && run.requestToken == "tok-2")
+        // The token is forgotten so the request still on disk isn't ignored.
+        #expect(run.round == 2 && run.sha == "aaaaaaa1111" && run.requestToken == nil)
         #expect(again.sessions[made.id]?.workflow?.local?.first?.steps.first?.id == "r")
     }
 

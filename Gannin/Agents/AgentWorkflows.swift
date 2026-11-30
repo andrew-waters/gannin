@@ -55,9 +55,9 @@ nonisolated struct AgentStep: Codable, Hashable, Identifiable, Sendable {
     /// The session the user types in, in an interactive activity's
     /// workflow. Exactly one step there has it.
     var interactive: Bool?
-    /// A shell command to run in the worktree, which must pass. Nothing in
-    /// this build runs it; it's kept so a file written by a build that does
-    /// round-trips.
+    /// A shell command to run in the worktree, which must pass: a step of a
+    /// `local` stage runs it (`LocalReviewRunner`). A command in any other
+    /// stage isn't run.
     var command: String?
     /// For a local reviewer, what holds the push: `blocker-major` or `all`.
     /// Kept as written, like `provider`.
@@ -128,9 +128,9 @@ nonisolated struct AgentWorkflow: Codable, Hashable, Identifiable, Sendable {
         case prepare
         /// The session itself.
         case session
-        /// Checks on the work before it leaves this Mac. Nothing in this
-        /// build runs them, so they are left out of `stagesBefore` and
-        /// `stagesAfter`.
+        /// Checks on the work before it leaves this Mac, run by a gated
+        /// session's local review (`LocalReviewSession`). They are left out of
+        /// `stagesBefore` and `stagesAfter`.
         case local
         /// One-shot steps on each pull request the session opens.
         case pr

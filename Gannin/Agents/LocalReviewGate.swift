@@ -11,13 +11,13 @@ import Foundation
 /// The hook and Gannin talk through files in the session's folder:
 /// - `gate-requests/<token>`, written by the hook when it holds a push, one
 ///   file for each: a token that is new each time, the worktree and the
-///   commit, on lines of their own. Gannin runs a round on it. A file for each
-///   keeps calls held at the same moment from replacing each other's.
+///   commit, on lines of their own. Gannin runs a round on it, and removes the
+///   file once the request is answered. A file for each keeps calls held at
+///   the same moment from replacing each other's.
 /// - `gate-clear`, written by Gannin: the commits let through, one per line.
 ///   The hook lets a push of a commit listed there go.
 ///
-/// It is the hook alone: nothing reads the requests yet, so it is not put in
-/// any session's settings.
+/// A session's settings carry the hook only when `SessionStore.gatesPushes`.
 nonisolated enum LocalReviewGate {
     /// The hook's tool: every push and pull request command is a Bash call.
     static let matcher = "Bash"
