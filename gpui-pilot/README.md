@@ -72,6 +72,7 @@ hasn't been run yet.
 | Your Work | Live from GitHub when signed in, else the PR cache |
 | Scorecards and Activity | The org's synced `PullRequests/`, `Metrics/`, `WorkLog/` and `Snapshots/`, and its goals and exclusions from the home harness's team files |
 | Session state | Hook files in the session's folder (`<harness>/.gannin-cache/sessions/<id>/`), and claude's transcript for a review's result |
+| Security › Scans | Targets from the project harness's `.gannin/security/targets.json`, and runs from `.gannin/security/runs/`, read with git like the team files. Scans run in a container on this machine (Apple `container` on a Mac, Docker or Podman on Linux) from the `gannin-scanner` image, built the first time; targets and runs are committed after the app asks |
 | Avatars | Downloaded once with `curl` into the system's caches folder (`~/Library/Caches/GanninGPUIPilot` or `~/.cache/gannin`) |
 
 Where the window was left (org, project, tabs, panels, each page's controls and columns) is saved
