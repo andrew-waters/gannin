@@ -245,26 +245,317 @@ pub fn brief_section(workflow: &Workflow, specialists: &[Specialist]) -> String 
 // MARK: - The gate
 
 /// The PreToolUse hook that holds a push until the local review is clear
-/// for the commit (see the module's notes). Self-contained: sed and git.
+/// for the commit (see the module's notes). Self-contained POSIX sh: awk,
+/// grep, cut, mkdir, mv and git.
 pub fn gate_hook(session_dir: &Path) -> String {
     let gate = session_dir.join("gate");
     let gate = gate.to_string_lossy().replace('\'', "'\\''");
-    format!(
-        r#"input=$(cat); gate='{gate}'
-printf %s "$input" | grep -Eq '"tool_name": ?"Bash"' || exit 0
-printf %s "$input" | grep -Eq '"command": ?"[^"]*(git( -C [^ ]+)? push|gh pr create|gh pr ready)' || exit 0
-cwd=$(printf %s "$input" | sed -n 's/.*"cwd": *"\([^"]*\)".*/\1/p')
-dir=$(printf %s "$input" | sed -n 's/.*"command": *"[^"]*git -C \([^ "]*\) push.*/\1/p')
-[ -z "$dir" ] && dir=$(printf %s "$input" | sed -n 's/.*"command": *"cd \([^"&;]*[^ "&;]\) *&&.*/\1/p')
-if [ -n "$dir" ]; then case "$dir" in /*) cwd="$dir";; *) cwd="$cwd/$dir";; esac; fi
-sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
-mkdir -p "$gate"
-[ -n "$sha" ] && grep -qx "$sha" "$gate/clear" 2>/dev/null && exit 0
-printf '%s\n%s\n' "$cwd" "$sha" > "$gate/request.tmp" && mv "$gate/request.tmp" "$gate/request"
-printf '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Gannin checks each commit on this Mac before it is pushed or a pull request opened, and has started on %s. Its findings will be sent to you here: wait for them without pushing, deal with them, then push again."}}}}' "$(printf %s "$sha" | cut -c1-7)"
-exit 0"#
-    )
+    // GATE_SCRIPT starts with a newline, which ends the `gate=` line.
+    format!("gate='{gate}'{GATE_SCRIPT}")
 }
+
+/// `gate_hook`'s script after its `gate=` line. A plain constant rather
+/// than part of the `format!`, so the awk program's braces aren't doubled.
+///
+/// The awk program decodes the call's JSON strings (`tool_name`, `cwd` and
+/// `tool_input.command`) with their escapes, so a `\"` in the command can't
+/// hide what follows it. It then reads the command roughly as a shell
+/// would: it splits it at `;`, `&&`, `||`, `|`, `&`, newlines and `( )`,
+/// keeps quoted text in one word, skips heredoc bodies and `#` comments,
+/// and reads `$( )` and backticks as commands of their own. A part is a
+/// push when, after any `VAR=value` and words such as `env`, `command` or
+/// `if`, its command is `git` (after global options such as `-C <dir>`
+/// and `-c k=v`) with the subcommand `push`, or `git-push`, or
+/// `gh pr create`, `gh pr new` or `gh pr ready`. The script given to
+/// `bash -c`/`sh -c`, and `eval`'s words, are read the same way. A command
+/// that only mentions the words (`echo git push`, `git pushall`) isn't one.
+///
+/// The awk prints `=<cwd>` and then, for each push, `+<dir>` (the call's
+/// `cwd`, changed by an earlier `cd` in the same chain and by `git -C`,
+/// with `~` and `$HOME` expanded) or `?` when the directory can't be told
+/// (another variable, a command substitution, `--git-dir`, `cd -`).
+///
+/// - A push from a folder that exists and isn't in a git repo goes ahead.
+/// - Otherwise the call is held unless every push's HEAD is in `clear`.
+/// - A push whose directory can't be told, or that doesn't exist, is always
+///   held, whatever is cleared, because the commit it sends is unknown.
+///   Its request names the call's `cwd` and that HEAD, so a round can
+///   still run, and the reason asks for a push the hook can read.
+/// - The request is written to a temporary file named by the shell's PID
+///   and moved into place, so holds running at once don't share one file.
+/// - If awk fails, the call is blocked (exit 2) when its raw JSON has
+///   `push` or `pr create`, `pr new` or `pr ready` anywhere in it.
+///   If git is missing or the request can't be written, the call is
+///   blocked with exit 2, so nothing claims a round started when it can't.
+///
+/// Limits: the commit checked is the directory's HEAD, whatever refspec
+/// the push names, and git aliases for push aren't followed.
+///
+/// The awk program sits in single quotes: it has no `'` of its own (`sq`
+/// makes one).
+const GATE_SCRIPT: &str = r##"
+input=$(cat)
+if ! pushes=$(printf '%s' "$input" | awk '
+function unjson(v,   n, parts, out, x) {
+  gsub(/\\\\/, "\001", v)
+  gsub(/\\"/, "\"", v)
+  gsub(/\\\//, "/", v)
+  gsub(/\\n/, "\n", v)
+  gsub(/\\t/, "\t", v)
+  gsub(/\\u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/, "?", v)
+  gsub(/\\./, "?", v)
+  # A regex, not "\001": macOS awk also splits at newlines on a one-character string.
+  n = split(v, parts, /\001/)
+  out = parts[1]
+  for (x = 2; x <= n; x++) out = out "\\" parts[x]
+  return out
+}
+function resolve(t, base) {
+  if (t == "~" || t == "$HOME" || t == "${HOME}") t = home
+  else if (substr(t, 1, 2) == "~/") t = home substr(t, 2)
+  else if (substr(t, 1, 6) == "$HOME/") t = home substr(t, 6)
+  else if (substr(t, 1, 8) == "${HOME}/") t = home substr(t, 8)
+  if (t == "" || index(t, "$") || index(t, "`") || substr(t, 1, 1) == "~") return ""
+  if (substr(t, 1, 1) == "/") return t
+  if (base == "") return ""
+  return base "/" t
+}
+function emit(d) { np++; found = found "\n" (d == "" ? "?" : "+" d) }
+function queue(text, base) { qn++; Q[qn] = text; QD[qn] = base }
+function add(x) { cur[lvl] = cur[lvl] x; inw[lvl] = 1 }
+function endword() {
+  if (inw[lvl]) {
+    if (redir[lvl]) redir[lvl] = 0
+    else { nw[lvl]++; W[lvl, nw[lvl]] = cur[lvl] }
+  }
+  cur[lvl] = ""; inw[lvl] = 0
+}
+function endseg() { endword(); if (nw[lvl] > 0) seg(lvl); nw[lvl] = 0; redir[lvl] = 0 }
+function nest(closer, mark) {
+  if (mark) add("$(")
+  lvl++; st[lvl] = ""; ctx[lvl] = closer; dir[lvl] = dir[lvl - 1]
+  nw[lvl] = 0; cur[lvl] = ""; inw[lvl] = 0; redir[lvl] = 0
+}
+function unnest() { endseg(); lvl-- }
+function seg(L,   m, k, k2, w, cw, t, hc, g) {
+  m = nw[L]; k = 1
+  while (k <= m) {
+    w = W[L, k]
+    if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { k++; continue }
+    if (w in PRE) {
+      k++
+      while (k <= m && (W[L, k] ~ /^-/ || W[L, k] ~ /^[0-9.]+[smhd]?$/)) k++
+      continue
+    }
+    break
+  }
+  if (k > m) return
+  cw = W[L, k]; sub(/.*\//, "", cw)
+  if (cw == "cd" || cw == "pushd") {
+    t = "~"
+    for (k2 = k + 1; k2 <= m; k2++) {
+      w = W[L, k2]
+      if (w == "--" || w ~ /^-[LPe@]+$/) continue
+      t = w; break
+    }
+    dir[L] = (t == "-") ? "" : resolve(t, dir[L])
+    return
+  }
+  if (cw == "git-push") { emit(dir[L]); return }
+  if (cw == "git") {
+    g = dir[L]
+    for (k2 = k + 1; k2 <= m; k2++) {
+      w = W[L, k2]
+      if (w == "-C") { k2++; g = (k2 <= m) ? resolve(W[L, k2], g) : ""; continue }
+      if (w == "--git-dir" || w == "--work-tree") { k2++; g = ""; continue }
+      if (w ~ /^--(git-dir|work-tree)=/) { g = ""; continue }
+      if (w == "-c" || w == "--namespace" || w == "--config-env" || w == "--super-prefix" || w == "--attr-source") { k2++; continue }
+      if (w ~ /^-/) continue
+      if (w == "push") emit(g)
+      return
+    }
+    return
+  }
+  if (cw == "gh") {
+    if (k + 2 <= m && W[L, k + 1] == "pr" && (W[L, k + 2] == "create" || W[L, k + 2] == "new" || W[L, k + 2] == "ready")) emit(dir[L])
+    return
+  }
+  if (cw == "bash" || cw == "sh" || cw == "zsh" || cw == "dash" || cw == "ksh") {
+    hc = 0
+    for (k2 = k + 1; k2 <= m; k2++) {
+      w = W[L, k2]
+      if (w == "-o" || w == "+o" || w == "-O" || w == "+O") { k2++; continue }
+      if (w ~ /^-[A-Za-z]+$/) { if (w ~ /c/) hc = 1; continue }
+      if (w ~ /^([+][A-Za-z]+|--.+)$/) continue
+      break
+    }
+    if (hc && k2 <= m) queue(W[L, k2], dir[L])
+    return
+  }
+  if (cw == "eval") {
+    t = ""
+    for (k2 = k + 1; k2 <= m; k2++) t = t " " W[L, k2]
+    queue(t, dir[L])
+  }
+}
+function lex(text, base,   nl, li, line, len, k, c, nx, p, s, cont, hn, h, t, delim, strip) {
+  nl = split(text, LN, "\n")
+  lvl = 0; st[0] = ""; ctx[0] = ""; dir[0] = base
+  nw[0] = 0; cur[0] = ""; inw[0] = 0; redir[0] = 0
+  hn = 0
+  for (li = 1; li <= nl; li++) {
+    line = LN[li]; len = length(line); k = 1; cont = 0
+    while (k <= len) {
+      s = st[lvl]
+      if (s == "s") {
+        p = index(substr(line, k), sq)
+        if (p == 0) { add(substr(line, k)); k = len + 1; continue }
+        add(substr(line, k, p - 1)); st[lvl] = ""; k += p; continue
+      }
+      if (s == "d") {
+        if (!match(substr(line, k), /["\\$`]/)) { add(substr(line, k)); k = len + 1; continue }
+        add(substr(line, k, RSTART - 1)); k += RSTART - 1
+        c = substr(line, k, 1); nx = substr(line, k + 1, 1)
+        if (c == "\"") { st[lvl] = ""; k++ }
+        else if (c == "\\") {
+          if (k == len) { cont = 1; k++ }
+          else { if (index("$`\"\\", nx)) add(nx); else add(c nx); k += 2 }
+        }
+        else if (c == "$" && nx == "(") { nest(")", 1); k += 2 }
+        else if (c == "`") { nest("`", 1); k++ }
+        else { add(c); k++ }
+        continue
+      }
+      c = substr(line, k, 1); nx = substr(line, k + 1, 1)
+      if (c == "\\") { if (k == len) cont = 1; else add(nx); k += 2; continue }
+      if (c == sq) { st[lvl] = "s"; inw[lvl] = 1; k++; continue }
+      if (c == "\"") { st[lvl] = "d"; inw[lvl] = 1; k++; continue }
+      if (c == "$" && nx == sq) { st[lvl] = "s"; inw[lvl] = 1; k += 2; continue }
+      if (c == "$" && nx == "(") { nest(")", 1); k += 2; continue }
+      if (c == "`") { if (lvl > 0 && ctx[lvl] == "`") unnest(); else nest("`", 1); k++; continue }
+      if (c == "(") { endword(); nest(")", 0); k++; continue }
+      if (c == ")") { if (lvl > 0 && ctx[lvl] == ")") unnest(); else endseg(); k++; continue }
+      if (c == "<" && nx == "<") {
+        # A heredoc: its body, from the next line to its delimiter, is skipped.
+        endword(); k += 2
+        if (substr(line, k, 1) == "<") { redir[lvl] = 1; k++; continue }
+        strip = 0
+        if (substr(line, k, 1) == "-") { strip = 1; k++ }
+        while (substr(line, k, 1) == " " || substr(line, k, 1) == "\t") k++
+        delim = ""
+        while (k <= len) {
+          t = substr(line, k, 1)
+          if (index(" \t;&|()<>", t)) break
+          if (t != sq && t != "\"" && t != "\\") delim = delim t
+          k++
+        }
+        hn++; HD[hn] = delim; HS[hn] = strip
+        continue
+      }
+      if (c == ">" || c == "<" || (c == "&" && nx == ">")) {
+        # A redirection: its target word, and a file descriptor before it, are dropped.
+        if (inw[lvl] && cur[lvl] ~ /^[0-9]+$/) { cur[lvl] = ""; inw[lvl] = 0 } else endword()
+        k++
+        while (k <= len && index(">&|", substr(line, k, 1))) k++
+        if (substr(line, k, 1) != "(") redir[lvl] = 1
+        continue
+      }
+      if (c == ";" || c == "|" || c == "&") { endseg(); k++; continue }
+      if (c == " " || c == "\t") { endword(); k++; continue }
+      if (c == "#" && !inw[lvl]) { k = len + 1; continue }
+      add(c); k++
+    }
+    if (cont) continue
+    s = st[lvl]
+    if (s == "s" || s == "d") { add("\n"); continue }
+    endseg()
+    for (h = 1; h <= hn; h++) {
+      while (li < nl) {
+        li++; t = LN[li]
+        if (HS[h]) sub(/^\t+/, "", t)
+        if (t == HD[h]) break
+      }
+    }
+    hn = 0
+  }
+  while (lvl > 0) unnest()
+  endseg()
+}
+BEGIN {
+  sq = sprintf("%c", 39)
+  home = ENVIRON["HOME"]
+  if (home == "") home = "$"
+  pn = split("! { if then elif else while until do time command exec builtin nohup env sudo nice timeout xargs", pw, " ")
+  for (px = 1; px <= pn; px++) PRE[pw[px]] = 1
+}
+{ src = src (NR > 1 ? "\n" : "") $0 }
+END {
+  rest = src
+  while (match(rest, /"([^"\\]|\\.)*"/)) {
+    key = substr(rest, RSTART + 1, RLENGTH - 2)
+    rest = substr(rest, RSTART + RLENGTH)
+    if (key != "tool_name" && key != "cwd" && key != "command") continue
+    if (!match(rest, /^[ \t\r\n]*:[ \t\r\n]*"([^"\\]|\\.)*"/)) continue
+    v = substr(rest, 1, RLENGTH)
+    rest = substr(rest, RLENGTH + 1)
+    sub(/^[^"]*"/, "", v)
+    if (!(key in J)) J[key] = unjson(substr(v, 1, length(v) - 1))
+  }
+  if (!("tool_name" in J) || J["tool_name"] != "Bash" || !("command" in J)) exit 0
+  cwd = ("cwd" in J) ? J["cwd"] : ""
+  queue(J["command"], cwd)
+  for (qi = 1; qi <= qn && qi <= 20; qi++) lex(Q[qi], QD[qi])
+  if (np) print "=" cwd found
+}
+'); then
+  printf '%s' "$input" | grep -Eq 'push|pr +(create|new|ready)'
+  [ $? -eq 1 ] && exit 0
+  echo "Gannin's local review couldn't read this command, so it is held to be safe." >&2
+  exit 2
+fi
+[ -n "$pushes" ] || exit 0
+command -v git >/dev/null 2>&1 || { echo "Gannin's local review needs git to tell which commit this sends, and git isn't on the PATH here, so it is held." >&2; exit 2; }
+cwd= held= unknown= wt= sha=
+while IFS= read -r line; do
+  case $line in
+    =*) cwd=${line#=}; continue ;;
+    +*) d=${line#+} ;;
+    *) d= ;;
+  esac
+  if [ -n "$d" ] && [ -d "$d" ]; then
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || continue
+    s=$(git -C "$d" rev-parse HEAD 2>/dev/null)
+    [ -n "$s" ] && grep -qx "$s" "$gate/clear" 2>/dev/null && continue
+    [ -z "$wt" ] && wt=$d sha=$s
+  else
+    unknown=1
+  fi
+  held=1
+done <<EOF
+$pushes
+EOF
+[ -n "$held" ] || exit 0
+if [ -z "$wt" ]; then
+  wt=$cwd
+  [ -n "$cwd" ] && sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
+fi
+# Only a push that cannot be placed gets here with a cleared commit: it
+# stays held, and a round on that commit again would find nothing new.
+if ! { [ -n "$sha" ] && grep -qx "$sha" "$gate/clear" 2>/dev/null; }; then
+  tmp="$gate/request.$$"
+  if ! { mkdir -p "$gate" && printf '%s\n%s\n' "$wt" "$sha" > "$tmp" && mv -f "$tmp" "$gate/request"; }; then
+    echo "Gannin couldn't ask for its local review (it can't write to $gate), so this is held: tell the person running this session." >&2
+    exit 2
+  fi
+fi
+if [ -n "$unknown" ]; then
+  why="Gannin checks each commit on this Mac before it is pushed or a pull request opened, and couldn't tell which repository this command sends from, so it is held. Run it again from the worktree as a plain git push (or gh pr create), or with git -C and a plain path, so Gannin can check that commit."
+else
+  why="Gannin checks each commit on this Mac before it is pushed or a pull request opened, and has started on $(printf %s "$sha" | cut -c1-7). Its findings will be sent to you here: wait for them without pushing, deal with them, then push again."
+fi
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}' "$why"
+exit 0
+"##;
 
 pub fn gate_dir(session_dir: &Path) -> PathBuf {
     session_dir.join("gate")
@@ -515,4 +806,204 @@ pub fn round_message(round: u32, sha: &str, results: &[StepResult], clear: bool)
         out.push_str(&format!("\n\nSuggestions (minors and nits; take them or leave them, no need for another round):\n{}", suggestions.join("\n")));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Runs git in `dir` with no global or system config, so a developer's
+    /// settings (signing, hooks) can't change what the tests see.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A folder of its own for one test, removed when dropped. It is the
+    /// hook's `$HOME`, and holds the session folder and the hook's script.
+    struct Scratch {
+        home: PathBuf,
+        session: PathBuf,
+        script: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let home = std::env::temp_dir().join(format!("gannin-gate-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let session = home.join("session dir");
+            std::fs::create_dir_all(&session).unwrap();
+            let script = home.join("gate.sh");
+            std::fs::write(&script, gate_hook(&session)).unwrap();
+            Scratch { home, session, script }
+        }
+
+        /// A repo at `home/<name>` with one commit, and that commit.
+        fn repo(&self, name: &str) -> (PathBuf, String) {
+            let path = self.home.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            git(&path, &["init", "-q"]);
+            git(&path, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", name]);
+            let head = git(&path, &["rev-parse", "HEAD"]);
+            (path, head)
+        }
+
+        fn clear(&self, sha: &str) {
+            let dir = gate_dir(&self.session);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("clear")).unwrap();
+            writeln!(f, "{sha}").unwrap();
+        }
+
+        /// Runs the hook on a tool call, as Claude Code would: whether it
+        /// held the call, and the round it asked for (worktree and commit).
+        fn run(&self, tool: &str, cwd: &Path, command: &str) -> (bool, Option<(PathBuf, String)>) {
+            let _ = std::fs::remove_file(gate_dir(&self.session).join("request"));
+            let input = serde_json::json!({
+                "session_id": "s",
+                "transcript_path": "/t.jsonl",
+                "cwd": cwd.to_str().unwrap(),
+                "permission_mode": "default",
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": { "command": command, "description": "d" },
+                "tool_use_id": "x",
+            })
+            .to_string();
+            let mut child = Command::new("bash")
+                .arg(&self.script)
+                .current_dir(&self.home)
+                .env("HOME", &self.home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{command}: {:?}, {}", out.status, String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let held = !stdout.trim().is_empty();
+            if held {
+                let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny", "{command}: {stdout}");
+            }
+            // The request is written under a name of its own and moved into place.
+            if let Ok(entries) = std::fs::read_dir(gate_dir(&self.session)) {
+                for entry in entries {
+                    let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                    assert!(name == "request" || name == "clear", "{command}: left {name} behind");
+                }
+            }
+            (held, pending_request(&self.session).map(|(worktree, sha, _)| (worktree, sha)))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[test]
+    fn gate_hook_holds_a_push_after_a_quote_in_the_command() {
+        let s = Scratch::new("quotes");
+        let (repo, head) = s.repo("repo");
+        for command in [
+            "git push",
+            "git commit -m \"fix it\" && git push",
+            "git commit -m \"$(cat <<'EOF'\nFix the thing\n\nCo-Authored-By: C <c@example.com>\nEOF\n)\" && git push -u origin HEAD",
+            "GIT_SSH_COMMAND=\"ssh -i k\" git push",
+            "bash -c \"git push\"",
+            "npm test; git push",
+            "git add .\ngit commit -m wip\ngit push",
+            "git -c push.default=current push",
+            "git --no-pager push",
+            "git push 2>&1 | tail -5",
+            "(git push)",
+            "gh pr create --title \"t\" --body \"b\"",
+            "gh pr ready",
+        ] {
+            assert_eq!(s.run("Bash", &repo, command), (true, Some((repo.clone(), head.clone()))), "{command}");
+        }
+    }
+
+    #[test]
+    fn gate_hook_holds_a_push_in_the_directory_it_names() {
+        let s = Scratch::new("dirs");
+        let (repo, head) = s.repo("repo");
+        let (spaced, spaced_head) = s.repo("my repo");
+        let (harness, _) = s.repo("harness");
+        let in_repo = (true, Some((repo.clone(), head.clone())));
+        let in_spaced = (true, Some((spaced.clone(), spaced_head.clone())));
+        let (r, sp) = (repo.display(), spaced.display());
+        assert_eq!(s.run("Bash", &harness, &format!("git -C \"{sp}\" push")), in_spaced);
+        assert_eq!(s.run("Bash", &harness, &format!("cd \"{sp}\" && git push")), in_spaced);
+        assert_eq!(s.run("Bash", &harness, &format!("git -C '{r}' push")), in_repo);
+        assert_eq!(s.run("Bash", &harness, &format!("git  -C  {r}  push")), in_repo);
+        assert_eq!(s.run("Bash", &harness, &format!("cd {r}; git push")), in_repo);
+        assert_eq!(s.run("Bash", &harness, &format!("cd {r}\ngit push")), in_repo);
+        assert_eq!(s.run("Bash", &harness, "git -C ~/repo push"), in_repo);
+        assert_eq!(s.run("Bash", &harness, "git -C $HOME/repo push"), in_repo);
+        assert_eq!(s.run("Bash", &s.home, "git -C repo push"), in_repo);
+    }
+
+    #[test]
+    fn gate_hook_holds_a_push_it_cannot_place_whatever_is_cleared() {
+        let s = Scratch::new("unknown");
+        let (harness, head) = s.repo("harness");
+        for command in ["git -C $WORKTREE push", "git -C /no/such/folder push", "cd \"$(mktemp -d)\" && git push"] {
+            assert_eq!(s.run("Bash", &harness, command), (true, Some((harness.clone(), head.clone()))), "{command}");
+        }
+        // The commit it asks a round on being clear doesn't let it through.
+        s.clear(&head);
+        assert_eq!(s.run("Bash", &harness, "git -C $WORKTREE push"), (true, None));
+    }
+
+    #[test]
+    fn gate_hook_holds_until_every_push_in_the_call_is_cleared() {
+        let s = Scratch::new("both");
+        let (repo, head) = s.repo("repo");
+        let (_, harness_head) = s.repo("harness");
+        let command = "git -C repo push && git -C harness push";
+        s.clear(&harness_head);
+        assert_eq!(s.run("Bash", &s.home, command), (true, Some((repo.clone(), head.clone()))));
+        s.clear(&head);
+        assert_eq!(s.run("Bash", &s.home, command), (false, None));
+    }
+
+    #[test]
+    fn gate_hook_lets_through_what_isnt_a_push_to_check() {
+        let s = Scratch::new("through");
+        let (repo, head) = s.repo("repo");
+        for command in [
+            "ls",
+            "echo git push",
+            "grep -rn git push docs",
+            "git pushall",
+            "git stash push -m x",
+            "git commit -m \"then gh pr create\"",
+            "cat > notes.md <<'EOF'\ngit push\nEOF",
+        ] {
+            assert_eq!(s.run("Bash", &repo, command), (false, None), "{command}");
+        }
+        // Another tool, a push from a folder outside any repo, a cleared commit.
+        assert_eq!(s.run("Read", &repo, "git push"), (false, None));
+        let plain = s.home.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(s.run("Bash", &plain, "git push"), (false, None));
+        s.clear(&head);
+        assert_eq!(s.run("Bash", &repo, "git commit -m \"x\" && git push"), (false, None));
+    }
 }
