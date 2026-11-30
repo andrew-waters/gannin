@@ -1574,8 +1574,8 @@ impl PullPage {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().text_sm().child(item.text))
-                            .when_some(item.detail, |d, detail| d.child(div().truncate().text_xs().text_color(theme.secondary).child(detail))),
+                            .child(div().text_sm().child(item.text))
+                            .when_some(item.detail, |d, detail| d.child(div().text_xs().text_color(theme.secondary).child(detail))),
                     )
                     .child(div().flex_none().text_sm().text_color(theme.secondary).child(format!("on {}", item.owner)))
                     .when_some(item.since, |d, at| d.child(div().flex_none().w(px(80.)).text_right().text_sm().text_color(theme.tertiary).child(Self::when(Some(at)))))
@@ -1837,7 +1837,7 @@ impl PullPage {
                 .id(key)
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .text_sm()
                 .cursor_pointer()
@@ -1858,7 +1858,7 @@ impl PullPage {
                         .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
                         .child(gpui::svg().path(if l.pull { crate::icons::PULL } else { crate::icons::issue(l.open) }).size(px(14.)).text_color(if l.open { theme.good() } else { theme.slot(5) })),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(l.title.clone()))
+                .child(div().flex_1().min_w_0().child(l.title.clone()))
                 .child(div().flex_none().text_color(theme.secondary).child(reference))
         };
         // The local issue cache first, then what GitHub's fetch adds, each

@@ -1668,7 +1668,7 @@ impl ReviewPanel {
                 .child(div().flex_1().min_w_0().child(value))
                 .into_any_element()
         };
-        let text = |s: String, tint: Hsla| div().truncate().text_color(tint).child(s).into_any_element();
+        let text = |s: String, tint: Hsla| div().text_color(tint).child(s).into_any_element();
         // Bars filling METER: one a step, lit ones in `lit`'s colour.
         let meter = |steps: i64, lit: &dyn Fn(i64) -> Option<Hsla>| {
             let width = (METER - GAP * (steps - 1) as f32) / steps as f32;
@@ -1719,7 +1719,6 @@ impl ReviewPanel {
                 "Posted",
                 div()
                     .id("status-posted")
-                    .truncate()
                     .text_color(theme.selected)
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.8))
@@ -1902,8 +1901,8 @@ impl ReviewPanel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().child(label))
-                    .when_some(detail.filter(|d| !d.is_empty()), |d, folder| d.child(div().truncate().text_xs().text_color(theme.secondary).child(folder))),
+                    .child(div().child(label))
+                    .when_some(detail.filter(|d| !d.is_empty()), |d, folder| d.child(div().text_xs().text_color(theme.secondary).child(folder))),
             )
             .when_some(badge, |d, (count, tint)| {
                 d.child(div().flex_none().px_1p5().rounded_full().text_xs().font_weight(FontWeight::SEMIBOLD).bg(tint.opacity(0.25)).child(count.to_string()))
@@ -1996,7 +1995,7 @@ impl ReviewPanel {
                         .mb_1()
                         .px_2()
                         .child(Self::area_number(i + 1, theme))
-                        .child(div().flex_1().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(area.title.clone()))
+                        .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(area.title.clone()))
                         .into_any_element(),
                 );
                 for path in &area.files {
@@ -2765,7 +2764,7 @@ impl ReviewPanel {
                         .flex_row()
                         .gap_1()
                         .child(div().w(px(22.)).flex_none().text_color(theme.secondary).child(format!("{}.", i + 1)))
-                        .child(div().flex_1().child(step.clone()))
+                        .child(div().flex_1().min_w_0().child(step.clone()))
                 })),
             )
             .into_any_element(),
