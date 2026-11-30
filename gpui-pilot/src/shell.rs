@@ -98,6 +98,8 @@ pub enum Nav {
     WaitingOnYou,
     Routines,
     Queue,
+    /// Security › Scans: the harness's scan targets and their runs.
+    Scans,
     Settings,
     /// A session's tab, by the pilot's own number for it. Not restored at
     /// launch: its terminal ended with the last run.
@@ -148,6 +150,7 @@ impl Nav {
             Nav::WaitingOnYou => "Waiting on You",
             Nav::Routines => "Routines",
             Nav::Queue => "Queue",
+            Nav::Scans => "Scans",
             Nav::Settings => "Settings",
             Nav::Session(_) => "Session",
             Nav::Pull(_) => "Pull Request",
@@ -230,6 +233,7 @@ fn sections() -> Vec<Section> {
         // },
         // Claude Code's agents: the workflows sessions run through.
         Section { id: "agents", title: Some("Agents"), rows: vec![Item(AgentMetrics), Item(SchedulePreview), Item(WorkflowsPreview)] },
+        Section { id: "security", title: Some("Security"), rows: vec![Item(Scans)] },
     ]
 }
 
@@ -447,6 +451,7 @@ enum Page {
     AgentMetrics(Entity<crate::agent_metrics::AgentMetricsPage>),
     Releases(Entity<crate::releases::ReleasesPage>),
     Settings(Entity<crate::settings_page::SettingsPage>),
+    Scans(Entity<crate::security_page::ScansPage>),
     Pull(Entity<crate::pull_page::PullPage>),
     None,
 }
@@ -932,6 +937,7 @@ impl Workspace {
             match page {
                 Page::WorkflowsPreview(page) => page.update(cx, |page, cx| page.set_project(org.clone(), project.clone(), cx)),
                 Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), harnesses.clone(), cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
                 _ => {}
             }
         }
@@ -1170,6 +1176,12 @@ impl Workspace {
             Nav::AgentMetrics => Page::AgentMetrics(cx.new(|cx| crate::agent_metrics::AgentMetricsPage::new(org.clone(), cx))),
             Nav::Releases => Page::Releases(cx.new(|cx| crate::releases::ReleasesPage::new(org.clone(), window, cx))),
             Nav::Settings => Page::Settings(cx.new(|cx| crate::settings_page::SettingsPage::new(org.clone(), window, cx))),
+            Nav::Scans => {
+                let page = cx.new(|cx| crate::security_page::ScansPage::new(org.clone(), self.active_harness(), window, cx));
+                let me = self.viewer.as_ref().map(|v| v.login.clone());
+                page.update(cx, |page, _| page.set_me(me));
+                Page::Scans(page)
+            }
             _ => Page::None,
         };
         let subscriptions = Self::watch(&page, window, cx);
@@ -3474,6 +3486,7 @@ impl Workspace {
                 Page::Harness(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::AgentMetrics(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Releases(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.reload(cx)),
                 _ => {}
             }
         }
@@ -3902,8 +3915,10 @@ impl Workspace {
             self.viewer = viewer;
             let me = self.viewer.as_ref().map(|v| v.login.clone());
             for page in self.pages() {
-                if let Page::Prs(page) = page {
-                    page.update(cx, |page, cx| page.set_me(me.clone(), cx));
+                match page {
+                    Page::Prs(page) => page.update(cx, |page, cx| page.set_me(me.clone(), cx)),
+                    Page::Scans(page) => page.update(cx, |page, _| page.set_me(me.clone())),
+                    _ => {}
                 }
             }
             // Your Work is read as whoever is signed in.
@@ -5201,6 +5216,7 @@ impl Workspace {
                 Page::AgentMetrics(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
                 Page::Releases(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
                 Page::Settings(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), window, cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
                 _ => {}
             }
         }
@@ -7004,6 +7020,7 @@ impl Workspace {
                 Page::AgentMetrics(page) => page.into_any_element(),
                 Page::Releases(page) => page.into_any_element(),
                 Page::Settings(page) => page.into_any_element(),
+                Page::Scans(page) => page.into_any_element(),
                 Page::Pull(page) => page.into_any_element(),
                 Page::None => div().into_any_element(),
             },
@@ -8153,6 +8170,7 @@ fn nav_icon(nav: Nav) -> &'static str {
         Nav::Settings => "icons/settings.svg",
         Nav::AgentMetrics => "icons/sparkle.svg",
         Nav::Releases => "icons/box.svg",
+        Nav::Scans => crate::icons::SHIELD,
         Nav::Session(_) => "icons/sparkle.svg",
         _ => "icons/file.svg",
     }

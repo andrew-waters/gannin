@@ -21,8 +21,14 @@ pub const TABS_LEFT: &str = "icons/gannin_tabs_left.svg";
 pub const TABS_TOP: &str = "icons/gannin_tabs_top.svg";
 /// A note: a page of text (Zed's).
 pub const NOTE: &str = "icons/file_text_outlined.svg";
+/// Security: a shield with a tick, in the same 1.2 stroke.
+pub const SHIELD: &str = "icons/gannin_shield.svg";
 
 const OWN: &[(&str, &str)] = &[
+    (
+        SHIELD,
+        r#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M8 2L3 4v3.6c0 3 2.1 5.4 5 6.4 2.9-1 5-3.4 5-6.4V4L8 2Z" stroke="black" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.8 8.1l1.6 1.6 2.9-3.1" stroke="black" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+    ),
     (
         COMMIT,
         r#"<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path fill="black" d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>"#,

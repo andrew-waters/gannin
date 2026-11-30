@@ -82,6 +82,8 @@ mod workflows;
 mod workflows_page;
 mod releases;
 mod scorecard;
+mod security;
+mod security_page;
 mod settings_page;
 mod pr_diff;
 mod pr_picker;
