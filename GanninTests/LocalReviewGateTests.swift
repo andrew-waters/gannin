@@ -9,7 +9,7 @@ struct LocalReviewGateTests {
         let description: String
     }
 
-    private func run(_ executable: String, _ arguments: [String], input: String? = nil, in folder: URL? = nil, environment: [String: String]? = nil) throws -> (status: Int32, output: String, error: String) {
+    private func run(_ executable: String, _ arguments: [String], input: String? = nil, inputData: Data? = nil, in folder: URL? = nil, environment: [String: String]? = nil) throws -> (status: Int32, output: String, error: String) {
         let process = Process()
         process.executableURL = URL(filePath: executable)
         process.arguments = arguments
@@ -21,6 +21,7 @@ struct LocalReviewGateTests {
         process.standardError = stderr
         try process.run()
         if let input { stdin.fileHandleForWriting.write(Data(input.utf8)) }
+        if let inputData { stdin.fileHandleForWriting.write(inputData) }
         try stdin.fileHandleForWriting.close()
         let out = stdout.fileHandleForReading.readDataToEndOfFile()
         let err = stderr.fileHandleForReading.readDataToEndOfFile()
@@ -81,11 +82,18 @@ struct LocalReviewGateTests {
     /// Runs the hook on a tool call. `session` is the folder the hook writes
     /// to, the box's by default; `escapingSlashes` sends `/` as `\/`, as some
     /// JSON writers do.
-    private func decide(_ command: String, tool: String = "Bash", cwd: URL, box: Box, session: URL? = nil, escapingSlashes: Bool = false, environment: [String: String]? = nil) throws -> Outcome {
+    private func decide(_ command: String, tool: String = "Bash", cwd: URL, box: Box, session: URL? = nil, escapingSlashes: Bool = false, pretty: Bool = false, environment: [String: String]? = nil) throws -> Outcome {
         let input: [String: Any] = ["session_id": "s", "cwd": cwd.path, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ["command": command, "description": "d"]]
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: input, options: escapingSlashes ? [] : [.withoutEscapingSlashes]), as: UTF8.self)
+        var options: JSONSerialization.WritingOptions = escapingSlashes ? [] : [.withoutEscapingSlashes]
+        if pretty { options.insert(.prettyPrinted) }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: input, options: options), as: UTF8.self)
+        return try decide(json: Data(json.utf8), box: box, session: session, environment: environment)
+    }
+
+    /// Runs the hook on JSON as it is, bytes and all.
+    private func decide(json: Data, box: Box, session: URL? = nil, environment: [String: String]? = nil) throws -> Outcome {
         let hook = LocalReviewGate.hookCommand(directory: SessionScript.quoted((session ?? box.session).path))
-        let result = try run("/bin/bash", ["-c", hook], input: json, environment: environment ?? self.environment(home: box.root))
+        let result = try run("/bin/bash", ["-c", hook], inputData: json, environment: environment ?? self.environment(home: box.root))
         return Outcome(status: result.status, output: result.output, error: result.error)
     }
 
@@ -170,6 +178,18 @@ struct LocalReviewGateTests {
         "git push --dry-run origin main",
         "gh pr ready 5 --undo",
         "gh pr checkout 5",
+        // Short options bundled: a dry run, help and a deletion.
+        "git push -nv",
+        "git push -fn origin main",
+        "git push -h",
+        "git push -d origin old-branch",
+        // A deletion by refspec is a deletion like `--delete`: nothing is sent.
+        "git push origin :old-branch",
+        // Text in a here-document that doesn't expand, with the tabs `<<-` strips.
+        "cat <<'EOF'\n$(git push)\nEOF\nls",
+        "cat <<-EOF\n\tgit push\n\tEOF\nls",
+        // A shift is not a here-document, and nothing in it runs.
+        "echo $((1 << 2)); ls",
     ])
     func aCallThatOnlyMentionsAPushIsLetThrough(command: String) throws {
         let box = try box()
@@ -235,6 +255,29 @@ struct LocalReviewGateTests {
         "echo origin | xargs git push",
         "bash -o pipefail -c 'git push'",
         "GIT push",
+        // Wrappers named by their path, one that is given the command to run,
+        // and a `--` before `bash -c`'s command.
+        "/usr/bin/env git push",
+        "/usr/bin/sudo git push",
+        "/usr/bin/nice git push",
+        "/usr/bin/timeout 60 git push",
+        "env -S 'git push'",
+        "bash -c -- 'git push'",
+        "stdbuf -oL git push",
+        "caffeinate -i git push",
+        // A command substitution in double quotes with backticks, and in the
+        // body of a here-document that expands them.
+        #"echo "`git push`""#,
+        "cat <<EOF | grep x\n$(git push)\nEOF",
+        "cat <<EOF\n`git push`\nEOF",
+        "cat <<-EOF\n\t$(git push)\n\tEOF",
+        // `<<` is a shift in arithmetic: the push on the next line is a push.
+        "echo $((1<<2))\ngit push",
+        "echo $(( 1 << 2 ))\ngit push",
+        "(( x = 1 << 2 ))\ngit push",
+        // Short options that don't stop a push.
+        "git push -u origin main",
+        "git push -fu origin main",
     ])
     func everyWayOfSendingTheWorkOutIsHeld(command: String) throws {
         let box = try box()
@@ -293,6 +336,110 @@ struct LocalReviewGateTests {
         #expect(result.held, "\(result.output) \(result.error)")
         #expect(request(box)?.worktree == box.repo.path)
         #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test(arguments: [
+        // A `cd` inside brackets, a substitution or backticks ends with them.
+        "(cd /tmp && ls) && git push",
+        "(cd .. && ls); git push",
+        "x=$(cd .. && pwd) && git push",
+        "ls $(cd ~) ; git push",
+        "x=`cd ..` && git push",
+        #"echo "$(cd ..; pwd)" && git push"#,
+        #"cd "{repo}" && (cd /tmp) && git push"#,
+    ])
+    func aDirectoryChangedInsideBracketsDoesNotCarryOverToLaterPushes(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // Where the call runs, the push is in the repository. Had the `cd` in
+        // the brackets carried over, it would be in `/tmp` or the folder above
+        // (neither a repository) and be let through.
+        let cwd = command.hasPrefix("cd ") ? box.harness : box.repo
+        try clear(box.harnessSha, box: box)
+        let result = try decide(filled(command, box), cwd: cwd, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(request(box)?.worktree == box.repo.path, "\(command)")
+        #expect(request(box)?.sha == box.sha, "\(command)")
+    }
+
+    @Test func aDirectoryChangedInsideBracketsIsTheOneItsOwnCommandsRunIn() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // The harness is clear and the repo isn't, so a push taken to be the
+        // harness's would go through.
+        try clear(box.harnessSha, box: box)
+        let inBrackets = try decide(filled(#"(cd "{harness}" && git push)"#, box), cwd: box.repo, box: box)
+        #expect(inBrackets.letThrough)
+        let after = try decide(filled(#"(cd "{harness}" && ls) && git push"#, box), cwd: box.repo, box: box)
+        #expect(after.held)
+        #expect(request(box)?.worktree == box.repo.path)
+        // Braces run in the current shell: their `cd` lasts.
+        forgetRequest(box)
+        let braces = try decide(filled(#"{ cd "{repo}"; } && git push"#, box), cwd: box.harness, box: box)
+        #expect(braces.held)
+        #expect(request(box)?.worktree == box.repo.path)
+    }
+
+    @Test func aDirectoryItCantWorkOutBecauseOfASubstitutionHoldsThePush() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide("cd $(git rev-parse --show-toplevel) && git push", cwd: box.repo, box: box)
+        #expect(result.held)
+        #expect(result.reason.contains("couldn't tell which repository"))
+    }
+
+    @Test(arguments: [
+        "git checkout -- f && git push",
+        "git checkout . && git push",
+        "git reset HEAD f && git push",
+        "git reset && git push",
+        // Another repository's HEAD is not the one pushed.
+        #"git -C "{harness}" commit --allow-empty -m x && git -C "{repo}" push"#,
+        "git -C /tmp commit -m x; git push",
+        #"git -C "{harness}" commit --allow-empty -m x; git push"#,
+    ])
+    func commandsThatLeaveHeadWhereItIsDontHoldAClearPush(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        let result = try decide(filled(command, box), cwd: box.repo, box: box)
+        #expect(result.letThrough, "\(command): \(result.output) \(result.error)")
+    }
+
+    @Test(arguments: [
+        "git reset --hard && git push",
+        "git reset HEAD~1 && git push",
+        "git checkout main && git push",
+        "git checkout -b x && git push",
+        #"git -C "{repo}" commit --allow-empty -m x && git push"#,
+    ])
+    func commandsThatMoveHeadHoldAPushAfterThemEvenWhenTheCheckedOutCommitIsClear(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        let result = try decide(filled(command, box), cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("push in a call of its own"), "\(command)")
+        #expect(request(box) == nil)
+    }
+
+    @Test(arguments: [
+        "git push origin 'refs/heads/*:refs/heads/*'",
+        "git push origin :",
+        "git push origin +:",
+        "git push origin $(git rev-parse side):side",
+        "git push origin `git rev-parse side`:side",
+        #"git push origin "$(git rev-parse side):side""#,
+    ])
+    func aRefspecThatNamesEveryBranchOrIsBuiltByACommandIsHeldLikeAll(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        _ = try sideBranch(box)
+        try clear(box.sha, box: box)
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("isn't the one checked out"), "\(command)")
+        #expect(request(box) == nil)
     }
 
     /// Makes `side` a branch with a commit of its own and checks the first
@@ -478,6 +625,81 @@ struct LocalReviewGateTests {
         #expect(result.held)
         #expect(result.reason.contains("couldn't start"))
         #expect(!result.reason.contains("has started"))
+    }
+
+    @Test(arguments: [
+        "",
+        "hello",
+        "{",
+        #"{"cwd":"/tmp","tool_input":{"command":"git push"}}"#,
+        #"{"tool_name":"Bash","cwd":"/tmp","tool_input":{}}"#,
+    ])
+    func aCallItCantReadIsBlocked(json: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide(json: Data(json.utf8), box: box)
+        #expect(result.status == 2)
+        #expect(result.error.contains("couldn't read"))
+        #expect(request(box) == nil)
+    }
+
+    @Test func aCallForAnotherToolIsLetThroughWhateverItsInputLooksLike() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        #expect(try decide(json: Data(#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}"#.utf8), box: box).letThrough)
+    }
+
+    @Test func theCommandIsTheFirstOneInToolInputWhateverElseIsInTheCall() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // A `command` key before it, after it and inside a string, none of them the call's.
+        let json = #"{"x":{"command":"ls"},"tool_name":"Bash","cwd":"\#(box.repo.path)","tool_input":{"description":"a \"command\":\"ls\"","command":"git push"},"y":{"command":"ls"}}"#
+        let result = try decide(json: Data(json.utf8), box: box)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test func aCallWrittenOverSeveralLinesIsRead() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide("git push", cwd: box.repo, box: box, pretty: true)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test func aCommandWithBytesThatAreNotUTF8IsStillRead() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        var json = Data(#"{"tool_name":"Bash","cwd":"\#(box.repo.path)","tool_input":{"command":"echo "#.utf8)
+        json.append(contentsOf: [0xFF, 0xFE])
+        json.append(Data(#" && git push"}}"#.utf8))
+        // Run in a UTF-8 locale, where sed refuses a line that isn't valid UTF-8.
+        let utf8 = environment(home: box.root).merging(["LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"]) { $1 }
+        let result = try decide(json: json, box: box, environment: utf8)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test func aWorkingDirectoryWithADollarSignOrABacktickInItsNameCanStillPush() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        for name in ["dollar$HOME", "tick`x`"] {
+            let folder = box.root.appending(path: name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            _ = try git(["init", "-q"], in: folder, home: box.root)
+            _ = try git(["commit", "--allow-empty", "-q", "-m", name], in: folder, home: box.root)
+            let sha = try git(["rev-parse", "HEAD"], in: folder, home: box.root)
+            forgetRequest(box)
+            // Held and asked for a round there, rather than not placed.
+            let result = try decide("git push", cwd: folder, box: box)
+            #expect(result.held, "\(name)")
+            #expect(result.reason.contains("has started"), "\(name): \(result.reason)")
+            #expect(request(box)?.worktree == folder.path, "\(name)")
+            #expect(request(box)?.sha == sha, "\(name)")
+            // Once clear it goes.
+            try clear(sha, box: box)
+            #expect(try decide("git push", cwd: folder, box: box).letThrough, "\(name)")
+        }
     }
 
     // MARK: The request file and the setting
