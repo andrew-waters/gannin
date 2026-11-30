@@ -290,13 +290,10 @@ impl ScansPage {
         if self.live.contains_key(&id) || target.scanners.is_empty() {
             return;
         }
-        let what: Vec<&str> = target.scanners.iter().map(|s| match s {
-            Scanner::Nmap => "Nmap probes its 1000 most common TCP ports",
-            Scanner::Sslyze => "SSLyze connects over TLS to check its configuration and certificate",
-        }).collect();
+        let what: Vec<&str> = target.scanners.iter().map(|s| s.consent()).collect();
         let detail = format!(
             "{} from this machine, in a container. Only scan hosts you own or have permission to test. The results are committed to {harness} under {}.",
-            what.join(", and "),
+            what.join("; "),
             security::RUNS_PREFIX.trim_end_matches('/'),
         );
         let answer = window.prompt(gpui::PromptLevel::Info, &format!("Scan {}?", target.host()), Some(&detail), &["Run Scan", "Cancel"], cx);
@@ -524,7 +521,7 @@ impl ScansPage {
             .child(div().flex().flex_row().child(label("Address")).child(Self::field(&self.address, 360., theme)))
             .child(div().flex().flex_row().child(label("Name")).child(Self::field(&self.name, 360., theme)))
             .child(
-                div().flex().flex_row().child(label("Scanners")).child(div().flex().flex_row().gap_2().children(Scanner::ALL.into_iter().map(|scanner| {
+                div().flex().flex_row().child(label("Scanners")).child(div().flex_1().flex().flex_row().flex_wrap().gap_2().children(Scanner::ALL.into_iter().map(|scanner| {
                     let on = form.scanners.contains(&scanner);
                     Self::button(format!("scanner-{scanner:?}"), format!("{} {}", if on { "✓" } else { " " }, scanner.title()), on, theme)
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(scanner.about().into())).into())
@@ -707,7 +704,7 @@ impl Render for ScansPage {
                             .items_start()
                             .gap_3()
                             .child(div().flex_1().text_sm().text_color(theme.secondary).child(format!(
-                                "Hosts the team scans with Nmap and SSLyze. Scans run in a container on this machine; targets and results are kept in {harness}, so everyone with it as a project sees the same."
+                                "Hosts the team scans: TLS, open ports, known flaws, headers, and DNS and email. Scans run in a container on this machine; targets and results are kept in {harness}, so everyone with it as a project sees the same."
                             )))
                             .child(Self::button("add-target", "Add Target", true, &theme).on_click(cx.listener(|page, _: &ClickEvent, window, cx| page.open_form(None, window, cx)))),
                     )

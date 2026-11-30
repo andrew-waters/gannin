@@ -36,15 +36,21 @@ const LABEL: &str = "dev.andon.gannin=1";
 pub enum Scanner {
     Sslyze,
     Nmap,
+    Nuclei,
+    Headers,
+    Dns,
 }
 
 impl Scanner {
-    pub const ALL: [Scanner; 2] = [Scanner::Sslyze, Scanner::Nmap];
+    pub const ALL: [Scanner; 5] = [Scanner::Sslyze, Scanner::Nmap, Scanner::Nuclei, Scanner::Headers, Scanner::Dns];
 
     pub fn title(self) -> &'static str {
         match self {
             Scanner::Sslyze => "SSLyze",
             Scanner::Nmap => "Nmap",
+            Scanner::Nuclei => "Nuclei",
+            Scanner::Headers => "HTTP headers",
+            Scanner::Dns => "DNS and email",
         }
     }
 
@@ -53,6 +59,20 @@ impl Scanner {
         match self {
             Scanner::Sslyze => "TLS versions, ciphers, known TLS flaws and the certificate's trust and expiry",
             Scanner::Nmap => "The 1000 most common TCP ports, and what answers on each one open",
+            Scanner::Nuclei => "Known CVEs, exposed panels and files, and misconfigurations, from Nuclei's community templates (low severity and above)",
+            Scanner::Headers => "Security headers, version-revealing headers, cookie flags, and whether plain HTTP redirects to HTTPS",
+            Scanner::Dns => "SPF, DMARC, CAA and DNSSEC for the domain, and a CNAME left pointing at nothing (a subdomain takeover)",
+        }
+    }
+
+    /// What it does to the host, said before a run.
+    pub fn consent(self) -> &'static str {
+        match self {
+            Scanner::Sslyze => "SSLyze connects over TLS to check its configuration and certificate",
+            Scanner::Nmap => "Nmap probes its 1000 most common TCP ports",
+            Scanner::Nuclei => "Nuclei sends a few thousand requests for known flaws and exposed files, at most 50 a second",
+            Scanner::Headers => "Two plain requests read its HTTP headers",
+            Scanner::Dns => "DNS lookups read the domain's records",
         }
     }
 }
@@ -119,6 +139,43 @@ impl Target {
         let (host, port) = host_and_port(&self.address);
         format!("{host}:{}", port.unwrap_or(443))
     }
+
+    /// The URL web scanners start from: the address when it's an http(s)
+    /// URL, else `https://host[:port]/`. Only host, port and path are kept,
+    /// so nothing typed reaches a command line but those.
+    pub fn url(&self) -> String {
+        let text = self.address.trim();
+        let scheme = if text.to_lowercase().starts_with("http://") { "http" } else { "https" };
+        let (host, port) = host_and_port(text);
+        let rest = text.split_once("://").map(|(_, r)| r).unwrap_or(text);
+        let path: String = rest.find('/').map(|i| &rest[i..]).unwrap_or("/").split(['?', '#']).next().unwrap_or("/").chars().filter(|c| c.is_ascii_alphanumeric() || "/-._~%".contains(*c)).collect();
+        match port {
+            Some(port) => format!("{scheme}://{host}:{port}{path}"),
+            None => format!("{scheme}://{host}{path}"),
+        }
+    }
+
+    /// Whether it's served on the usual ports, so plain HTTP on 80 is
+    /// expected to redirect to it.
+    fn on_default_port(&self) -> bool {
+        matches!(host_and_port(&self.address).1, None | Some(443))
+    }
+}
+
+/// The registrable domain, roughly: the last two labels, or three under a
+/// two-letter country's `co`, `com`, `org`, `net`, `ac` or `gov`
+/// (`example.co.uk`). None for an IP address.
+pub fn apex(host: &str) -> Option<String> {
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let n = labels.len();
+    let take = if n >= 3 && labels[n - 1].len() == 2 && ["co", "com", "org", "net", "ac", "gov"].contains(&labels[n - 2]) { 3 } else { 2 };
+    Some(labels[n - take..].join("."))
 }
 
 /// The host and any port in an address typed as a host, `host:port` or a URL.
@@ -329,16 +386,40 @@ pub fn is_new(book: &Book, run: &Run, finding: &Finding) -> bool {
 // MARK: - Container
 
 /// The scanners' image. Changing it changes the tag, so it's built again.
-const CONTAINERFILE: &str = "\
-# Gannin's security scanner image: Nmap and SSLyze, run as an unprivileged user.
+/// Nuclei is its latest release, and its templates are fetched as the
+/// image builds: the tag carries the week (`image`), so both are at most a
+/// week old.
+const CONTAINERFILE: &str = r#"# Gannin's security scanner image: Nmap, SSLyze, Nuclei, curl and dig, run as an unprivileged user.
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends nmap ca-certificates \\
- && rm -rf /var/lib/apt/lists/* \\
- && pip install --no-cache-dir sslyze \\
+RUN apt-get update && apt-get install -y --no-install-recommends nmap ca-certificates curl unzip bind9-dnsutils \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir sslyze \
+ && arch="$(dpkg --print-architecture)" \
+ && tag="$(curl -fsSI https://github.com/projectdiscovery/nuclei/releases/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/v##p')" \
+ && curl -fsSL -o /tmp/nuclei.zip "https://github.com/projectdiscovery/nuclei/releases/download/v${tag}/nuclei_${tag}_linux_${arch}.zip" \
+ && unzip -q /tmp/nuclei.zip nuclei -d /usr/local/bin && rm /tmp/nuclei.zip \
  && useradd -m scanner
 USER scanner
+RUN nuclei -update-templates && test -d "$HOME/nuclei-templates"
 WORKDIR /out
-";
+"#;
+
+/// The headers check: the page over HTTPS (following redirects), and over
+/// plain HTTP (not following), as header dumps. `$1` the URL, `$2` the host.
+const HEADERS_SCRIPT: &str = r#"curl -sS -m 20 -A 'Gannin security scan' -o /dev/null -L --max-redirs 5 -D /out/https.txt "$1" 2>/out/https.err
+curl -sS -m 10 -A 'Gannin security scan' -o /dev/null -D /out/http.txt "http://$2/" 2>/dev/null
+echo done > /out/result.txt"#;
+
+/// The DNS check: each lookup under a `== TYPE name` line. `$1` the host,
+/// `$2` its domain. A CNAME's target is looked up too, to find one left
+/// pointing at nothing.
+const DNS_SCRIPT: &str = r#"for q in "TXT $2" "TXT _dmarc.$2" "CAA $2" "DS $2" "MX $2" "CNAME $1"; do
+  printf '== %s\n' "$q"; dig +short +time=5 +tries=2 $q
+done > /out/result.txt
+c="$(dig +short +time=5 +tries=2 CNAME "$1" | tail -n 1)"
+if [ -n "$c" ]; then
+  { printf '== A %s\n' "$c"; dig +short +time=5 +tries=2 A "$c"; printf '== AAAA %s\n' "$c"; dig +short +time=5 +tries=2 AAAA "$c"; } >> /out/result.txt
+fi"#;
 
 /// The container CLI: Apple `container` on a Mac; Docker elsewhere, else
 /// Podman (which takes the same commands).
@@ -370,11 +451,33 @@ fn mount_arg(dir: &Path) -> String {
     if cfg!(target_os = "macos") { format!("{}:/out", dir.display()) } else { format!("{}:/out:z", dir.display()) }
 }
 
+/// `gannin-scanner:<hash>-<year>w<week>`: a new tag (so a new build) when
+/// the Containerfile changes and each week, for Nuclei's templates.
 pub fn image() -> String {
+    use chrono::Datelike;
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(CONTAINERFILE.as_bytes());
     let short: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("gannin-scanner:{short}")
+    let week = Utc::now().iso_week();
+    format!("{IMAGE_NAME}:{short}-{}w{:02}", week.year(), week.week())
+}
+
+const IMAGE_NAME: &str = "gannin-scanner";
+
+/// Deletes the scanner image's other tags, once a new one is built.
+fn remove_old_images(current: &str) {
+    let Ok(out) = run_cli(&["image", "list"]) else { return };
+    let listed = String::from_utf8_lossy(&out.stdout).to_string();
+    for line in listed.lines().skip(1) {
+        let mut columns = line.split_whitespace();
+        let (Some(name), Some(tag)) = (columns.next(), columns.next()) else { continue };
+        if name.rsplit('/').next() != Some(IMAGE_NAME) || format!("{IMAGE_NAME}:{tag}") == current {
+            continue;
+        }
+        let reference = format!("{name}:{tag}");
+        let delete = if cfg!(target_os = "macos") { "delete" } else { "rm" };
+        let _ = run_cli(&["image", delete, &reference]);
+    }
 }
 
 fn scanner_dir() -> PathBuf {
@@ -419,10 +522,13 @@ pub fn prepare(progress: &dyn Fn(&str)) -> Result<(), String> {
     std::fs::write(dir.join("Containerfile"), CONTAINERFILE).map_err(|e| e.to_string())?;
     let dir_text = dir.display().to_string();
     let file = dir.join("Containerfile").display().to_string();
-    let out = run_cli(&["build", "--label", LABEL, "-t", &image, "-f", &file, &dir_text])?;
+    // No cache: the Containerfile is the same each week, but Nuclei and
+    // its templates are fetched fresh.
+    let out = run_cli(&["build", "--no-cache", "--label", LABEL, "-t", &image, "-f", &file, &dir_text])?;
     if !out.status.success() {
         return Err(format!("The scanner image didn't build: {}", stderr_line(&out)));
     }
+    remove_old_images(&image);
     Ok(())
 }
 
@@ -445,25 +551,54 @@ pub fn scan(scanner: Scanner, target: &Target) -> ScanResult {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o777));
     }
+    let apex = apex(&host);
+    if scanner == Scanner::Dns && apex.is_none() {
+        let _ = std::fs::remove_dir_all(&out_dir);
+        return ScanResult { scanner, status: Status::Completed, took_secs: 0., summary: "An IP address has no domain to check".into(), error: None, findings: Vec::new() };
+    }
     let mount = mount_arg(&out_dir);
     let image = image();
-    let endpoint = target.tls_endpoint();
+    let (endpoint, url) = (target.tls_endpoint(), target.url());
+    let apex = apex.unwrap_or_default();
+    // Arguments go to the scripts as `$1`, `$2`, never into their text.
     let command: Vec<&str> = match scanner {
         Scanner::Sslyze => vec!["sslyze", "--json_out=/out/result.json", &endpoint],
         Scanner::Nmap => vec!["nmap", "-sT", "-sV", "--top-ports", "1000", "-T4", "--host-timeout", "15m", "-oX", "/out/result.xml", &host],
+        // No interactsh (-ni): out-of-band checks would send to
+        // ProjectDiscovery's servers. No update check (-duc): the image
+        // has this week's templates.
+        Scanner::Nuclei => vec!["nuclei", "-u", &url, "-severity", "low,medium,high,critical", "-jsonl", "-o", "/out/result.jsonl", "-rl", "50", "-c", "10", "-timeout", "10", "-retries", "1", "-ni", "-duc", "-silent", "-nc"],
+        Scanner::Headers => vec!["sh", "-c", HEADERS_SCRIPT, "sh", &url, &host],
+        Scanner::Dns => vec!["sh", "-c", DNS_SCRIPT, "sh", &host, &apex],
     };
     let mut args = vec!["run", "--rm", "--label", LABEL, "-v", &mount, &image];
     args.extend(command);
     let output = run_cli(&args);
-    let result_file = out_dir.join(if scanner == Scanner::Nmap { "result.xml" } else { "result.json" });
-    let written = std::fs::read_to_string(&result_file).ok();
+    let read = |name: &str| std::fs::read_to_string(out_dir.join(name)).ok();
+    let written = read(match scanner {
+        Scanner::Nmap => "result.xml",
+        Scanner::Nuclei => "result.jsonl",
+        Scanner::Headers | Scanner::Dns => "result.txt",
+        Scanner::Sslyze => "result.json",
+    });
+    let extra = (read("https.txt").unwrap_or_default(), read("http.txt").unwrap_or_default(), read("https.err").unwrap_or_default());
     let _ = std::fs::remove_dir_all(&out_dir);
     let output = match output {
         Ok(output) => output,
         Err(e) => return ScanResult::failed(scanner, took(), e),
     };
+    // Nuclei exits 0 even when it couldn't scan (no templates, say), with
+    // the reason as a fatal line.
+    if scanner == Scanner::Nuclei {
+        let printed = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        if let Some(fatal) = printed.lines().find(|l| l.contains("[FTL]")) {
+            return ScanResult::failed(scanner, took(), fatal.split("[FTL]").last().unwrap_or(fatal).trim().to_string());
+        }
+    }
     // SSLyze exits 1 when the server isn't compliant with Mozilla's
-    // configuration: that's a finding, not a failure.
+    // configuration: that's a finding, not a failure. Nuclei writes no
+    // file when nothing matched.
+    let written = written.or_else(|| (scanner == Scanner::Nuclei && output.status.success()).then(String::new));
     let Some(text) = written else {
         let why = stderr_line(&output);
         return ScanResult::failed(scanner, took(), if why.is_empty() { format!("{} wrote nothing.", scanner.title()) } else { why });
@@ -471,6 +606,9 @@ pub fn scan(scanner: Scanner, target: &Target) -> ScanResult {
     let parsed = match scanner {
         Scanner::Nmap => parse_nmap(&text),
         Scanner::Sslyze => parse_sslyze(&text, &String::from_utf8_lossy(&output.stdout), Utc::now()),
+        Scanner::Nuclei => parse_nuclei(&text),
+        Scanner::Headers => parse_headers(&extra.0, &extra.1, &extra.2, target.on_default_port() && !url.starts_with("http:")),
+        Scanner::Dns => parse_dns(&text, &apex),
     };
     match parsed {
         Ok((summary, findings)) => ScanResult { scanner, status: Status::Completed, took_secs: took(), summary, error: None, findings },
@@ -694,9 +832,301 @@ pub fn parse_sslyze(json: &str, stdout: &str, now: DateTime<Utc>) -> Result<(Str
     Ok((summary, findings))
 }
 
+// MARK: - Nuclei
+
+/// Nuclei's JSON lines, one a match: each a finding by its template (and
+/// matcher, and where it matched), at Nuclei's severity.
+pub fn parse_nuclei(jsonl: &str) -> Result<(String, Vec<Finding>), String> {
+    let mut findings: Vec<Finding> = Vec::new();
+    for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
+        let value: Value = serde_json::from_str(&small_numbers(line)).map_err(|e| format!("Nuclei's output couldn't be read: {e}"))?;
+        let template = value["template-id"].as_str().unwrap_or("unknown");
+        let info = &value["info"];
+        let severity = match info["severity"].as_str().unwrap_or("") {
+            "critical" | "high" => Severity::High,
+            "medium" => Severity::Medium,
+            "low" => Severity::Low,
+            _ => Severity::Info,
+        };
+        let at = value["matched-at"].as_str().unwrap_or("");
+        let matcher = value["matcher-name"].as_str().unwrap_or("");
+        let id = format!("nuclei:{template}:{matcher}:{at}");
+        if findings.iter().any(|f| f.id == id) {
+            continue;
+        }
+        let name = info["name"].as_str().unwrap_or(template);
+        let title = if matcher.is_empty() { name.to_string() } else { format!("{name} ({matcher})") };
+        let mut detail = vec![format!("{at} · template {template}")];
+        let extracted: Vec<&str> = value["extracted-results"].as_array().into_iter().flatten().filter_map(Value::as_str).take(5).collect();
+        if !extracted.is_empty() {
+            detail.push(format!("Found: {}", extracted.join(", ")));
+        }
+        if let Some(about) = info["description"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+            detail.push(about.lines().next().unwrap_or(about).to_string());
+        }
+        findings.push(finding(id, severity, title, detail.join("\n")));
+    }
+    findings.sort_by_key(|f| f.severity);
+    let summary = match findings.len() {
+        0 => "Nothing matched at low severity or above".to_string(),
+        1 => "1 match".to_string(),
+        n => format!("{n} matches"),
+    };
+    Ok((summary, findings))
+}
+
+// MARK: - HTTP headers
+
+/// A header dump's responses (one per redirect followed), each its status
+/// code and headers, names lowercased.
+fn responses(dump: &str) -> Vec<(u16, Vec<(String, String)>)> {
+    let mut out: Vec<(u16, Vec<(String, String)>)> = Vec::new();
+    for line in dump.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with("HTTP/") {
+            let code = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            out.push((code, Vec::new()));
+        } else if let (Some((name, value)), Some(last)) = (line.split_once(':'), out.last_mut()) {
+            last.1.push((name.trim().to_lowercase(), value.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// What the page's final response, and plain HTTP's, say about it.
+/// `expect_redirect`: plain HTTP on port 80 should send people to HTTPS.
+pub fn parse_headers(https: &str, http: &str, https_error: &str, expect_redirect: bool) -> Result<(String, Vec<Finding>), String> {
+    let all = responses(https);
+    let Some((code, headers)) = all.last() else {
+        let why = https_error.lines().last().unwrap_or("").trim().trim_start_matches("curl: ");
+        return Err(if why.is_empty() { "It didn't answer over HTTPS.".into() } else { format!("Couldn't fetch it: {why}") });
+    };
+    let get = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let mut findings = Vec::new();
+    let mut present = 0;
+
+    match get("strict-transport-security") {
+        None => findings.push(finding("headers:hsts", Severity::Medium, "No Strict-Transport-Security", "Browsers can be sent to the plain-HTTP site first. Add Strict-Transport-Security: max-age=31536000; includeSubDomains.")),
+        Some(value) => {
+            present += 1;
+            let age = value.split(';').find_map(|p| p.trim().strip_prefix("max-age=")).and_then(|a| a.trim_matches('"').parse::<u64>().ok()).unwrap_or(0);
+            if age < 15_552_000 {
+                findings.push(finding("headers:hsts-short", Severity::Low, "HSTS max-age under 180 days", format!("Strict-Transport-Security: {value}")));
+            }
+        }
+    }
+    let csp = get("content-security-policy");
+    if csp.is_some() {
+        present += 1;
+    } else {
+        findings.push(finding("headers:csp", Severity::Low, "No Content-Security-Policy", "It limits what a page can load and run, which blunts XSS. It matters for pages that render HTML; an API can send default-src 'none'."));
+    }
+    if get("x-content-type-options").is_some_and(|v| v.eq_ignore_ascii_case("nosniff")) {
+        present += 1;
+    } else {
+        findings.push(finding("headers:nosniff", Severity::Low, "No X-Content-Type-Options: nosniff", "Browsers may guess a response's type and run it as script."));
+    }
+    if get("x-frame-options").is_some() || csp.is_some_and(|c| c.contains("frame-ancestors")) {
+        present += 1;
+    } else {
+        findings.push(finding("headers:framing", Severity::Low, "No clickjacking protection", "Neither X-Frame-Options nor CSP frame-ancestors stops other sites framing it."));
+    }
+    if get("referrer-policy").is_some() {
+        present += 1;
+    } else {
+        findings.push(finding("headers:referrer", Severity::Info, "No Referrer-Policy", "Browsers' default (strict-origin-when-cross-origin) applies."));
+    }
+    if let Some(server) = get("server").filter(|s| s.chars().any(|c| c.is_ascii_digit())) {
+        findings.push(finding("headers:server-version", Severity::Low, "Server header gives its version", format!("Server: {server}. Versions tell an attacker which flaws to try.")));
+    }
+    for name in ["x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"] {
+        if let Some(value) = get(name) {
+            findings.push(finding(format!("headers:{name}"), Severity::Low, format!("{} header gives the stack away", title_case(name)), format!("{}: {value}", title_case(name))));
+        }
+    }
+    for (_, cookie) in all.iter().flat_map(|(_, h)| h.iter()).filter(|(n, _)| n == "set-cookie") {
+        let name = cookie.split('=').next().unwrap_or("").trim();
+        let flags: Vec<String> = cookie.split(';').skip(1).map(|f| f.trim().split('=').next().unwrap_or("").to_lowercase()).collect();
+        let missing: Vec<&str> = [("secure", "Secure"), ("httponly", "HttpOnly"), ("samesite", "SameSite")].into_iter().filter(|(flag, _)| !flags.iter().any(|f| f == flag)).map(|(_, label)| label).collect();
+        if missing.is_empty() || name.is_empty() {
+            continue;
+        }
+        let severity = if missing.contains(&"Secure") { Severity::Medium } else if missing.contains(&"HttpOnly") { Severity::Low } else { Severity::Info };
+        let id = format!("headers:cookie:{name}");
+        if !findings.iter().any(|f: &Finding| f.id == id) {
+            findings.push(finding(id, severity, format!("Cookie {name} has no {}", missing.join(", ")), "Secure keeps it off plain HTTP, HttpOnly out of scripts, SameSite out of other sites' requests."));
+        }
+    }
+    if expect_redirect {
+        if let Some((plain, plain_headers)) = responses(http).first() {
+            let location = plain_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.as_str()).unwrap_or("");
+            let redirects = (300..400).contains(plain) && location.starts_with("https://");
+            if !redirects {
+                findings.push(finding("headers:http-redirect", Severity::Medium, "Plain HTTP isn't redirected to HTTPS", format!("http:// answered {plain}{}.", if location.is_empty() { String::new() } else { format!(", to {location}") })));
+            }
+        }
+    }
+    findings.sort_by_key(|f| f.severity);
+    Ok((format!("HTTP {code}; {present} of 5 security headers"), findings))
+}
+
+fn title_case(header: &str) -> String {
+    header.split('-').map(|w| {
+        let mut c = w.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    }).collect::<Vec<_>>().join("-")
+}
+
+// MARK: - DNS and email
+
+/// The DNS script's output: SPF and DMARC (so mail can't be sent as the
+/// domain), CAA, DNSSEC, and a CNAME whose target doesn't resolve.
+pub fn parse_dns(text: &str, apex: &str) -> Result<(String, Vec<Finding>), String> {
+    // A lookup that failed reads as empty, which would say records are missing.
+    if let Some(error) = text.lines().find(|l| l.starts_with(";;") && ["timed out", "communications error", "no servers could be reached"].iter().any(|e| l.contains(e))) {
+        return Err(format!("DNS lookups failed: {}", error.trim_start_matches(';').trim()));
+    }
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(query) = line.strip_prefix("== ") {
+            sections.push((query.trim().to_string(), Vec::new()));
+        } else if let Some(last) = sections.last_mut() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with(';') {
+                last.1.push(line.to_string());
+            }
+        }
+    }
+    let lookup = |kind: &str| sections.iter().find(|(q, _)| q.split_whitespace().next() == Some(kind) && kind != "TXT").map(|(_, l)| l.clone()).unwrap_or_default();
+    let txt = |name: &str| -> Vec<String> {
+        sections
+            .iter()
+            .find(|(q, _)| q == &format!("TXT {name}"))
+            .map(|(_, lines)| lines.iter().map(|l| l.replace("\" \"", "").trim_matches('"').to_string()).collect())
+            .unwrap_or_default()
+    };
+    let mut findings = Vec::new();
+    let mut set = Vec::new();
+    let mut missing = Vec::new();
+
+    let spf: Vec<String> = txt(apex).into_iter().filter(|t| t.to_lowercase().starts_with("v=spf1")).collect();
+    match spf.as_slice() {
+        [] => {
+            missing.push("SPF");
+            findings.push(finding("dns:spf", Severity::Medium, "No SPF record", format!("Receivers can't tell mail really from {apex} from forged mail. A domain that sends no mail can publish v=spf1 -all.")));
+        }
+        [one] => {
+            set.push("SPF");
+            let all = one.split_whitespace().last().unwrap_or("");
+            if all == "+all" || all == "all" {
+                findings.push(finding("dns:spf-open", Severity::High, "SPF lets anyone send as the domain", format!("It ends {all}: {one}")));
+            } else if all == "?all" {
+                findings.push(finding("dns:spf-neutral", Severity::Low, "SPF is neutral (?all)", format!("Mail from elsewhere isn't marked as failing: {one}")));
+            }
+        }
+        _ => findings.push(finding("dns:spf-many", Severity::Medium, "More than one SPF record", format!("Receivers treat that as an error and ignore SPF: {}", spf.join(" | ")))),
+    }
+    let dmarc: Vec<String> = txt(&format!("_dmarc.{apex}")).into_iter().filter(|t| t.to_lowercase().starts_with("v=dmarc1")).collect();
+    match dmarc.first() {
+        None => {
+            missing.push("DMARC");
+            findings.push(finding("dns:dmarc", Severity::Medium, "No DMARC record", format!("Nothing tells receivers what to do with mail that fails SPF or DKIM for {apex}. Start with v=DMARC1; p=quarantine at _dmarc.{apex}.")));
+        }
+        Some(record) => {
+            set.push("DMARC");
+            let policy = record.split(';').find_map(|p| p.trim().strip_prefix("p=")).unwrap_or("").to_lowercase();
+            if policy == "none" {
+                findings.push(finding("dns:dmarc-none", Severity::Low, "DMARC only monitors (p=none)", format!("Forged mail is still delivered: {record}")));
+            }
+        }
+    }
+    if lookup("CAA").is_empty() {
+        missing.push("CAA");
+        findings.push(finding("dns:caa", Severity::Low, "No CAA records", format!("Any certificate authority may issue certificates for {apex}. CAA names the ones you use.")));
+    } else {
+        set.push("CAA");
+    }
+    if lookup("DS").is_empty() {
+        missing.push("DNSSEC");
+        findings.push(finding("dns:dnssec", Severity::Info, "DNSSEC isn't on", format!("{apex} has no DS record, so its answers aren't signed.")));
+    } else {
+        set.push("DNSSEC");
+    }
+    if let Some((query, targets)) = sections.iter().find(|(q, _)| q.starts_with("CNAME ")) {
+        if let Some(target) = targets.last() {
+            let resolves = sections.iter().any(|(q, lines)| (q.starts_with("A ") || q.starts_with("AAAA ")) && !lines.is_empty());
+            if !resolves {
+                let host = query.trim_start_matches("CNAME ");
+                findings.push(finding("dns:dangling-cname", Severity::High, "CNAME points at a name that doesn't resolve", format!("{host} → {target}. If that name can be claimed (a deleted cloud resource or bucket), someone else can serve {host}: a subdomain takeover.")));
+            }
+        }
+    }
+    let mail = if lookup("MX").is_empty() { "no MX" } else { "MX" };
+    let summary = match (set.is_empty(), missing.is_empty()) {
+        (false, true) => format!("{} set; {mail}", set.join(", ")),
+        (true, _) => format!("No {}; {mail}", missing.join(", ")),
+        _ => format!("{} set; no {}; {mail}", set.join(", "), missing.join(", ")),
+    };
+    findings.sort_by_key(|f| f.severity);
+    Ok((summary, findings))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_and_domains() {
+        let t = |a: &str| Target { id: "a".into(), name: "A".into(), address: a.into(), scanners: vec![] };
+        assert_eq!(t("api.ctrl-hub.dev").url(), "https://api.ctrl-hub.dev/");
+        assert_eq!(t("http://x.dev:8080/health?x=$(id)").url(), "http://x.dev:8080/health");
+        assert!(t("x.dev").on_default_port() && !t("x.dev:8443").on_default_port());
+        assert_eq!(apex("api.ctrl-hub.dev").as_deref(), Some("ctrl-hub.dev"));
+        assert_eq!(apex("www.example.co.uk").as_deref(), Some("example.co.uk"));
+        assert_eq!(apex("10.0.0.1"), None);
+    }
+
+    #[test]
+    fn nuclei_matches_become_findings() {
+        let jsonl = r#"{"template-id":"credentials-disclosure","info":{"name":"Credentials Disclosure Check","severity":"medium","description":"Looks for keys.\nMore."},"matcher-name":"","matched-at":"https://c.dev/","extracted-results":["mapTilerApiKey"]}
+{"template-id":"credentials-disclosure","info":{"name":"Credentials Disclosure Check","severity":"medium"},"matched-at":"https://c.dev/"}
+{"template-id":"tech-x","info":{"name":"Old thing","severity":"critical"},"matcher-name":"v1","matched-at":"https://c.dev/x"}"#;
+        let (summary, findings) = parse_nuclei(jsonl).unwrap();
+        assert_eq!(summary, "2 matches");
+        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].title, "Old thing (v1)");
+        assert_eq!(findings[1].detail, "https://c.dev/ · template credentials-disclosure\nFound: mapTilerApiKey\nLooks for keys.");
+        assert_eq!(parse_nuclei("").unwrap().0, "Nothing matched at low severity or above");
+    }
+
+    #[test]
+    fn headers_are_checked_on_the_final_response() {
+        let https = "HTTP/2 301\r\nlocation: https://x.dev/home\r\n\r\nHTTP/2 200\r\nserver: nginx/1.25.3\r\nstrict-transport-security: max-age=300\r\nx-content-type-options: nosniff\r\nx-powered-by: PHP/8.4\r\nset-cookie: sid=abc; Path=/; HttpOnly\r\nset-cookie: ok=1; Secure; HttpOnly; SameSite=Lax\r\n\r\n";
+        let http = "HTTP/1.1 200 OK\r\n\r\n";
+        let (summary, findings) = parse_headers(https, http, "", true).unwrap();
+        assert_eq!(summary, "HTTP 200; 2 of 5 security headers");
+        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        for id in ["headers:hsts-short", "headers:csp", "headers:framing", "headers:referrer", "headers:server-version", "headers:x-powered-by", "headers:cookie:sid", "headers:http-redirect"] {
+            assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+        assert!(!ids.contains(&"headers:cookie:ok"));
+        assert_eq!(findings.iter().find(|f| f.id == "headers:cookie:sid").unwrap().severity, Severity::Medium);
+        let redirected = "HTTP/1.1 301 Moved\r\nLocation: https://x.dev/\r\n\r\n";
+        assert!(!parse_headers(https, redirected, "", true).unwrap().1.iter().any(|f| f.id == "headers:http-redirect"));
+        assert!(parse_headers("", "", "curl: (6) Could not resolve host: x.dev", true).unwrap_err().contains("Could not resolve"));
+    }
+
+    #[test]
+    fn dns_records_are_checked() {
+        let text = "== TXT ctrl-hub.dev\n\"v=spf1 include:_spf.google.com \" \"?all\"\n\"google-site-verification=x\"\n== TXT _dmarc.ctrl-hub.dev\n\"v=DMARC1; p=none; rua=mailto:d@ctrl-hub.dev\"\n== CAA ctrl-hub.dev\n== DS ctrl-hub.dev\n== MX ctrl-hub.dev\n1 smtp.google.com.\n== CNAME api.ctrl-hub.dev\nold-app.herokuapp.com.\n== A old-app.herokuapp.com.\n== AAAA old-app.herokuapp.com.\n";
+        let (summary, findings) = parse_dns(text, "ctrl-hub.dev").unwrap();
+        assert_eq!(summary, "SPF, DMARC set; no CAA, DNSSEC; MX");
+        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["dns:dangling-cname", "dns:spf-neutral", "dns:dmarc-none", "dns:caa", "dns:dnssec"]);
+        let (_, none) = parse_dns("== TXT x.dev\n== TXT _dmarc.x.dev\n== CAA x.dev\n0 issue \"letsencrypt.org\"\n== DS x.dev\n== MX x.dev\n== CNAME x.dev\n", "x.dev").unwrap();
+        let ids: Vec<&str> = none.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["dns:spf", "dns:dmarc", "dns:dnssec"]);
+        assert!(parse_dns("== TXT x.dev\n;; connection timed out; no servers could be reached\n", "x.dev").is_err());
+    }
 
     #[test]
     fn addresses_read_as_hosts_and_ports() {
