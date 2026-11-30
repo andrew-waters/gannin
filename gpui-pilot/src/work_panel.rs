@@ -1500,16 +1500,19 @@ impl WorkPanel {
                                 .flex_row()
                                 .items_start()
                                 .gap_2()
-                                .child(div().flex_none().mt(px(2.)).px_1p5().rounded_full().text_xs().bg(orange.opacity(0.2)).child(q.header.clone()))
+                                .when(!q.header.is_empty(), |d| d.child(div().flex_none().mt(px(2.)).px_1p5().rounded_full().text_xs().bg(orange.opacity(0.2)).child(q.header.clone())))
                                 .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(q.question.clone()))
                                 .when(q.multi, |d| d.child(div().flex_none().mt(px(2.)).text_xs().text_color(theme.secondary).child("Pick any"))),
                         )
+                        // Short options side by side as cards; long ones (Antigravity's
+                        // carry their reasoning in the label) a row each, full width.
                         .child(div().flex().flex_row().flex_wrap().gap_2().children(q.options.iter().enumerate().map(|(oi, (label, desc, recommended))| {
+                            let long = q.options.iter().any(|(label, _, _)| label.chars().count() > 48);
                             let on = self.picked.get(qi).is_some_and(|p| p.contains(&oi));
                             let multi = q.multi;
                             div()
                                 .id(SharedString::from(format!("opt-{qi}-{oi}")))
-                                .w(px(240.))
+                                .map(|d| if long { d.w_full() } else { d.w(px(240.)) })
                                 .p_2()
                                 .rounded_lg()
                                 .cursor_pointer()
@@ -1534,13 +1537,13 @@ impl WorkPanel {
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .items_center()
+                                        .items_start()
                                         .gap_1p5()
-                                        .child(div().text_color(if on { theme.selected } else { theme.secondary }).child(if on { "◉" } else { "○" }))
-                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
-                                        .when(*recommended, |d| d.child(div().text_xs().text_color(theme.selected).child("Recommended"))),
+                                        .child(div().flex_none().text_color(if on { theme.selected } else { theme.secondary }).child(if on { "◉" } else { "○" }))
+                                        .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
+                                        .when(*recommended, |d| d.child(div().flex_none().mt(px(2.)).text_xs().text_color(theme.selected).child("Recommended"))),
                                 )
-                                .child(div().text_sm().text_color(theme.secondary).child(desc.clone()))
+                                .when(!desc.is_empty(), |d| d.child(div().text_sm().text_color(theme.secondary).child(desc.clone())))
                         })))
                 }))
                 .child(
