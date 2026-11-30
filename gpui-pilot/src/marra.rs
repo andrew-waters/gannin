@@ -482,10 +482,11 @@ impl Engine {
         if server.is_none() {
             std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         }
+        let trust = crate::agent::agy_trust_shell(r#""$PWD""#);
         let mut command = match &server {
             Some(server) => {
                 let script = format!(
-                    "cd {folder} || exit 1\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on {name}.' >&2; exit 127; }}\nexec agy acp",
+                    "cd {folder} || exit 1\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on {name}.' >&2; exit 127; }}\n{trust}\nexec agy acp",
                     folder = crate::launch::quote_path(&folder),
                     name = server.name(),
                 );
@@ -494,9 +495,9 @@ impl Engine {
                 command
             }
             None => {
-                let line = "command -v agy >/dev/null 2>&1 || { echo 'Antigravity CLI (agy) is not installed on this Mac.' >&2; exit 127; }; exec agy acp";
+                let line = format!("command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed on this Mac.' >&2; exit 127; }}; {trust}; exec agy acp");
                 let mut command = Command::new(crate::paths::shell());
-                command.args(["-l", "-i", "-c", line]).current_dir(&folder);
+                command.args(["-l", "-i", "-c", &line]).current_dir(&folder);
                 command
             }
         };

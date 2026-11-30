@@ -95,8 +95,9 @@ pub(crate) fn ask_agent_on(
             }
             let quoted: Vec<String> = flags.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
             let body = format!(
-                "command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nagy {} -p=\"$PROMPT\"\n",
-                quoted.join(" ")
+                "command -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) is not installed.' >&2; exit 127; }}\n{trust}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nagy {} -p=\"$PROMPT\"\n",
+                quoted.join(" "),
+                trust = crate::agent::agy_trust_shell(r#""$PWD""#),
             );
             match server {
                 Some(server) => {

@@ -863,10 +863,7 @@ def main():
                 print(json.dumps({{"decision": "deny", "reason": "This session is read-only; edits are disallowed."}}))
                 return
             if name in ("run_command", "execute_command", "Bash") and not is_read_only_command(cmd):
-                if GAP_MINUTES is not None:
-                    print(json.dumps({{"decision": "deny", "reason": "This unattended session is read-only; mutating shell commands are disallowed."}}))
-                else:
-                    print(json.dumps({{"decision": "ask", "reason": "This session is read-only; confirm running non-read-only commands."}}))
+                print(json.dumps({{"decision": "deny", "reason": "This review session is read-only; mutating shell commands are disallowed."}}))
                 return
 
         if GATE and name in ("run_command", "execute_command", "Bash"):
@@ -1048,6 +1045,33 @@ print(json.dumps({{"decision": "allow"}}) if event == "PreToolUse" else "{{}}")
     write_if_changed(&hook_path, &script, true);
 }
 
+/// Shell command ensuring each path argument in `paths_args` (e.g., `"$folder" "$harness"`)
+/// is recorded in `~/.gemini/antigravity-cli/settings.json`'s `trustedWorkspaces`
+/// so `agy` doesn't pause on an interactive workspace-trust prompt in new worktrees.
+pub fn agy_trust_shell(paths_args: &str) -> String {
+    format!(
+        r#"python3 -c 'import fcntl,json,os,sys
+p=os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+os.makedirs(os.path.dirname(p),exist_ok=True)
+lk=open(p+".lock","w")
+fcntl.flock(lk,fcntl.LOCK_EX)
+try: d=json.load(open(p,encoding="utf-8"))
+except Exception: d={{}}
+if not isinstance(d,dict): d={{}}
+tw=d.get("trustedWorkspaces")
+if not isinstance(tw,list): tw=[]
+changed=False
+for a in sys.argv[1:]:
+ for x in (os.path.abspath(a),os.path.realpath(a)):
+  if x and x not in tw: tw.append(x); changed=True
+if changed:
+ d["trustedWorkspaces"]=tw
+ tmp=f"{{p}}.{{os.getpid()}}.tmp"
+ with os.fdopen(os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),"w",encoding="utf-8") as f: json.dump(d,f,indent=2)
+ os.replace(tmp,p)' {paths_args} >/dev/null 2>&1 || true"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,7 +1182,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("transcript_path")).unwrap(), "/tmp/transcript_full.jsonl");
         assert!(dir.join("started").exists());
 
-        // Edit tools are hard-denied in read-only mode.
+        // Edit tools and non-read-only commands are hard-denied so reviews stay self-serve.
         let denied = run(
             "PreToolUse",
             serde_json::json!({
@@ -1167,7 +1191,46 @@ mod tests {
             }),
         );
         assert_eq!(denied["decision"].as_str(), Some("deny"));
+        let denied_cmd = run(
+            "PreToolUse",
+            serde_json::json!({
+                "conversationId": "conv-123",
+                "toolCall": { "name": "run_command", "args": { "CommandLine": "rm -rf foo" } }
+            }),
+        );
+        assert_eq!(denied_cmd["decision"].as_str(), Some("deny"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_trust_shell_adds_paths_preserving_settings() {
+        let base = std::env::temp_dir().join(format!("gannin-agy-trust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_dir = base.join(".gemini/antigravity-cli");
+        let work = base.join("harness/.worktrees/review-1");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let settings_path = cfg_dir.join("settings.json");
+        std::fs::write(&settings_path, r#"{"colorScheme":"dark","trustedWorkspaces":["/Users/existing"]}"#).unwrap();
+
+        let cmd = agy_trust_shell(r#""$WORK" "$HARNESS""#);
+        let status = std::process::Command::new("bash")
+            .args(["-c", &cmd])
+            .env("HOME", &base)
+            .env("WORK", &work)
+            .env("HARNESS", base.join("harness"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(saved["colorScheme"].as_str(), Some("dark"));
+        let tw: Vec<&str> = saved["trustedWorkspaces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(tw.contains(&"/Users/existing"));
+        let canon_work = std::fs::canonicalize(&work).unwrap();
+        assert!(tw.iter().any(|p| p == &work.to_string_lossy() || p == &canon_work.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -351,17 +351,20 @@ impl ReviewPanel {
     }
 
     fn session(launch: Launch, terminal: Entity<Terminal>, view: AnyView, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let claude_id = launch.claude_id();
+        let launch_poll = launch.clone();
         let state_file = launch.dir().join("state");
         let sensitive = launch.subject.as_ref().map(|s| crate::risk::sensitive_paths(&launch.harness_path, &s.repo)).unwrap_or_default();
         // The transcript is read again every few seconds, off the main
         // thread, until a result is there and whenever it may have changed.
         let poll = cx.spawn(async move |this, cx| loop {
-            let id = claude_id.clone();
+            let launch_tick = launch_poll.clone();
             let file = state_file.clone();
             let (result, activity, state) = cx
                 .background_executor()
-                .spawn(async move { (review::read_result(&id), review::activity(&id), std::fs::read_to_string(&file).ok()) })
+                .spawn(async move {
+                    let id = launch_tick.live_transcript_id();
+                    (review::read_result(&id), review::activity(&id), std::fs::read_to_string(&file).ok())
+                })
                 .await;
             if this
                 .update(cx, |this, cx| {

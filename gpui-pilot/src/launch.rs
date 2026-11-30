@@ -114,6 +114,13 @@ impl Launch {
         }
     }
 
+    /// Transcript lookup key for live UI panels, resolved dynamically so a
+    /// panel never stays pinned to a stale or missing `agent_id`.
+    pub fn live_transcript_id(&self) -> String {
+        let id = self.claude_id();
+        if crate::agent::transcript_path(&id).is_some() { id } else { self.id.clone() }
+    }
+
     /// The session's own folder. `~/.gannin/sessions/<id>` indexes them:
     /// a link to the folder in the harness, or the folder itself when the
     /// harness wasn't there to hold it. Never changes once it's made, as
@@ -234,9 +241,10 @@ impl Launch {
         if self.provider == crate::agent::Provider::Agy {
             return self.agy_start_script(prompt, disallow_edits);
         }
-        // Unattended: auto mode (never a laxer one), and it can't merge.
+        // Reviews are always self-serve without prompts; unattended sessions
+        // also run in auto mode and cannot merge.
         let disallowed = match (disallow_edits, self.unattended.is_some()) {
-            (true, false) => " --disallowedTools 'Edit,MultiEdit,Write,NotebookEdit'".to_string(),
+            (true, false) => " --permission-mode auto --disallowedTools 'Edit,MultiEdit,Write,NotebookEdit'".to_string(),
             (true, true) => " --permission-mode auto --disallowedTools 'Edit,MultiEdit,Write,NotebookEdit,Bash(gh pr merge:*)'".to_string(),
             (false, true) => " --permission-mode auto --disallowedTools 'Bash(gh pr merge:*)'".to_string(),
             (false, false) => String::new(),
@@ -325,7 +333,7 @@ exec "${{SHELL:-bash}}" -l
 
     fn agy_start_script(&self, prompt: &str, disallow_edits: bool) -> String {
         let mode_flag = match (disallow_edits, self.unattended.is_some()) {
-            (true, _) => " --mode plan",
+            (true, _) => " --mode plan --dangerously-skip-permissions",
             (false, true) => " --mode auto",
             (false, false) => "",
         };
@@ -404,6 +412,7 @@ if [ -e "$session/preparing" ]; then
 fi
 cd "$folder" || fail "The session folder isn't there."
 command -v agy >/dev/null 2>&1 || fail "agy isn't on your PATH. Install Antigravity CLI, then Resume the session."
+{trust_cmd}
 if [ -e "$session/agent_id" ] && [ -s "$session/agent_id" ]; then
   agy --resume "$(cat "$session/agent_id")"{mode_flag}{model_flag} --add-dir "$harness"
 else
@@ -417,6 +426,7 @@ exec "${{SHELL:-bash}}" -l
             harness = quote_path(&self.harness_path),
             harness_repo = quote(&self.harness_repo),
             branch = quote(&format!(".worktrees/{}", self.branch)),
+            trust_cmd = crate::agent::agy_trust_shell(r#""$folder" "$harness""#),
             model_flag = self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(|m| format!(" --model {}", quote(m))).unwrap_or_default(),
             prompt = quote(&agy_prompt),
         )
@@ -856,9 +866,25 @@ mod tests {
         launch.model = Some("gemini-4-hydrogen-high".into());
         let agy_script = launch.start_script("hi", false);
         assert!(agy_script.contains("--model 'gemini-4-hydrogen-high'"));
+        assert!(agy_script.contains("trustedWorkspaces"));
 
         launch.model = None;
         let default_script = launch.start_script("hi", false);
         assert!(!default_script.contains("--model"));
+    }
+
+    #[test]
+    fn review_scripts_pass_self_serve_flags() {
+        let mut claude = Launch::new(Flow::Review, "Review".into(), "org", "org/harness", "review-1".into(), None);
+        claude.provider = crate::agent::Provider::Claude;
+        let claude_script = claude.start_script("review", true);
+        assert!(claude_script.contains("--permission-mode auto"));
+        assert!(claude_script.contains("--disallowedTools"));
+
+        let mut agy = Launch::new(Flow::Review, "Review".into(), "org", "org/harness", "review-1".into(), None);
+        agy.provider = crate::agent::Provider::Agy;
+        let agy_script = agy.start_script("review", true);
+        assert!(agy_script.contains("--mode plan --dangerously-skip-permissions"));
+        assert!(agy_script.contains("trustedWorkspaces"));
     }
 }

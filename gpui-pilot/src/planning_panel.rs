@@ -232,7 +232,7 @@ impl PlanningPanel {
         });
         let dir = launch.dir();
         let folder = launch.local_folder();
-        let claude_id = launch.claude_id();
+        let launch_said = launch.clone();
         let resumed_from = {
             let file = dir.join("resumed-from");
             let before = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -264,7 +264,7 @@ impl PlanningPanel {
             claude: None,
             awaiting: None,
             resumed_from,
-            _said: watch_said(claude_id, cx),
+            _said: watch_said(launch_said, cx),
             _poll: poll,
             _diagrams: watch_diagrams(cx),
             enlarged: None,
@@ -1741,14 +1741,15 @@ impl Render for PlanningPanel {
 
 /// Keeps `last_said` to Claude's last words in its transcript, read again
 /// only when the transcript's changed.
-fn watch_said(claude_id: String, cx: &mut Context<PlanningPanel>) -> Task<()> {
+fn watch_said(launch: Launch, cx: &mut Context<PlanningPanel>) -> Task<()> {
     cx.spawn(async move |this, cx| {
         let mut seen: Option<std::time::SystemTime> = None;
         loop {
-            let (id, before) = (claude_id.clone(), seen);
+            let (launch_tick, before) = (launch.clone(), seen);
             let (modified, said) = cx
                 .background_executor()
                 .spawn(async move {
+                    let id = launch_tick.live_transcript_id();
                     let modified = crate::review::transcript_path(&id).and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
                     if modified.is_none() || modified == before {
                         return (modified, None);

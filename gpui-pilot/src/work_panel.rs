@@ -403,7 +403,7 @@ impl WorkPanel {
             workflow: None,
         };
         let mut panel = Self::new(data, Some(view), window, cx);
-        let (folder, claude_id, dir) = (launch.folder(), launch.claude_id(), launch.dir());
+        let (folder, dir, launch_poll) = (launch.folder(), launch.dir(), launch.clone());
         panel.flow = crate::work_flow::read_workflow(&launch.dir());
         // New feedback goes to claude unless it's been turned off for this
         // session; an unattended one always has it.
@@ -420,8 +420,14 @@ impl WorkPanel {
         panel._poll = Some(cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
             loop {
-                let (folder, id) = (folder.clone(), claude_id.clone());
-                let local = cx.background_executor().spawn(async move { (crate::work_live::worktrees(&folder), crate::work_live::transcript(&id)) }).await;
+                let (folder, launch_tick) = (folder.clone(), launch_poll.clone());
+                let local = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let id = launch_tick.live_transcript_id();
+                        (crate::work_live::worktrees(&folder), crate::work_live::transcript(&id))
+                    })
+                    .await;
                 let Ok((urls, asked)) = this.update(cx, |this, _| (this.live.as_ref().map(|l| l.launch.pull_requests()).unwrap_or_default(), this.pr_refreshing)) else { return };
                 // Asked for now: read them, and the next is a minute after.
                 if asked {

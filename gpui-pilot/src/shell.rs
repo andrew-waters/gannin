@@ -494,6 +494,8 @@ pub struct StackRun {
 pub struct Workspace {
     focus: FocusHandle,
     switcher_focus: FocusHandle,
+    agent_picker: Option<usize>,
+    agent_picker_focus: FocusHandle,
     /// A tab being renamed (by its id), in Zed's single-line editor.
     renaming: Option<(u64, Entity<editor::Editor>)>,
     _rename_subscription: Option<Subscription>,
@@ -995,6 +997,8 @@ impl Workspace {
         Self {
             focus,
             switcher_focus: cx.focus_handle(),
+            agent_picker: None,
+            agent_picker_focus: cx.focus_handle(),
             renaming: None,
             _rename_subscription: None,
             orgs,
@@ -1403,6 +1407,130 @@ impl Workspace {
             }
             _ => window.focus(&self.focus, cx),
         }
+    }
+
+    fn open_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_menu_open = false;
+        self.account_open = false;
+        self.switcher = None;
+        let default = crate::agent::default_provider();
+        let idx = crate::agent::Provider::ALL.iter().position(|&p| p == default).unwrap_or(0);
+        self.agent_picker = Some(idx);
+        window.focus(&self.agent_picker_focus, cx);
+        cx.notify();
+    }
+
+    fn close_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_picker = None;
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    fn pick_agent(&mut self, provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_picker = None;
+        self.new_session(Kind::from_provider(provider), window, cx);
+        cx.notify();
+    }
+
+    fn agent_picker_sheet(&self, selected: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let providers = crate::agent::Provider::ALL;
+        let default = crate::agent::default_provider();
+        let place = self.folder.as_ref().map(|f| f.location.name()).unwrap_or_else(|| "Pick folder after choosing".into());
+        div()
+            .id("agent-picker")
+            .track_focus(&self.agent_picker_focus)
+            .w(px(340.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded_xl()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let count = crate::agent::Provider::ALL.len();
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close_agent_picker(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" | "left" => {
+                        if let Some(i) = this.agent_picker.as_mut() {
+                            *i = if *i == 0 { count - 1 } else { *i - 1 };
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "down" | "right" | "tab" => {
+                        if let Some(i) = this.agent_picker.as_mut() {
+                            *i = (*i + 1) % count;
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" | "space" => {
+                        if let Some(i) = this.agent_picker {
+                            if let Some(&provider) = crate::agent::Provider::ALL.get(i) {
+                                this.pick_agent(provider, window, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    "1" | "c" => {
+                        this.pick_agent(crate::agent::Provider::Claude, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "2" | "a" => {
+                        this.pick_agent(crate::agent::Provider::Agy, window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Open New Tab"))
+                    .child(div().text_xs().text_color(theme.secondary).child(place)),
+            )
+            .child(div().flex().flex_col().gap_1p5().children(providers.into_iter().enumerate().map(|(i, provider)| {
+                let active = i == selected;
+                let is_default = provider == default;
+                div()
+                    .id(SharedString::from(format!("agent-pick-{}", provider.key())))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active { theme.selected } else { theme.border })
+                    .when(active, |d| d.bg(theme.selected.opacity(0.14)))
+                    .hover(|s| s.bg(theme.row_selected))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_agent(provider, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(16.)).text_xs().text_color(theme.tertiary).child(format!("{}", i + 1)))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(if active { theme.selected } else { theme.fg }).child(provider.label()))
+                            .when(is_default, |d| d.child(div().text_xs().text_color(theme.secondary).child("Default"))),
+                    )
+                    .when(active, |d| d.child(div().text_xs().text_color(theme.secondary).child("⏎")))
+            })))
+            .child(div().text_xs().text_color(theme.tertiary).child("↑/↓ choose · ⏎ open · Esc cancel"))
     }
 
     /// Opens the session in a tab of its own, in the window's folder: on
@@ -6145,8 +6273,8 @@ impl Workspace {
                                 .border_color(theme.border)
                                 .rounded_lg()
                                 .shadow_lg()
-                                .child(item("new-menu-claude", "New Claude Code", (crate::agent::default_provider() == crate::agent::Provider::Claude).then_some("⌘T"), |this, window, cx| this.new_session(Kind::Claude, window, cx)))
-                                .child(item("new-menu-agy", "New Antigravity", (crate::agent::default_provider() == crate::agent::Provider::Agy).then_some("⌘T"), |this, window, cx| this.new_session(Kind::Agy, window, cx)))
+                                .child(item("new-menu-claude", "New Claude Code", None, |this, window, cx| this.new_session(Kind::Claude, window, cx)))
+                                .child(item("new-menu-agy", "New Antigravity", None, |this, window, cx| this.new_session(Kind::Agy, window, cx)))
                                 .child(item("new-menu-terminal", "New Terminal", Some("⌃`"), |this, window, cx| this.new_session(Kind::Shell, window, cx)))
                                 .child(div().my_1().h(px(1.)).bg(theme.border))
                                 .child(item("new-menu-ask", "New Ask", None, |this, window, cx| this.open_form(crate::launch::Flow::Ask, None, window, cx)))
@@ -8058,8 +8186,11 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewAgentSession, window, cx| {
-                let kind = Kind::from_provider(crate::agent::default_provider());
-                this.new_session(kind, window, cx);
+                if this.agent_picker.is_some() {
+                    this.close_agent_picker(window, cx);
+                } else {
+                    this.open_agent_picker(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NewClaudeSession, window, cx| this.new_session(Kind::Claude, window, cx)))
             .on_action(cx.listener(|this, _: &NewAgySession, window, cx| this.new_session(Kind::Agy, window, cx)))
@@ -8092,9 +8223,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
             // Escape closes the top drawer; the switcher takes it first when open.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.sign_in.is_some() {
                     this.cancel_sign_in(cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.agent_picker.is_some() {
+                    this.close_agent_picker(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.account_open || this.new_menu_open) {
                     this.account_open = false;
@@ -8222,6 +8356,29 @@ impl Render for Workspace {
                         .justify_center()
                         .pt(px(90.))
                         .child(form),
+                )
+            })
+            .when_some(self.agent_picker, |d, selected| {
+                d.child(
+                    div()
+                        .id("agent-picker-scrim")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .bg(gpui::black().opacity(0.35))
+                        .flex()
+                        .justify_center()
+                        .pt(px(110.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.close_agent_picker(window, cx);
+                            }),
+                        )
+                        .child(self.agent_picker_sheet(selected, &theme, cx)),
                 )
             })
     }

@@ -239,8 +239,9 @@ fn run_agent(
                 String::new()
             };
             format!(
-                "set -e\ncd '{}'\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) isn'\"'\"'t installed on this Mac.' >&2; exit 127; }}\nPROMPT=$(cat .gannin-prompt)\nagy --output-format stream-json --mode plan{resume_flag} -p=\"$PROMPT\"\n",
+                "set -e\ncd '{}'\ncommand -v agy >/dev/null 2>&1 || {{ echo 'Antigravity CLI (agy) isn'\"'\"'t installed on this Mac.' >&2; exit 127; }}\n{trust}\nPROMPT=$(cat .gannin-prompt)\nagy --output-format stream-json --mode plan{resume_flag} -p=\"$PROMPT\"\n",
                 folder.display(),
+                trust = crate::agent::agy_trust_shell(r#""$PWD""#),
             )
         }
     };

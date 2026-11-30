@@ -156,11 +156,13 @@ impl gpui::EventEmitter<crate::harness::OpenDoc> for SessionPage {}
 fn plain_agent(kind: Kind, claude_id: Option<&str>) -> String {
     if kind == Kind::Agy {
         crate::agent::ensure_plain_agy_hook();
-        let Some(id) = claude_id else { return "agy".into() };
+        let trust = crate::agent::agy_trust_shell(r#""$PWD""#);
+        let Some(id) = claude_id else { return format!("{trust}; exec agy") };
         let id_q = crate::launch::quote(id);
         let file = format!("\"$HOME/.gannin/plain/{id}\"");
         return format!(
             "export GANNIN_PLAIN_KEY={id_q}; \
+             {trust}; \
              cur=$(cat {file} 2>/dev/null | tr -d '[:space:]'); \
              if [ -n \"$cur\" ]; then agy --resume \"$cur\"; else agy; fi; \
              mkdir -p \"$HOME/.gannin/plain\" && printf exited > \"$HOME/.gannin/plain/{id}.state\"; \
