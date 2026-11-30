@@ -63,10 +63,13 @@ struct LocalReviewTests {
         #expect(LocalReview.assess(results, steps: steps, round: 3).isClear)
     }
 
-    @Test func aReviewerSittingOutKeepsItsStepsHoldsAll() {
-        #expect(LocalReview.sittingOut(reviewStep(rounds: 1, holds: "all"), label: "Sec", provider: "Claude Code").holdsAll)
-        #expect(!LocalReview.sittingOut(reviewStep(rounds: 1, holds: "blocker-major"), label: "Sec", provider: "Claude Code").holdsAll)
-        #expect(!LocalReview.sittingOut(reviewStep(rounds: 1), label: "Sec", provider: "Claude Code").holdsAll)
+    @Test func aReviewerSittingOutIsADoneResultWithNothingToHold() {
+        let result = LocalReview.sittingOut(reviewStep(rounds: 1), label: "Sec", provider: "Claude Code")
+        #expect(result.kind == .reviewer && result.status == .done && result.findings.isEmpty)
+        #expect(result.label == "Sec" && result.provider == "Claude Code")
+        // With no findings it can't hold the push, whatever its step says.
+        let all = LocalReview.sittingOut(reviewStep(rounds: 1, holds: "all"), label: "Sec", provider: "Claude Code")
+        #expect(LocalReview.assess([all], steps: [reviewStep(rounds: 1, holds: "all")], round: 2).isClear)
     }
 
     @Test func aReviewerSitsOutOnceItsRoundsAreDone() {
@@ -125,6 +128,48 @@ struct LocalReviewTests {
         #expect(!LocalReview.holds(finding("a", 1, "nit", "x"), holdsAll: false))
         #expect(!LocalReview.holds(finding("a", 1, nil, "x"), holdsAll: false))
         #expect(LocalReview.holds(finding("a", 1, "nit", "x"), holdsAll: true))
+    }
+
+    @Test func aCommentQuotingAFencedSnippetDoesntCutTheListShort() throws {
+        let reply = "Looks wrong.\n```json\n[{\"path\": \"a.swift\", \"line\": 3, \"severity\": \"major\", \"comment\": \"Use ```swift\\nlet x = 1``` here\"}, {\"comment\": \"Second\"}]\n```"
+        let found = try #require(LocalReview.findings(in: reply, reviewer: "Sec"))
+        try #require(found.count == 2)
+        #expect(found[0].comment.contains("```swift") && found[0].severity == "major")
+        #expect(found[1].comment == "Second")
+    }
+
+    @Test func aListWhoseFenceClosesOnTheSameLineIsStillRead() throws {
+        let found = try #require(LocalReview.findings(in: "Done. ```json [{\"comment\": \"x\"}] ```", reviewer: "Sec"))
+        #expect(found.map(\.comment) == ["x"])
+    }
+
+    @Test func aLineIsKeptOnlyIfItIsAWholeNumber() throws {
+        let reply = "```json\n[{\"comment\": \"a\", \"line\": 12}, {\"comment\": \"b\", \"line\": true}, {\"comment\": \"c\", \"line\": 3.7}, {\"comment\": \"d\", \"line\": 3.0}, {\"comment\": \"e\", \"line\": null}]\n```"
+        let found = try #require(LocalReview.findings(in: reply, reviewer: "Sec"))
+        #expect(found.map(\.line) == [12, nil, nil, 3, nil])
+    }
+
+    @Test func aSeverityTheReviewersWereNotAskedForHoldsUnlessItIsKnownToBeMinor() {
+        for severity in ["critical", "high", "error", "severe", "blocker", "major", "Major", " BLOCKER\n"] {
+            #expect(LocalReview.holds(finding("a", 1, severity, "x"), holdsAll: false), "\(severity)")
+        }
+        for severity in ["minor", "nit", "low", "info", "suggestion", "style", "Minor", "", "  ", nil] {
+            #expect(!LocalReview.holds(finding("a", 1, severity, "x"), holdsAll: false), "\(severity ?? "nil")")
+        }
+    }
+
+    @Test func aSavedResultWithMissingOrUnknownFieldsStillDecodes() throws {
+        let result = LocalReview.StepResult(
+            stepID: "r", label: "Sec", kind: .reviewer, provider: "Claude Code", status: .holding, summary: "1 finding.",
+            findings: [finding("a.swift", 3, "major", "Off by one")], holdsAll: true
+        )
+        #expect(try JSONDecoder().decode(LocalReview.StepResult.self, from: JSONEncoder().encode(result)) == result)
+        let sparse = #"{"stepID": "t", "label": "npm test", "kind": "command", "status": "future-status"}"#
+        let read = try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(sparse.utf8))
+        #expect(read.kind == .command && read.status == .done && read.findings.isEmpty && !read.holdsAll && read.summary.isEmpty)
+        let unknownKind = #"{"stepID": "t", "label": "x", "kind": "something-new", "status": "failed", "findings": "not a list"}"#
+        let other = try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(unknownKind.utf8))
+        #expect(other.kind == .reviewer && other.status == .failed && other.findings.isEmpty)
     }
 
     @Test func aSeverityIsReadWhateverItsCase() {
@@ -231,10 +276,43 @@ struct LocalReviewTests {
 
     @Test func aHoldAllReviewersMinorsAreSentAsWhatHoldsNotAsSuggestions() {
         let results = [reviewer("r", [finding("a.swift", 3, "minor", "Rename")], holdsAll: true)]
-        let verdict = LocalReview.assess(results, steps: [reviewStep(rounds: 2, holds: "all")], round: 1)
+        // `assess` reads `holdsAll` from the result, not from the step.
+        let verdict = LocalReview.assess(results, steps: [reviewStep(rounds: 2)], round: 1)
         let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: verdict)
         #expect(message.contains("Findings that hold the push (fix them or say why not, commit, then push again):\n- [minor] a.swift:3: Rename (Sec)"))
         #expect(!message.contains("Suggestions"))
+    }
+
+    @Test func aHoldAllReviewersFindingsSentForTheLastTimeDontSayTheyHold() {
+        let results = [reviewer("r", [finding("a.swift", 3, "minor", "Rename")], holdsAll: true)]
+        let verdict = LocalReview.assess(results, steps: [reviewStep(rounds: 1)], round: 1)
+        #expect(verdict.isClear)
+        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: verdict)
+        #expect(message.contains("Findings from its last round (its rounds are done, so these no longer hold the push; still deal with them):\n- [minor] a.swift:3: Rename (Sec)"))
+        #expect(!message.contains("Findings that hold the push"))
+    }
+
+    @Test func aFailedCommandAloneHoldingTheGateDoesntMarkAReviewerThatWontLookAgain() {
+        let results = [command("npm test", passed: false), reviewer("r", [finding("a.swift", 3, "major", "Off by one")])]
+        let verdict = LocalReview.assess(results, steps: [reviewStep(rounds: 1)], round: 1)
+        #expect(!verdict.isClear)
+        #expect(verdict.results.map(\.status) == [.failed, .done])
+        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: verdict)
+        #expect(message.contains("Blockers and majors from its last round (its rounds are done, so these no longer hold the push; still deal with them):"))
+        // With a round left the reviewer is marked, and told to fix it.
+        let again = LocalReview.assess(results, steps: [reviewStep(rounds: 2)], round: 1)
+        #expect(again.results.map(\.status) == [.failed, .holding])
+        #expect(LocalReview.message(round: 1, sha: "abcdef123456", verdict: again).contains("Blockers and majors (fix them or say why not, commit, then push again):"))
+    }
+
+    @Test func aReviewerWithOnlyMinorsStaysDoneWhileAnotherHoldsTheGate() {
+        let results = [
+            reviewer("a", [finding("a.swift", 3, "major", "Off by one")]),
+            reviewer("b", [finding("b.swift", nil, "minor", "Rename")]),
+        ]
+        let verdict = LocalReview.assess(results, steps: [reviewStep("a", rounds: 2), reviewStep("b", rounds: 2)], round: 1)
+        #expect(!verdict.isClear)
+        #expect(verdict.results.map(\.status) == [.holding, .done])
     }
 
     @Test func aReviewerThatDidntAnswerIsSaidSoEvenWhenTheGateIsClear() {

@@ -12,9 +12,12 @@ import Foundation
 /// This is the logic alone, with no process or hook in it, so it can be
 /// tested: the round's steps are run elsewhere and handed back as results.
 nonisolated enum LocalReview {
-    /// The severities that hold a push unless a reviewer's step says every
-    /// finding does (`AgentStep.holds` of `all`).
-    static let blockingSeverities: Set<String> = ["blocker", "major"]
+    /// The severities that don't hold a push, unless a reviewer's step says
+    /// every finding does (`AgentStep.holds` of `all`). Any other severity
+    /// holds it: the reviewers are asked for `blocker`, `major`, `minor` or
+    /// `nit`, and a finding rated in a word that isn't one of those (`critical`,
+    /// say) is not to be quietly treated as a suggestion.
+    static let nonBlockingSeverities: Set<String> = ["minor", "nit", "nitpick", "low", "info", "suggestion", "style"]
 
     /// A step's outcome in one round.
     struct StepResult: Codable, Hashable, Sendable {
@@ -46,6 +49,10 @@ nonisolated enum LocalReview {
         /// Every finding of this reviewer's holds the push, not only
         /// blockers and majors.
         var holdsAll = false
+
+        private enum CodingKeys: String, CodingKey {
+            case stepID, label, kind, provider, status, summary, findings, holdsAll
+        }
     }
 
     /// A round's results as the gate reads them.
@@ -68,6 +75,10 @@ nonisolated enum LocalReview {
     /// defaults to one, which is right for a review workflow's passes over a
     /// diff but would leave a local reviewer unable to hold the push at all:
     /// a reviewer holds only while it has a round left after the current one.
+    /// A step that sets `rounds` to 1 gets one round, so its reviewer sends
+    /// its findings but never holds the push; an editor that offers `rounds`
+    /// for a local step must save the 1 and not leave it unset, which means
+    /// three.
     static let defaultRounds = 3
 
     /// How many rounds a reviewer step gets: its `rounds` (at least one, at
@@ -98,17 +109,23 @@ nonisolated enum LocalReview {
     /// (the last one), each credited to `reviewer`; nil when the reply has no
     /// list, so "found nothing" (`[]`) isn't taken for "didn't answer". A
     /// finding with no comment is left out, a missing severity is "minor",
-    /// and a missing path is empty.
+    /// a missing path is empty, and a line is kept only if it is a whole
+    /// number.
+    ///
+    /// The list ends at the first closing fence that starts a line, so a
+    /// comment quoting a fenced snippet (three backticks inside a JSON string,
+    /// which can't hold a real newline) doesn't cut it short. A reply that
+    /// closes the fence on the same line as the list is read too.
     static func findings(in reply: String, reviewer: String) -> [SessionTranscript.Finding]? {
         guard let start = reply.range(of: "```json", options: .backwards) else { return nil }
         let rest = reply[start.upperBound...]
-        guard let end = rest.range(of: "```"),
+        guard let end = rest.range(of: "\n```") ?? rest.range(of: "```", options: .backwards),
               let list = (try? JSONSerialization.jsonObject(with: Data(rest[..<end.lowerBound].utf8))) as? [Any] else { return nil }
         return list.compactMap { item in
             guard let object = item as? [String: Any], let comment = object["comment"] as? String else { return nil }
             return SessionTranscript.Finding(
                 path: object["path"] as? String ?? "",
-                line: (object["line"] as? NSNumber)?.intValue,
+                line: lineNumber(object["line"]),
                 comment: comment,
                 severity: (object["severity"] as? String ?? "minor").lowercased(),
                 reviewer: reviewer
@@ -116,28 +133,49 @@ nonisolated enum LocalReview {
         }
     }
 
-    /// Whether a finding holds the push: a blocker or a major, or any when
-    /// the reviewer's step holds on every finding. A severity is read
-    /// whatever its case, as findings don't all come through
-    /// `findings(in:reviewer:)`, which lowercases it.
+    /// A JSON number that is a whole number, not a boolean (which Foundation
+    /// also reads as a number) or a fraction.
+    private static func lineNumber(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID(),
+              number.doubleValue == number.doubleValue.rounded() else { return nil }
+        return number.intValue
+    }
+
+    /// A finding's severity as written, read whatever its case and the
+    /// whitespace around it; nil or empty is "minor". Findings don't all come
+    /// through `findings(in:reviewer:)`, which lowercases it.
+    static func severity(of finding: SessionTranscript.Finding) -> String {
+        let written = (finding.severity ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return written.isEmpty ? "minor" : written
+    }
+
+    /// Whether a finding holds the push: any severity but a non-blocking one
+    /// (`nonBlockingSeverities`), or any finding at all when the reviewer's
+    /// step holds on every finding.
     static func holds(_ finding: SessionTranscript.Finding, holdsAll: Bool) -> Bool {
-        holdsAll || blockingSeverities.contains((finding.severity ?? "minor").trimmingCharacters(in: .whitespaces).lowercased())
+        holdsAll || !nonBlockingSeverities.contains(severity(of: finding))
     }
 
     // MARK: A round
 
     /// Decides a round from its results. The gate is clear when every command
     /// passed and either nothing that holds the push is open or no reviewer
-    /// has a round left after this one: a reviewer out of rounds can't be
-    /// asked to look again, so its findings stop holding the push. Junie
-    /// counts as a reviewer here, as Gannin runs it.
+    /// has a round left after this one (`roundsLeft` asks it of every step,
+    /// not each reviewer): a reviewer out of rounds can't be asked to look
+    /// again, so its findings stop holding the push. Junie counts as a
+    /// reviewer here, as Gannin runs it.
+    ///
+    /// A reviewer is marked `holding` only while its findings are what holds
+    /// the push, which they are only while a round is left. When a failed
+    /// command alone holds it, the findings are still sent, but a reviewer
+    /// that won't look again isn't marked as holding.
     static func assess(_ results: [StepResult], steps: [AgentStep], round: Int) -> Verdict {
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
         let anyHolding = results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
         let roundsLeft = steps.contains { !$0.isCommand && round < rounds(of: $0) }
         let isClear = commandsPass && (!anyHolding || !roundsLeft)
         var results = results
-        if !isClear {
+        if !isClear && roundsLeft {
             for index in results.indices where results[index].kind == .reviewer
                 && results[index].findings.contains(where: { holds($0, holdsAll: results[index].holdsAll) }) {
                 results[index].status = .holding
@@ -194,10 +232,10 @@ nonisolated enum LocalReview {
         let suggestions = findings.filter { !$0.holds }.map { line($0.finding) }
         if !holding.isEmpty {
             let everyFinding = verdict.results.contains { $0.holdsAll && !$0.findings.isEmpty }
-            let what = everyFinding ? "Findings that hold the push" : "Blockers and majors"
-            let heading = verdict.isClear
-                ? "\(what) from its last round (its rounds are done, so these no longer hold the push; still deal with them)"
-                : "\(what) (fix them or say why not, commit, then push again)"
+            // Held by a reviewer that will look again, or sent for the last time.
+            let heading = verdict.results.contains { $0.status == .holding }
+                ? "\(everyFinding ? "Findings that hold the push" : "Blockers and majors") (fix them or say why not, commit, then push again)"
+                : "\(everyFinding ? "Findings" : "Blockers and majors") from its last round (its rounds are done, so these no longer hold the push; still deal with them)"
             out += "\n\n\(heading):\n" + holding.joined(separator: "\n")
         }
         if !suggestions.isEmpty {
@@ -214,5 +252,23 @@ nonisolated enum LocalReview {
     private static func line(_ finding: SessionTranscript.Finding) -> String {
         let by = finding.reviewer.map { " (\($0))" } ?? ""
         return "- [\(finding.severity ?? "minor")] \(place(finding)): \(finding.comment)\(by)"
+    }
+}
+
+extension LocalReview.StepResult {
+    /// A result is saved with its session, so a field a build leaves out, or a
+    /// kind or status this build doesn't know, is read as its default (a
+    /// reviewer's result that is done, with no findings) and does not lose the
+    /// whole saved check, which decoding it strictly would.
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        stepID = try container.decode(String.self, forKey: .stepID)
+        label = try container.decode(String.self, forKey: .label)
+        kind = (try? container.decode(Kind.self, forKey: .kind)) ?? .reviewer
+        provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        status = (try? container.decode(Status.self, forKey: .status)) ?? .done
+        summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        findings = (try? container.decodeIfPresent([SessionTranscript.Finding].self, forKey: .findings)) ?? []
+        holdsAll = try container.decodeIfPresent(Bool.self, forKey: .holdsAll) ?? false
     }
 }
