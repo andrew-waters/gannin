@@ -424,9 +424,11 @@ enum SessionBrief {
         }
 
         lines += goalsSection(goals)
+        lines += localReviewSection(session, harness: harness)
 
         var working = ["## Working here", ""]
         // The PR step repeats the review request above so it isn't skipped. A draft is fine before the review.
+        // A session whose workflow has reviewers check the work before it's pushed has no separate pair review.
         let reviewFirst = session.canPairReview && !session.gateReplacesPairReview ? " Before opening it as ready for review, and before CI is run on it, run `\(session.readyForReviewScript) \"<what changed and where to look>\"` and wait for its outcome (opening it as a draft first is fine)." : ""
         if session.isInHarness, let harnessPath = session.harnessPath, let harnessRepo = session.harnessRepo {
             let folder = ".worktrees/\(session.branch)"
@@ -522,6 +524,64 @@ enum SessionBrief {
             "The project's goals, from its scorecard in Gannin. The team watches these numbers, so keep them in mind as you work. They're guidance, not rules: when the issue is better served by setting one aside (a change that can't be made smaller, say), do, and say which goal and why in the pull request's description, under Why. Don't set one aside without saying so.",
             "",
         ] + goals + [""]
+    }
+
+    /// What the session is told about the checks on its work before a push
+    /// (`LocalReview`): the commands that must pass, run as written, and who
+    /// reviews. Nothing for a session whose pushes aren't gated. A personal
+    /// specialist is "a reviewer", as the brief is kept in the harness. A
+    /// reviewer holds the push only while it has a round left after the
+    /// current one, so one with a single round, or a provider Gannin doesn't
+    /// know, is not said to hold it.
+    static func localReviewSection(_ session: CodeSession, harness: HarnessIndex?) -> [String] {
+        guard session.gatesPushes else { return [] }
+        let steps = session.localReviewSteps
+        let commands = steps.filter(\.isCommand).compactMap(\.command).map { "- `\($0)`" }
+        let specialists = harness?.specialists ?? [:]
+        let reviewing = steps.filter { !$0.isCommand }
+        let reviewers = reviewing.map { step in
+            "- " + (step.namesPersonalSpecialist ? "A reviewer" : LocalReviewRunner.participant(for: step, specialists: specialists).label)
+        }
+        // What holds the push: a failing command, and a reviewer's blockers and
+        // majors, or all its findings when it is set to hold on every one.
+        let holding = reviewing.filter {
+            LocalReview.rounds(of: $0) > 1 && LocalReviewRunner.participant(for: $0, specialists: specialists).unknownProvider == nil
+        }
+        let holdsAll = holding.filter { $0.holds == "all" }
+        let failing = commands.isEmpty ? "" : "A failing command holds the push. "
+        let findings: String
+        if reviewing.isEmpty {
+            findings = ""
+        } else if holding.isEmpty {
+            findings = "A reviewer's findings come to you as suggestions: none holds the push. "
+        } else if holdsAll.count == holding.count {
+            findings = "Every finding a reviewer raises holds the push while it has a round left, minors and nits too. "
+        } else if holdsAll.isEmpty {
+            findings = "A blocker or a major a reviewer raises holds the push while it has a round left; minors and nits are suggestions. "
+        } else {
+            let names = holdsAll.map { $0.namesPersonalSpecialist ? "a reviewer" : LocalReviewRunner.participant(for: $0, specialists: specialists).label }.joined(separator: ", ")
+            findings = "A blocker or a major a reviewer raises holds the push while it has a round left, and so does every finding of \(names), minors and nits too; other minors and nits are suggestions. "
+        }
+        // A failing command is made to pass; explaining it to the check clears
+        // nothing, so "say why not" is only for a reviewer's finding.
+        var todo: [String] = []
+        if !commands.isEmpty { todo.append("make a failing command pass") }
+        if !holding.isEmpty { todo.append("fix what a reviewer holds the push for, or say why not") }
+        let action = todo.isEmpty ? "" : "To get a held push through, \(todo.joined(separator: " and ")), commit, then push again. "
+        let pairReview = session.gateReplacesPairReview ? "There's no separate request for a second agent's review." : ""
+        var lines = [
+            "## Before you push",
+            "",
+            ("Gannin checks your work on this Mac before it's pushed or a pull request is opened: `git push`, `gh pr create` and `gh pr ready` are held until it's clear. It looks at the worktree as it stands, so commit what you mean to push first: while the worktree has changes that aren't committed, nothing is cleared. When one is held, wait: the check's findings come to you here, and so does a note when a reviewer didn't answer. \(failing)\(findings)\(action)\(pairReview)").trimmingCharacters(in: .whitespaces),
+            "",
+        ]
+        if !commands.isEmpty {
+            lines += ["These must pass, run in the worktree exactly as written; run them yourself as you work:", ""] + commands + [""]
+        }
+        if !reviewers.isEmpty {
+            lines += ["These review the change first:", ""] + reviewers + [""]
+        }
+        return lines
     }
 
     /// What a goal on the metric asks of a change, or nil for one a change

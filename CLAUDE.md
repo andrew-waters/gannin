@@ -89,7 +89,7 @@ xcodebuild test -project Gannin.xcodeproj -scheme Gannin -destination 'platform=
 | `sessions-store` | `SessionStore`, start script, brief, wrap-up, quit guard, `ScriptRunner` |
 | `sessions-ask-quick` | Ask, Quick Change, Write with Claude |
 | `sessions-pair-review` | Pair review loop |
-| `sessions-local-review` | A workflow's local review gate on pushes (`Agents/LocalReview*`, `Sessions/Models/LocalReviewSession`) |
+| `sessions-local-review` | A workflow's local review gate on pushes (`Agents/LocalReview*`, `Sessions/Models/LocalReviewSession`, `Sessions/Views/LocalReviewViews`, the brief in `Sessions/Models/SessionScript`) |
 | `sessions-review` | PR reviews, auto review, records, config, approval queue |
 | `sessions-planning` | Planning sessions |
 | `sessions-refine` | Design and Refine sessions |

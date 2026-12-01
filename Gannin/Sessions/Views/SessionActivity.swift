@@ -22,7 +22,13 @@ struct SessionActivityPane: View {
                     if !transcript.plans.isEmpty { plans(transcript.plans, running: running) }
                     if session.isReviewer { findings(transcript) }
                 }
-                if let working = pairSession { PairReviewSection(session: working) }
+                if let working = pairSession {
+                    // A gated session shows where its local review stands. One
+                    // whose local stage has reviewers has no separate pair
+                    // review; commands alone leave it as it was.
+                    if working.gatesPushes { LocalReviewSection(session: working) }
+                    if !working.replacesPairReview { PairReviewSection(session: working) }
+                }
                 helpers
                 if let transcript, !transcript.events.isEmpty {
                     Section("Activity") {

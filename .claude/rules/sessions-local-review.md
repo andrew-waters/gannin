@@ -3,6 +3,8 @@ paths:
   - "Gannin/Agents/LocalReview*"
   - "Gannin/Agents/ClaudeCodeReviewer*"
   - "Gannin/Sessions/Models/LocalReviewSession*"
+  - "Gannin/Sessions/Views/LocalReviewViews*"
+  - "Gannin/Sessions/Models/SessionScript*"
 ---
 # Local review gate
 
@@ -32,7 +34,11 @@ paths:
 - Commands run in the worktree itself, and reviewers see it as it stands, so only a clean worktree is cleared (see `Verdict.dirty` above): then what they read is the commit. A commit made while a round runs is not what it read, though; the agent was told to wait for the message.
 - Name a personal specialist "Reviewer" in a round's labels (`LocalReviewRunner.participant`): the label is in the message sent to the session's agent, which writes PR text.
 - A reviewer holds only while it has a round left after the current one (`LocalReview.assess`), and an unset `rounds` is three (`LocalReview.defaultRounds`, pinned to `PairReview.maxRounds`), not `AgentStep.roundCount`'s one: with one round a reviewer could never hold.
+- The brief's "Before you push" section (`SessionBrief.localReviewSection`) calls a personal specialist "a reviewer": the brief is recorded in the harness, which must never get a personal specialist's name.
+- Never tell a session whose local stage has reviewers (`replacesPairReview`) to run `ready-for-review`: its request is answered "no separate pair review" and the agent has ended a turn for nothing. A stage of commands alone keeps the note and the script. Decide it with `gateReplacesPairReview` in the brief too: the brief is written before `gateInstalled` is.
+- Every way of ending a round the agent is waiting on must tell it, through `tellLocalReview`. Stop (`stopLocalReview`) sends a message and `end` queues one for the agent's next start; `cancelLocalReview` sends none, because Push Anyway and removing a session also call it and would send a second, contradictory message.
+- Push Anyway takes the commit its dialog named (`pushAnyway(_:sha:)`) and lets nothing else through: the agent can push another commit while the dialog is open.
 - The round's results stay on this Mac, in the session (`CodeSession.localReview`). Don't put them in a harness record (see `harness.md`).
 
 ## Testing
-`LocalReviewTests` covers the decisions, `LocalReviewRunnerTests` the round and the Claude script (in real bash against a fake `claude`), `LocalReviewGateTests` the hook in real bash against real repositories, and `LocalReviewSessionTests` the store's handling of a request, Push Anyway and a stop. Nothing runs a real `claude` or `junie` as a local reviewer; check by hand with a workflow that has a `local` stage.
+`LocalReviewTests` covers the decisions, `LocalReviewRunnerTests` the round and the Claude script (in real bash against a fake `claude`), `LocalReviewGateTests` the hook in real bash against real repositories, and `LocalReviewSessionTests` the store's handling of a request, Push Anyway and a stop. Nothing covers `LocalReviewSection`: check Stop, Push Anyway and its dialog by hand. Nothing runs a real `claude` or `junie` as a local reviewer; check by hand with a workflow that has a `local` stage.

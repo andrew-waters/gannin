@@ -541,6 +541,12 @@ final class SessionStore {
     /// session, in the order they came. Each is handled when that round ends
     /// (`localReviewNext`): none is dropped unanswered.
     @ObservationIgnored var localQueued: [UUID: [LocalReviewGate.Request]] = [:]
+    /// The commit a round's clear verdict is being written to `gate-clear` for,
+    /// by session: Stop and Push Anyway wait it out (`SessionStore.cancelLocalReview`).
+    @ObservationIgnored var localRecording: [UUID: String] = [:]
+    /// What a Push Anyway has in flight, by session: a commit, or `elsewhere-`
+    /// and a commit, so a second press doesn't write and tell the session again.
+    @ObservationIgnored var localOverriding: [UUID: Set<String>] = [:]
     /// Told the text `sendPendingPrompt` is about to submit, which a test
     /// can't read from a terminal it hasn't got.
     @ObservationIgnored var pendingPromptSent: ((UUID, String) -> Void)?
