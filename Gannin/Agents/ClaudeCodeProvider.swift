@@ -149,8 +149,15 @@ struct ClaudeCodeProvider: InteractiveProvider, AskingProvider {
         let ruleGroups = rules.map { [group([command($0)], matcher: SessionRules.matcher)] } ?? []
         // The local review gate (`LocalReviewGate.hookCommand`) holds a push
         // until its round is clear; a group of its own, since its tool is one
-        // call and the rules' matcher is another.
-        let gateGroups = gate.map { [group([command($0)], matcher: LocalReviewGate.matcher)] } ?? []
+        // call and the rules' matcher is another. Claude Code lets a
+        // PreToolUse call through when its hook times out or exits with a code
+        // other than 0 or 2, unless the hook sets `onFailure: "block"`.
+        let gateGroups = gate.map { gate in
+            var hook = command(gate)
+            hook["timeout"] = LocalReviewGate.timeoutSeconds
+            hook["onFailure"] = "block"
+            return [group([hook], matcher: LocalReviewGate.matcher)]
+        } ?? []
         var hooks: [String: Any] = [
             "SessionStart": [group([write(.idle)])],
             "UserPromptSubmit": [group([command("touch \(dir)/started"), write(.working)])],

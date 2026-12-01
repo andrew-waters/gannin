@@ -178,6 +178,13 @@ struct LocalReviewGateTests {
         "git push --dry-run origin main",
         "gh pr ready 5 --undo",
         "gh pr checkout 5",
+        // Help for the pull request commands sends nothing, but a value that
+        // looks like a flag is not help.
+        "gh pr create --help",
+        "gh pr create -h",
+        "gh pr ready --help",
+        // An abbreviated dry run.
+        "git push --dry",
         // Short options bundled: a dry run, help and a deletion.
         "git push -nv",
         "git push -fn origin main",
@@ -265,6 +272,30 @@ struct LocalReviewGateTests {
         "bash -c -- 'git push'",
         "stdbuf -oL git push",
         "caffeinate -i git push",
+        // Wrappers whose options take a value that is not the command.
+        "env -P /usr/bin git push",
+        "xargs -J % git push %",
+        "xargs -R 1 git push",
+        "xargs -S 255 git push",
+        "stdbuf -o L git push",
+        "stdbuf --output L git push",
+        "arch -arm64 git push",
+        "arch -x86_64 git push",
+        "arch -e FOO=1 git push",
+        "arch -d FOO git push",
+        "xcrun git push",
+        "xcrun --sdk macosx git push",
+        // `function` is a keyword, and its name is not the command.
+        "function f { git push; }; f",
+        "function f() { git push; }; f",
+        // Arithmetic runs the command substitutions in it, in double quotes too.
+        "echo $(( $(git push; echo 1) + 1 ))",
+        "(( x = $(git push) ))",
+        #"echo "$(( $(git push) + 1 ))""#,
+        // The parenthesis of a subshell inside a `$( )` doesn't end it.
+        #"echo "$( (true); git push )""#,
+        // `gh pr create`'s flag values are not help.
+        "gh pr create --title -h",
         // A command substitution in double quotes with backticks, and in the
         // body of a here-document that expands them.
         #"echo "`git push`""#,
@@ -325,6 +356,12 @@ struct LocalReviewGateTests {
         #"cd ~ && git -C "my repo" push"#,
         #"cd "{repo}" && gh pr create --fill"#,
         #"bash -c 'cd "{repo}" && git push'"#,
+        // A directory given to the wrapper is where the command runs.
+        #"env -C "{repo}" git push"#,
+        #"env --chdir="{repo}" git push"#,
+        #"env --chdir "{repo}" git push"#,
+        #"sudo -D "{repo}" git push"#,
+        #"/usr/bin/env -C "{repo}" git push"#,
     ])
     func aPushIsReviewedInTheDirectoryItRunsIn(command: String) throws {
         let box = try box()
@@ -336,6 +373,25 @@ struct LocalReviewGateTests {
         #expect(result.held, "\(result.output) \(result.error)")
         #expect(request(box)?.worktree == box.repo.path)
         #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test func aDirectoryGivenToAWrapperIsForThatCommandAlone() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.harnessSha, box: box)
+        // `env -C` runs one command elsewhere; the push after it is in the
+        // call's directory (the repository), where it isn't clear.
+        let after = try decide(filled(#"env -C "{harness}" true; git push"#, box), cwd: box.repo, box: box)
+        #expect(after.held, "\(after.output) \(after.error)")
+        #expect(request(box)?.worktree == box.repo.path)
+        // And the push it wraps runs in the harness, which is clear.
+        forgetRequest(box)
+        let wrapped = try decide(filled(#"env -C "{harness}" git push"#, box), cwd: box.repo, box: box)
+        #expect(wrapped.letThrough, "\(wrapped.output) \(wrapped.error)")
+        // A directory that can't be worked out holds the push.
+        let unknown = try decide(#"env -C "$X" git push"#, cwd: box.repo, box: box)
+        #expect(unknown.held)
+        #expect(unknown.reason.contains("couldn't tell which repository"))
     }
 
     @Test(arguments: [
@@ -397,6 +453,11 @@ struct LocalReviewGateTests {
         #"git -C "{harness}" commit --allow-empty -m x && git -C "{repo}" push"#,
         "git -C /tmp commit -m x; git push",
         #"git -C "{harness}" commit --allow-empty -m x; git push"#,
+        // Asking what a command would do, or for its help, moves nothing.
+        "git commit --dry-run && git push",
+        "git rebase --help; git push",
+        "git merge -h && git push",
+        "git pull --dry-run && git push",
     ])
     func commandsThatLeaveHeadWhereItIsDontHoldAClearPush(command: String) throws {
         let box = try box()
@@ -412,6 +473,11 @@ struct LocalReviewGateTests {
         "git checkout main && git push",
         "git checkout -b x && git push",
         #"git -C "{repo}" commit --allow-empty -m x && git push"#,
+        // A directory it can't work out may be this one: every directory counts as moved.
+        #"git -C "$X" commit -m x && git push"#,
+        // A message that looks like help is still a commit.
+        "git commit -m --help && git push",
+        "git commit --dry-run; git commit -m x && git push",
     ])
     func commandsThatMoveHeadHoldAPushAfterThemEvenWhenTheCheckedOutCommitIsClear(command: String) throws {
         let box = try box()
@@ -460,6 +526,13 @@ struct LocalReviewGateTests {
         "git push -u origin side",
         "git push --all origin",
         "git push --mirror",
+        // Another name for `--all`, and the starts of long options that git
+        // accepts when they are not ambiguous.
+        "git push --branches origin",
+        "git push --al origin",
+        "git push --br",
+        "git push --mirr",
+        "git push --m",
     ])
     func aPushOfABranchThatIsNotCheckedOutIsHeldWithoutARound(command: String) throws {
         let box = try box()
@@ -507,6 +580,126 @@ struct LocalReviewGateTests {
         #expect(result.held, "\(result.output) \(result.error)")
         #expect(request(box)?.worktree == box.repo.path)
         #expect(request(box)?.sha == box.sha)
+    }
+
+    // MARK: Where a push is reviewed
+
+    /// A folder under the box's repository, created.
+    private func subfolder(_ box: Box, _ path: String) throws -> URL {
+        let folder = box.repo.appending(path: path, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    @Test func aPushFromASubdirectoryIsReviewedAtTheRepositoryTopLevel() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let sub = try subfolder(box, "sub/dir")
+        // From the folder itself, after a `cd` into it, and by `git -C`, run
+        // from the repository or from elsewhere.
+        let calls: [(String, URL)] = [
+            ("git push", sub),
+            ("cd sub && git push", box.repo),
+            (filled(#"cd "{repo}/sub/dir" && git push"#, box), box.harness),
+            ("git -C sub push", box.repo),
+            (filled(#"git -C "{repo}/sub/dir" push"#, box), box.harness),
+            ("env -C sub/dir git push", box.repo),
+        ]
+        for (command, cwd) in calls {
+            forgetRequest(box)
+            let result = try decide(command, cwd: cwd, box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(request(box)?.worktree == box.repo.path, "\(command)")
+            #expect(request(box)?.sha == box.sha, "\(command)")
+        }
+        // Clear for the repository's HEAD, a push from below it goes.
+        try clear(box.sha, box: box)
+        #expect(try decide("git push", cwd: sub, box: box).letThrough)
+    }
+
+    @Test func aPushFromALinkedWorktreeIsReviewedAtThatWorktree() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let linked = box.root.appending(path: "linked", directoryHint: .isDirectory)
+        _ = try git(["worktree", "add", "-q", "-b", "wt", linked.path], in: box.repo, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "on wt"], in: linked, home: box.root)
+        let wtSha = try git(["rev-parse", "HEAD"], in: linked, home: box.root)
+        let sub = linked.appending(path: "a/b", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let result = try decide("git push", cwd: sub, box: box)
+        #expect(result.held)
+        #expect(request(box)?.worktree == linked.path)
+        #expect(request(box)?.sha == wtSha)
+    }
+
+    @Test func aFolderInsideARepositoryThatIsNotItsRootIsReviewedAtTheRepository() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // A harness issue's folder: not a repository of its own, so git finds
+        // the harness around it.
+        let issue = box.harness.appending(path: ".worktrees/some-issue", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: issue, withIntermediateDirectories: true)
+        let result = try decide("git push", cwd: issue, box: box)
+        #expect(result.held)
+        #expect(request(box)?.worktree == box.harness.path)
+        #expect(request(box)?.sha == box.harnessSha)
+    }
+
+    @Test func aPushNamingOnlyAnotherClearBranchDoesNotNeedHeadClear() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let first = try git(["rev-parse", "--abbrev-ref", "HEAD"], in: box.repo, home: box.root)
+        let linked = box.root.appending(path: "linked", directoryHint: .isDirectory)
+        _ = try git(["worktree", "add", "-q", "-b", "wt", linked.path], in: box.repo, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "on wt"], in: linked, home: box.root)
+        // The first branch's commit is clear; the worktree's own HEAD is not.
+        try clear(box.sha, box: box)
+        #expect(try decide("git push origin \(first)", cwd: linked, box: box).letThrough)
+        #expect(request(box) == nil)
+        // Naming HEAD as well asks for it.
+        let both = try decide("git push origin \(first) HEAD", cwd: linked, box: box)
+        #expect(both.held)
+        #expect(request(box)?.worktree == linked.path)
+        // A branch that isn't clear is held with no request.
+        forgetRequest(box)
+        try FileManager.default.removeItem(at: box.session.appending(path: LocalReviewGate.clearFile))
+        let notClear = try decide("git push origin \(first)", cwd: linked, box: box)
+        #expect(notClear.held)
+        #expect(notClear.reason.contains("isn't the one checked out"))
+        #expect(request(box) == nil)
+    }
+
+    @Test func aFolderNameWithALineBreakInItIsHeldWithoutARequest() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let folder = box.root.appending(path: "two\nlines", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = try git(["init", "-q"], in: folder, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "x"], in: folder, home: box.root)
+        let result = try decide("git push", cwd: folder, box: box)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(result.reason.contains("line break"))
+        #expect(!result.reason.contains("has started"))
+        #expect(request(box) == nil)
+    }
+
+    @Test func aRequestReplacedByAnotherCallIsNotReportedAsStarted() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // An `mv` that, once it has moved the request into place, has another
+        // call's request replace it, as a second hook writing at the same time would.
+        let bin = box.root.appending(path: "bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let stub = bin.appending(path: "mv")
+        try "#!/bin/sh\n/bin/mv \"$@\" || exit 1\nprintf 'other\\n/elsewhere\\nabc\\n' > '\(box.session.path)/gate-request'\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        let racing = environment(home: box.root).merging(["PATH": bin.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")]) { $1 }
+        let result = try decide("git push", cwd: box.repo, box: box, environment: racing)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(result.reason.contains("same moment"))
+        #expect(!result.reason.contains("has started"))
+        // The one that is on file is the other call's, not this one's.
+        #expect(request(box)?.token == "other")
     }
 
     @Test func everyPushInACallNeedsItsCommitClear() throws {
@@ -676,8 +869,46 @@ struct LocalReviewGateTests {
         // Run in a UTF-8 locale, where sed refuses a line that isn't valid UTF-8.
         let utf8 = environment(home: box.root).merging(["LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"]) { $1 }
         let result = try decide(json: json, box: box, environment: utf8)
+        // Held with a round started, not blocked because the call couldn't be
+        // read (without `LC_ALL=C` awk fails on the bytes and the hook exits 2),
+        // and not held as a push it couldn't place.
         #expect(result.held, "\(result.output) \(result.error)")
+        #expect(result.reason.contains("has started"), "\(result.reason)")
+        #expect(!result.reason.contains("couldn't tell"))
         #expect(request(box)?.sha == box.sha)
+    }
+
+    @Test func aUnicodeEscapeForANewlineIsANewlineInTheCommand() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // `\u000a` (and the escape of a printable character) as a JSON writer
+        // that escapes more than Claude Code does would send them.
+        for command in [#"echo hi\u000agit push"#, #"git push"#, #"git push&& ls"#] {
+            forgetRequest(box)
+            let json = #"{"tool_name":"Bash","cwd":"\#(box.repo.path)","tool_input":{"command":"\#(command)"}}"#
+            let result = try decide(json: Data(json.utf8), box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(request(box)?.sha == box.sha, "\(command)")
+        }
+    }
+
+    @Test func aVeryLongCommandIsReadInSecondsNotMinutes() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let line = "line of text number with some padding to make it longer\n"
+        let heredoc = "cat > f <<EOF\n" + String(repeating: line, count: 6000) + "EOF\ngit push"
+        let quoted = "echo '" + String(repeating: "line of text with some padding  ", count: 10_000) + "'; git push"
+        let escapes = "echo " + String(repeating: "word ", count: 30_000) + "\ngit push"
+        for command in [heredoc, quoted, escapes] {
+            forgetRequest(box)
+            let start = Date()
+            let result = try decide(command, cwd: box.repo, box: box)
+            #expect(result.held, "\(result.output) \(result.error)")
+            #expect(request(box)?.sha == box.sha)
+            // Well over what reading one takes, so only a cost that grows with
+            // the square of the length can fail it.
+            #expect(Date().timeIntervalSince(start) < 20, "\(command.count) characters took \(Date().timeIntervalSince(start)) seconds")
+        }
     }
 
     @Test func aWorkingDirectoryWithADollarSignOrABacktickInItsNameCanStillPush() throws {
@@ -727,6 +958,11 @@ struct LocalReviewGateTests {
         #expect(commands(off, matcher: LocalReviewGate.matcher).isEmpty)
         let on = try preToolUse(AgentProviders.claudeCode.settings(directory: "/tmp/s", isRemote: true, gate: "the-gate"))
         #expect(commands(on, matcher: LocalReviewGate.matcher) == ["the-gate"])
+        // A timed-out hook or one that exits with an unexpected code would
+        // otherwise let the call through.
+        let hook = try #require(on.first { $0["matcher"] as? String == LocalReviewGate.matcher }?["hooks"] as? [[String: Any]])
+        #expect(hook.first?["onFailure"] as? String == "block")
+        #expect(hook.first?["timeout"] as? Int == LocalReviewGate.timeoutSeconds)
         // Beside the rules' hook and the state hooks, not instead of them.
         let both = try preToolUse(AgentProviders.claudeCode.settings(directory: "/tmp/s", isRemote: true, rules: "the-rules", gate: "the-gate"))
         #expect(commands(both, matcher: SessionRules.matcher) == ["the-rules"])
