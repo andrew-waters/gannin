@@ -57,7 +57,7 @@ nonisolated enum GroupedRun {
             #"echo $pid > "$d/pid""#,
             // When that process started, so `recoveryScript` can tell it from
             // an unrelated one that was given the same pid since.
-            #"ps -o lstart= -p $pid > "$d/started" 2>/dev/null"#,
+            "LC_ALL=C TZ=UTC0 ps -o lstart= -p $pid > \"$d/started\" 2>/dev/null",
             // Stopped in the moment before the pid was written.
             "stopped && kill -TERM -$pid 2>/dev/null",
             // Its output goes nowhere, so it can't hold the script's open.
@@ -83,7 +83,9 @@ nonisolated enum GroupedRun {
     /// run's `started` file says it did, so a pid the system has since given
     /// to something else is left alone. The run's own script, if it is still
     /// there, sees `cancel` and ends. A group asked to end (TERM) is given
-    /// `killGrace` seconds, then killed.
+    /// `killGrace` seconds, then killed. A run's folder is removed only when
+    /// its group is gone, so a group that survived the kill still sees the
+    /// `cancel` mark.
     static func recoveryScript(tagPrefix: String) -> String {
         let name = WorktreeCopy.safeName(tagPrefix)
         return [
@@ -91,15 +93,22 @@ nonisolated enum GroupedRun {
             "for d in \"$t\"/gannin-*.\(name)-*; do",
             #"  [ -d "$d" ] || continue"#,
             #"  touch "$d/cancel" 2>/dev/null"#,
+            // The folder goes only once nothing it names is left running: its
+            // `cancel` mark is what a watchdog or the run's own script that
+            // outlived the app acts on.
+            "  alive=0",
             #"  if read -r pid < "$d/pid" 2>/dev/null && [ -n "$pid" ]; then"#,
-            #"    now=$(ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
+            // The same locale and zone as the run wrote `started` in, or the
+            // same start time could read as two.
+            #"    now=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
             #"    if [ -n "$now" ] && [ "$now" = "$was" ]; then"#,
             #"      kill -TERM -- "-$pid" 2>/dev/null"#,
             #"      n=0; while [ $n -lt \#(killGrace) ] && kill -0 -- "-$pid" 2>/dev/null; do sleep 1; n=$((n + 1)); done"#,
             #"      kill -KILL -- "-$pid" 2>/dev/null"#,
+            #"      sleep 1; kill -0 -- "-$pid" 2>/dev/null && alive=1"#,
             "    fi",
             "  fi",
-            #"  rm -rf "$d""#,
+            #"  [ $alive = 0 ] && rm -rf "$d""#,
             "done",
             "rm -rf \"$t\"/gannin-local-review.\(name)",
             "exit 0",

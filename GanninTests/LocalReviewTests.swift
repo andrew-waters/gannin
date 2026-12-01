@@ -107,13 +107,26 @@ struct LocalReviewTests {
         #expect(verdict.charged["r"] == 1)
     }
 
-    @Test func aReviewerThatDidntRunIsNotCountedARound() {
+    @Test func aReviewerThatDidntRunBecauseItsProviderIsUnknownIsCountedARoundSoItsRoundsRunOut() {
         let steps = [reviewStep("r", rounds: 3)]
         let failed = LocalReview.StepResult(stepID: "r", label: "codex", kind: .reviewer, provider: "codex", status: .failed, summary: "It didn't run.")
-        let verdict = LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0], ran: [])
-        #expect(verdict.charged["r"] == 0)
-        // One that ran and failed was asked, so it is counted.
-        #expect(LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0], ran: ["r"]).charged["r"] == 1)
+        #expect(LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0]).charged["r"] == 1)
+        // Left uncounted it would have a round left for ever, and a major another reviewer found would hold the push for good.
+        let other = [reviewStep("claude", rounds: 1), steps[0]]
+        let major = reviewer("claude", [finding("a.swift", 3, "major", "Off by one")])
+        #expect(!LocalReview.assess([major, failed], steps: other, round: 1, done: ["claude": 0, "r": 0]).isClear)
+        #expect(LocalReview.assess([major, failed], steps: other, round: 3, done: ["claude": 0, "r": 2]).isClear)
+    }
+
+    @Test func aWorktreeThatCouldntBeCheckedOrASpecialistNotFoundKeepsARoundFromClearingOrCounting() {
+        let steps = [reviewStep("r", rounds: 1)]
+        let unchecked = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], unchecked: "git status failed")
+        #expect(!unchecked.isClear && unchecked.charged["r"] == 0)
+        #expect(LocalReview.message(round: 1, sha: "abcdef123456", verdict: unchecked).contains("couldn't check whether the worktree has changes"))
+        let missing = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], unresolved: ["Security"], reviewersSkipped: true)
+        #expect(!missing.isClear && missing.charged["r"] == 0)
+        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: missing)
+        #expect(message.contains("these specialists couldn't be found") && message.contains("- Security"))
     }
 
     @Test func changesNotCommittedKeepARoundFromClearingOrCounting() {
@@ -297,11 +310,12 @@ struct LocalReviewTests {
         var silent = reviewer("r")
         silent.status = .failed
         silent.summary = "Gave no list of findings."
-        let earlier = [finding("a.swift", 3, "major", "Off by one")]
+        let open = finding("a.swift", 3, "major", "Off by one")
+        let earlier = [LocalReview.Earlier(stepID: "r", finding: open)]
         let steps = [reviewStep(rounds: 3)]
         let verdict = LocalReview.assess([silent], steps: steps, round: 2, earlier: earlier)
         #expect(!verdict.isClear)
-        #expect(verdict.unconfirmed == earlier)
+        #expect(verdict.unconfirmed == [open])
         // Its answer in the result stays failed: it didn't answer, and says so.
         #expect(verdict.results.map(\.status) == [.failed])
         let message = LocalReview.message(round: 2, sha: "abcdef123456", verdict: verdict)
@@ -311,15 +325,34 @@ struct LocalReviewTests {
 
         // Its rounds run out as any reviewer's do.
         let last = LocalReview.assess([silent], steps: steps, round: 3, earlier: earlier)
-        #expect(last.isClear && last.unconfirmed.isEmpty)
-        #expect(LocalReview.message(round: 3, sha: "abcdef123456", verdict: last).hasPrefix("Gannin's local review is clear for abcdef1 (round 3), though a reviewer didn't answer (below): push when you're ready."))
+        #expect(last.isClear)
+        let lastMessage = LocalReview.message(round: 3, sha: "abcdef123456", verdict: last)
+        #expect(lastMessage.hasPrefix("Gannin's local review is clear for abcdef1 (round 3), though a reviewer didn't answer (below): push when you're ready."))
+        // The major it never re-confirmed is still said to be open.
+        #expect(last.unconfirmed == [open])
+        #expect(lastMessage.contains("Still open from an earlier round: the reviewer never answered again"))
+        #expect(lastMessage.contains("- [major] a.swift:3: Off by one (Sec)"))
+    }
+
+    @Test func aFailingReviewerOnlyBringsBackItsOwnEarlierMajorsEvenWhenReviewersShareALabel() {
+        // Personal specialists and unnamed steps all share a label, so a finding is tied to its step.
+        var failing = reviewer("a")
+        failing.status = .failed
+        let mineOpen = finding("a.swift", 3, "major", "Mine")
+        let theirsFixed = finding("b.swift", 4, "major", "Theirs, fixed since")
+        let earlier = [LocalReview.Earlier(stepID: "a", finding: mineOpen), LocalReview.Earlier(stepID: "b", finding: theirsFixed)]
+        let verdict = LocalReview.assess([failing, reviewer("b")], steps: [reviewStep("a", rounds: 3), reviewStep("b", rounds: 3)], round: 2, earlier: earlier)
+        #expect(verdict.unconfirmed == [mineOpen])
     }
 
     @Test func aMinorFromAnEarlierRoundOrAnotherReviewersMajorDoesNotHoldASilentReviewer() {
         var silent = reviewer("r")
         silent.status = .failed
         // A minor doesn't hold, and a finding of another reviewer's isn't this one's to confirm.
-        let earlier = [finding("a.swift", 3, "minor", "Rename"), finding("b.swift", 4, "major", "Leak", by: "Other")]
+        let earlier = [
+            LocalReview.Earlier(stepID: "r", finding: finding("a.swift", 3, "minor", "Rename")),
+            LocalReview.Earlier(stepID: "other", finding: finding("b.swift", 4, "major", "Leak", by: "Other")),
+        ]
         let verdict = LocalReview.assess([silent], steps: [reviewStep(rounds: 3)], round: 2, earlier: earlier)
         #expect(verdict.isClear && verdict.unconfirmed.isEmpty)
         // A holds-all reviewer's minor does.
@@ -327,6 +360,7 @@ struct LocalReviewTests {
         strict.holdsAll = true
         let held = LocalReview.assess([strict], steps: [reviewStep(rounds: 3, holds: "all")], round: 2, earlier: earlier)
         #expect(!held.isClear && held.unconfirmed.map(\.comment) == ["Rename"])
+        #expect(held.unconfirmed.count == 1)
     }
 
     @Test func aReviewerWhoseRoundsAreUsedUpIsNamedInTheMessage() {

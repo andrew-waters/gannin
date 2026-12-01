@@ -537,6 +537,13 @@ final class SessionStore {
     /// The `gate-request` tokens seen while a round ran and dropped, by
     /// session, so none is run when the file is read again.
     @ObservationIgnored var localDroppedTokens: [UUID: Set<String>] = [:]
+    /// Told the text `sendPendingPrompt` is about to submit, which a test
+    /// can't read from a terminal it hasn't got.
+    @ObservationIgnored var pendingPromptSent: ((UUID, String) -> Void)?
+    /// Answers a request's repository at once instead of asking git off the
+    /// main actor (`SessionStore.repositoryTop`); set by tests that have no
+    /// repositories and read a request's effect straight after.
+    @ObservationIgnored var localReviewTopImmediately: ((String) -> SessionStore.RepositoryTop)?
     /// How a round's scripts run; a test's own.
     @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
     /// Runs a script that stops what a round started (`LocalReviewRunner.cancelScripts`).
@@ -1026,7 +1033,7 @@ final class SessionStore {
     /// the session (`LocalReviewRun.owedMessage`), so quitting before that
     /// start doesn't lose it.
     func end(_ id: UUID) {
-        let stopped = cancelLocalReview(id)
+        let stopped = cancelLocalReview(id, notify: false)
         terminals[id]?.terminate()
         if let stopped {
             queueLocalReview("Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked.", for: id)
@@ -1058,7 +1065,7 @@ final class SessionStore {
         }
         if let session = sessions[id] {
             cancelRunningExtras(of: session.pairing)
-            cancelLocalReview(session.id)
+            cancelLocalReview(session.id, notify: false)
             cancelRunSteps(of: session)
             deleteSandbox(of: session)
             deleteAttachmentsOnBox((session.attachments ?? []).map(\.name), of: session)

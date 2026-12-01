@@ -597,6 +597,7 @@ extension SessionStore {
         let owed = sessions[id]?.localReview?.owedMessage
         guard let prompt = Self.prompt(pendingPrompts.removeValue(forKey: id), owing: owed) else { return }
         if owed != nil { update(id) { $0.localReview?.owedMessage = nil } }
+        pendingPromptSent?(id, prompt)
         submit(prompt, to: id)
     }
 

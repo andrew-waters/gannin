@@ -49,9 +49,15 @@ struct LocalReviewRunnerTests {
             """))
     }
 
-    /// Every step in one stage, with no model from Settings.
+    /// Every step in one stage, with no model from Settings. A specialist a
+    /// step names that isn't found would keep a round from running its
+    /// reviewers, so these take it as found.
     private func entries(_ steps: [AgentStep]) -> [LocalReviewRunner.Entry] {
-        steps.map { LocalReviewRunner.Entry(step: $0, participant: LocalReviewRunner.participant(for: $0, specialists: [:], settingsModel: nil), stage: 0) }
+        steps.map { step in
+            var who = LocalReviewRunner.participant(for: step, specialists: [:], settingsModel: nil)
+            who.missingSpecialist = nil
+            return LocalReviewRunner.Entry(step: step, participant: who, stage: 0)
+        }
     }
 
     private func fake(_ log: Scripts, _ answers: Answers = Answers()) -> LocalReviewRunner.Runner {
@@ -65,7 +71,7 @@ struct LocalReviewRunnerTests {
         }
     }
 
-    private func round(_ entries: [LocalReviewRunner.Entry], round: Int = 1, earlier: [SessionTranscript.Finding] = [], _ log: Scripts, _ answers: Answers = Answers()) async -> LocalReview.Verdict {
+    private func round(_ entries: [LocalReviewRunner.Entry], round: Int = 1, earlier: [LocalReview.Earlier] = [], _ log: Scripts, _ answers: Answers = Answers()) async -> LocalReview.Verdict {
         await LocalReviewRunner.round(worktree: worktree, entries: entries, round: round, earlier: earlier, tagPrefix: "t1", run: fake(log, answers))
     }
 
@@ -164,7 +170,7 @@ struct LocalReviewRunnerTests {
     @Test func earlierFindingsGoToTheNextRoundsReviewers() async {
         let log = Scripts()
         let earlier = [SessionTranscript.Finding(path: "a.swift", line: 3, comment: "Off by one", severity: "major", reviewer: "sec")]
-        _ = await round(entries([AgentStep(id: "r", specialist: "sec", rounds: 2)]), round: 2, earlier: earlier, log)
+        _ = await round(entries([AgentStep(id: "r", specialist: "sec", rounds: 2)]), round: 2, earlier: earlier.map { LocalReview.Earlier(stepID: "r", finding: $0) }, log)
         let prompt = LocalReview.reviewPrompt(persona: "", base: "origin/develop", earlier: earlier)
         #expect(log.all.contains { $0.contains(base64(prompt)) })
     }
@@ -742,9 +748,106 @@ struct LocalReviewRunnerTests {
         run = try await bash(prepare, environment: box.environment)
         #expect(Set(LocalReviewRunner.changed(in: run.output)) == ["M a.txt", "?? new.txt"])
         #expect(LocalReviewRunner.base(in: run.output) == "origin/main")
-        // A folder that isn't a repository has no changes to list.
+        // A folder that isn't a repository, or isn't there, can't be checked: it must not read as clean.
         run = try await bash(LocalReviewRunner.statusScript(worktree: box.root.appending(path: "bin")), environment: box.environment)
         #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
+        #expect(LocalReviewRunner.unchecked(in: run.output) == "git status failed")
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.root.appending(path: "gone")), environment: box.environment)
+        #expect(LocalReviewRunner.unchecked(in: run.output) == "the worktree isn't there")
+        run = try await bash(LocalReviewRunner.prepareScript(worktree: box.root.appending(path: "gone"), tagPrefix: "gone"), environment: box.environment)
+        #expect(LocalReviewRunner.unchecked(in: run.output) == "the worktree isn't there")
+    }
+
+    @Test func aRoundOnAWorktreeThatCantBeCheckedDoesntClearOrRunItsReviewers() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let log = Scripts()
+        // `git status` failing, as a corrupt index or a lock would make it.
+        let runner: LocalReviewRunner.Runner = { script in
+            log.add(script)
+            if script.contains("symbolic-ref") { return (0, "\n\(LocalReviewRunner.uncheckedMarker)git status failed\n", "") }
+            if script.contains("--allowedTools") { return (0, "```json\n[]\n```", "") }
+            return (0, "ok", "")
+        }
+        let verdict = await LocalReviewRunner.round(worktree: box.worktree, entries: entries([AgentStep(id: "t", command: "true"), AgentStep(id: "r", specialist: "sec")]), round: 1, earlier: [], tagPrefix: "u", run: runner)
+        #expect(!verdict.isClear)
+        #expect(verdict.unchecked == "git status failed")
+        #expect(verdict.reviewersSkipped)
+        #expect(!log.all.contains { $0.contains("--allowedTools") })
+        #expect(verdict.charged["r"] == 0)
+    }
+
+    @Test func aRoundWithAStepWhoseSpecialistWasntFoundRunsNoReviewerAndIsntCounted() async {
+        let log = Scripts()
+        let missing = LocalReviewRunner.Entry(step: AgentStep(id: "r", specialist: "Security"), participant: LocalReviewRunner.participant(for: AgentStep(id: "r", specialist: "Security"), specialists: [:], settingsModel: nil), stage: 0)
+        #expect(missing.participant.missingSpecialist == "Security")
+        let verdict = await LocalReviewRunner.round(worktree: worktree, entries: [missing], round: 1, done: ["r": 0], earlier: [], tagPrefix: "m", run: fake(log))
+        #expect(!verdict.isClear && verdict.unresolved == ["Security"])
+        #expect(!log.all.contains { $0.contains("--allowedTools") })
+        #expect(verdict.charged["r"] == 0)
+        #expect(verdict.results[0].summary.hasPrefix("Not run"))
+        // Resolved once, it is kept: the same step with who it was resolved as is not missing.
+        var found = missing.participant
+        found.missingSpecialist = nil
+        let kept = LocalReviewRunner.entries(stages: [AgentStage(when: "local", steps: [missing.step])], specialists: [:], known: ["r": found], settingsModel: nil)
+        #expect(kept[0].participant == found)
+    }
+
+    @Test func aPersonalSpecialistThatCantBeFoundIsNamedReviewerInTheMessage() {
+        let name = HarnessSpecialist.personalPrefix + "my-secret-specialist"
+        let step = AgentStep(id: "r", specialist: name)
+        #expect(step.namesPersonalSpecialist)
+        let who = LocalReviewRunner.participant(for: step, specialists: [:], settingsModel: nil)
+        #expect(who.missingSpecialist == name && who.label == "Reviewer")
+    }
+
+    @Test func filesTheToolsWriteAreNotCountedAsChanges() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        makeRepo(box)
+        try "x".write(to: box.worktree.appending(path: ".DS_Store"), atomically: true, encoding: .utf8)
+        let sub = box.worktree.appending(path: "docs")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try "x".write(to: sub.appending(path: ".DS_Store"), atomically: true, encoding: .utf8)
+        let claude = box.worktree.appending(path: ".claude")
+        try FileManager.default.createDirectory(at: claude, withIntermediateDirectories: true)
+        try "{}".write(to: claude.appending(path: "settings.local.json"), atomically: true, encoding: .utf8)
+        var run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
+        // Anything else beside them still counts, including another file in .claude.
+        try "{}".write(to: claude.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output) == ["?? .claude/settings.json"])
+        // A tracked file of that name that changed is a change like any other.
+        Self.run(["/usr/bin/git", "add", ".DS_Store"], in: box.worktree, environment: box.environment)
+        Self.run(["/usr/bin/git", "commit", "-q", "-m", "tracked"], in: box.worktree, environment: box.environment)
+        try "y".write(to: box.worktree.appending(path: ".DS_Store"), atomically: true, encoding: .utf8)
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output).contains("M .DS_Store"))
+    }
+
+    @Test func aSubmodulesOwnUncommittedContentIsNotAChangeButANewCommitOfItIs() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        makeRepo(box)
+        // A repository to use as a submodule, added to the worktree's.
+        let source = box.root.appending(path: "lib")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        Self.run(["/usr/bin/git", "init", "-q"], in: source, environment: box.environment)
+        try "lib\n".write(to: source.appending(path: "lib.txt"), atomically: true, encoding: .utf8)
+        Self.run(["/usr/bin/git", "add", "."], in: source, environment: box.environment)
+        Self.run(["/usr/bin/git", "commit", "-q", "-m", "lib"], in: source, environment: box.environment)
+        Self.run(["/usr/bin/git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", source.path, "vendor/lib"], in: box.worktree, environment: box.environment)
+        Self.run(["/usr/bin/git", "commit", "-q", "-m", "add submodule"], in: box.worktree, environment: box.environment)
+        let inside = box.worktree.appending(path: "vendor/lib")
+        try "scratch\n".write(to: inside.appending(path: "untracked.txt"), atomically: true, encoding: .utf8)
+        try "changed\n".write(to: inside.appending(path: "lib.txt"), atomically: true, encoding: .utf8)
+        var run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
+        // A commit made in it moves what the worktree points at: that is a change to commit.
+        Self.run(["/usr/bin/git", "commit", "-q", "-a", "-m", "move"], in: inside, environment: box.environment)
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output) == ["M vendor/lib"])
     }
 
     @Test func aRoundOnAWorktreeWithChangesNotCommittedDoesntClear() async throws {
@@ -818,11 +921,13 @@ struct LocalReviewRunnerTests {
         #expect(out.charged["r"] == 3)
     }
 
-    @Test func aReviewerStepWithAnUnknownProviderIsNotCountedARound() async {
+    @Test func aReviewerStepWithAnUnknownProviderFailsAndIsCountedARoundSoItsRoundsRunOut() async {
         let log = Scripts()
         let steps = entries([AgentStep(id: "x", provider: "codex")])
         let verdict = await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 1, done: ["x": 0], earlier: [], tagPrefix: "t1", run: fake(log))
-        #expect(verdict.charged["x"] == 0)
+        #expect(verdict.results[0].status == .failed)
+        #expect(verdict.charged["x"] == 1)
+        #expect(!log.all.contains { $0.contains("--allowedTools") })
     }
 
     @Test func aChildACommandLeavesRunningCantHoldTheRound() async throws {
