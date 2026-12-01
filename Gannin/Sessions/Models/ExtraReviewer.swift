@@ -112,6 +112,8 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
                 #"  junie --project "$d/project" --output-format json --json-output-file "$out" --timeout $((secs * 1000)) --skip-update-check "$@" </dev/null >"$d/stdout" 2>"$d/stderr" &"#,
                 "  pid=$!",
                 #"  echo $pid > "$d/pid""#,
+                // When it started, so `GroupedRun.recoveryScript` can tell it from an unrelated process given the same pid since.
+                #"  ps -o lstart= -p $pid > "$d/started" 2>/dev/null"#,
                 // Stopped in the moment before the pid was written.
                 #"  [ -e "$d/cancel" ] && kill -TERM -$pid 2>/dev/null"#,
                 "  ( sleep $((secs + \(slack))); kill -TERM -$pid 2>/dev/null ) &",

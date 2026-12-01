@@ -111,13 +111,26 @@ enum LocalReviewRunner {
     /// earlier one failed: the round reports every step, and the failed
     /// command holds the push whatever comes after it. Once the task is
     /// cancelled, steps not yet started are reported as stopped, not run.
+    ///
+    /// `done` is how many rounds each reviewer step has had before this one,
+    /// by step id (`LocalReview.assess`); left out, every reviewer is taken to
+    /// have had the rounds before `round`. Stopping the task stops what the
+    /// steps started (their cancel scripts run), so the round returns soon
+    /// after and its steps read "Stopped.".
+    ///
+    /// A worktree with changes that aren't committed when the round began (any
+    /// changed file, or an untracked one git doesn't ignore), or tracked files
+    /// changed by the time it ends, keeps the round from clearing
+    /// (`LocalReview.Verdict.dirty`): the reviewers read the worktree as it
+    /// stands, and the commit asked about is what a push sends.
     static func round(
-        worktree: URL, entries: [Entry], round: Int, earlier: [SessionTranscript.Finding], tagPrefix: String,
+        worktree: URL, entries: [Entry], round: Int, done: [String: Int]? = nil, earlier: [SessionTranscript.Finding], tagPrefix: String,
         limits: Limits = Limits(), run: @escaping Runner = LocalReviewRunner.onThisMac
     ) async -> LocalReview.Verdict {
         let prepared = await run(prepareScript(worktree: worktree, tagPrefix: tagPrefix))
         let base = base(in: prepared.output)
         let stop = stopFile(tagPrefix: tagPrefix)
+        func doneBefore(_ step: AgentStep) -> Int { done.map { $0[step.id] ?? 0 } ?? round - 1 }
         var results: [Int: LocalReview.StepResult] = [:]
         for stage in Set(entries.map(\.stage)).sorted() {
             let indices = entries.indices.filter { entries[$0].stage == stage }
@@ -128,36 +141,65 @@ enum LocalReviewRunner {
             await withTaskGroup(of: (Int, LocalReview.StepResult).self) { group in
                 for index in indices {
                     let entry = entries[index]
+                    let cancel = cancelScript(entry: entry, index: index, tagPrefix: tagPrefix)
+                    let stepDone = doneBefore(entry.step)
                     group.addTask {
                         if Task.isCancelled { return (index, await stopped(entry)) }
-                        let result = await runStep(entry, worktree: worktree, base: base, round: round, earlier: earlier, tag: "\(tagPrefix)-\(index)", stopFile: stop, limits: limits, run: run)
+                        // Stopping the round stops the process the step started,
+                        // not only the wait for it.
+                        let result = await withTaskCancellationHandler {
+                            await runStep(entry, worktree: worktree, base: base, done: stepDone, earlier: earlier, tag: "\(tagPrefix)-\(index)", stopFile: stop, limits: limits, run: run)
+                        } onCancel: {
+                            if let cancel { Task.detached { _ = await run(cancel) } }
+                        }
                         return (index, result)
                     }
                 }
                 for await (index, result) in group { results[index] = result }
             }
         }
+        let finished = await run(statusScript(worktree: worktree))
         _ = await run(#"rm -rf \#(roundFolder(tagPrefix: tagPrefix))"# + "\n")
-        return LocalReview.assess(entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round, earlier: earlier)
+        var dirty = changed(in: prepared.output)
+        // At the end only tracked files count: a command that rewrote one means
+        // the commit isn't what passed. An untracked file it wrote isn't
+        // pushed, so this round can clear; the next round's start holds on it
+        // until it is committed or ignored.
+        for path in changed(in: finished.output) where !path.hasPrefix("??") && !dirty.contains(path) { dirty.append(path) }
+        // Steps that didn't run: a provider this build doesn't know.
+        let ran = Set(entries.filter { $0.step.isCommand || $0.participant.unknownProvider == nil }.map(\.step.id))
+        return LocalReview.assess(
+            entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round, earlier: earlier,
+            done: done ?? Dictionary(uniqueKeysWithValues: entries.map { ($0.step.id, round - 1) }), dirty: Array(dirty.prefix(maxChanged)), ran: ran
+        )
     }
 
     /// Scripts that stop the runs `round` started, the commands and the
     /// reviewers and everything they started, and keep any step that
     /// hasn't started yet from starting.
     static func cancelScripts(entries: [Entry], tagPrefix: String) -> [String] {
-        // Each script marks the round stopped, so the order they run in
-        // doesn't matter. Only while the round runs, so a stop that comes
-        // after it leaves nothing behind.
+        entries.enumerated().compactMap { index, entry in cancelScript(entry: entry, index: index, tagPrefix: tagPrefix) }
+    }
+
+    /// The script that stops one step's run, nil for a step that never runs.
+    /// It marks the round stopped, so the order the scripts run in doesn't
+    /// matter; only while the round runs, so a stop that comes after it leaves
+    /// nothing behind.
+    private static func cancelScript(entry: Entry, index: Int, tagPrefix: String) -> String? {
         let mark = "[ -d \(roundFolder(tagPrefix: tagPrefix)) ] && touch \(stopFile(tagPrefix: tagPrefix))\n"
-        return entries.enumerated().compactMap { index, entry in
-            let tag = "\(tagPrefix)-\(index)"
-            if entry.step.isCommand { return mark + commandCancelScript(tag: tag) }
-            guard entry.participant.unknownProvider == nil else { return nil }
-            switch entry.participant.provider {
-            case .junie: return mark + ExtraReviewer.junie.cancelScript(tag: tag)
-            case .claudeCode: return mark + ClaudeCodeProvider.reviewCancelScript(tag: tag)
-            }
+        let tag = "\(tagPrefix)-\(index)"
+        if entry.step.isCommand { return mark + commandCancelScript(tag: tag) }
+        guard entry.participant.unknownProvider == nil else { return nil }
+        switch entry.participant.provider {
+        case .junie: return mark + ExtraReviewer.junie.cancelScript(tag: tag)
+        case .claudeCode: return mark + ClaudeCodeProvider.reviewCancelScript(tag: tag)
         }
+    }
+
+    /// A script that stops what a round `tagPrefix` started and left running
+    /// when Gannin died, and removes its folders (`GroupedRun.recoveryScript`).
+    static func recoveryScript(tagPrefix: String) -> String {
+        GroupedRun.recoveryScript(tagPrefix: tagPrefix)
     }
 
     // MARK: The base branch
@@ -177,11 +219,43 @@ enum LocalReviewRunner {
             #"rm -rf "$r""#,
             #"mkdir -m 700 "$r""#,
             "cd \(SessionScript.quoted(worktree.path)) || exit 1",
+            changedLines,
             "head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)",
             "for b in $head origin/main origin/master; do",
             #"  if git rev-parse --verify --quiet "$b^{commit}" >/dev/null 2>&1; then printf '\n%s%s\n' \#(SessionScript.quoted(baseMarker)) "$b"; exit 0; fi"#,
             "done",
         ].joined(separator: "\n") + "\n"
+    }
+
+    /// Marks the lines that list the changes in the worktree that aren't
+    /// committed (`git status --porcelain`: changed tracked files and
+    /// untracked ones that aren't ignored).
+    nonisolated static let changedMarker = "gannin-changed: "
+
+    /// How many of them are kept, to say which they are.
+    nonisolated static let maxChanged = 20
+
+    /// A shell line that prints the first `maxChanged` changes, each after
+    /// `changedMarker`. It prints nothing in a folder that isn't a git
+    /// worktree.
+    private static var changedLines: String {
+        #"git status --porcelain 2>/dev/null | head -n \#(maxChanged) | while IFS= read -r l; do printf '\n%s%s\n' \#(SessionScript.quoted(changedMarker)) "$l"; done"#
+    }
+
+    /// A bash script that prints the worktree's uncommitted changes as
+    /// `prepareScript` does, once the round's steps are over: the steps
+    /// could have changed it.
+    static func statusScript(worktree: URL) -> String {
+        "cd \(SessionScript.quoted(worktree.path)) 2>/dev/null || exit 0\n" + changedLines + "\n"
+    }
+
+    /// The changes listed in what `prepareScript` or `statusScript` printed,
+    /// as `git status --porcelain` wrote them (such as `M a.swift`, `?? b`),
+    /// without the marker.
+    static func changed(in output: String) -> [String] {
+        output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(changedMarker) }
+            .map { $0.dropFirst(changedMarker.count).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     /// The base branch in what `prepareScript` printed: its last
@@ -196,7 +270,7 @@ enum LocalReviewRunner {
     // MARK: A step
 
     private static func runStep(
-        _ entry: Entry, worktree: URL, base: String, round: Int, earlier: [SessionTranscript.Finding], tag: String, stopFile: String,
+        _ entry: Entry, worktree: URL, base: String, done: Int, earlier: [SessionTranscript.Finding], tag: String, stopFile: String,
         limits: Limits, run: @escaping Runner
     ) async -> LocalReview.StepResult {
         let step = entry.step, participant = entry.participant
@@ -206,7 +280,7 @@ enum LocalReviewRunner {
         if let name = participant.unknownProvider {
             return failed(step, participant, "\(name) isn't a provider this Gannin knows, so it didn't run.")
         }
-        guard LocalReview.isOwedRound(step, round: round) else {
+        guard LocalReview.isOwed(step, done: done) else {
             return LocalReview.sittingOut(step, label: participant.label, provider: participant.provider.title)
         }
         let prompt = LocalReview.reviewPrompt(persona: participant.persona, base: base, earlier: earlier)

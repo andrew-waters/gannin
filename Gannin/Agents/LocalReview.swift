@@ -78,9 +78,20 @@ nonisolated enum LocalReview {
         /// They keep the push held (while a reviewer has a round left).
         var unconfirmed: [SessionTranscript.Finding] = []
         /// Reviewers whose rounds are used up: they didn't look at this round.
-        /// Rounds are counted per push, so a push held by a failing command
-        /// uses up a reviewer's rounds as a push held by its findings does.
         var sitOut: [String] = []
+        /// The files with changes that aren't committed, when there are any
+        /// (the first few, as `git status --porcelain` shows them). A round
+        /// reads the worktree as it stands but a push sends what is
+        /// committed, so the commit isn't cleared: what was reviewed isn't
+        /// what it holds.
+        var dirty: [String] = []
+        /// How many rounds each reviewer step has had once this round is
+        /// counted, by step id. Only a round a reviewer ran in, that wasn't
+        /// held by a failing command or uncommitted changes, counts: those are
+        /// held before the reviewers' work can be dealt with, and counting
+        /// them would run a reviewer's rounds out on code that was then
+        /// changed, so the new code goes unreviewed.
+        var charged: [String: Int] = [:]
     }
 
     // MARK: Steps
@@ -111,7 +122,13 @@ nonisolated enum LocalReview {
     /// runs for its rounds (`rounds(of:)`), then sits out the later ones.
     /// Commands run every round.
     static func isOwedRound(_ step: AgentStep, round: Int) -> Bool {
-        step.isCommand || round <= rounds(of: step)
+        isOwed(step, done: round - 1)
+    }
+
+    /// Whether a reviewer step is owed another round when it has had `done`:
+    /// it is until it has had its `rounds(of:)`. Commands always are.
+    static func isOwed(_ step: AgentStep, done: Int) -> Bool {
+        step.isCommand || done < rounds(of: step)
     }
 
     /// What a reviewer that has had all its rounds shows for this one.
@@ -196,16 +213,29 @@ nonisolated enum LocalReview {
     /// so the push stays held rather than clear on a review that didn't
     /// happen. A reviewer that never answered has no such findings, and
     /// doesn't hold the push (`StepResult.Status.failed`).
-    static func assess(_ results: [StepResult], steps: [AgentStep], round: Int, earlier: [SessionTranscript.Finding] = []) -> Verdict {
+    ///
+    /// `done` is how many rounds each reviewer step has had before this one,
+    /// by step id (none for a step not in it). Left out, every reviewer is
+    /// taken to have had the rounds before `round`, which is right while no
+    /// round has been held without them. A non-empty `dirty` (changes not
+    /// committed) keeps the round from clearing. `ran` are the ids of the
+    /// reviewer steps that actually ran (all of them when left out): one that
+    /// couldn't (a provider this build doesn't know) isn't counted a round.
+    static func assess(
+        _ results: [StepResult], steps: [AgentStep], round: Int, earlier: [SessionTranscript.Finding] = [],
+        done: [String: Int]? = nil, dirty: [String] = [], ran: Set<String>? = nil
+    ) -> Verdict {
+        func doneBefore(_ step: AgentStep) -> Int { done.map { $0[step.id] ?? 0 } ?? round - 1 }
+        func didRun(_ step: AgentStep) -> Bool { ran?.contains(step.id) ?? true }
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
         let unconfirmed = results.filter { $0.kind == .reviewer && $0.status == .failed }.flatMap { result in
             earlier.filter { $0.reviewer == result.label && holds($0, holdsAll: result.holdsAll) }
         }
         let anyHolding = !unconfirmed.isEmpty || results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
-        let roundsLeft = steps.contains { !$0.isCommand && round < rounds(of: $0) }
-        let isClear = commandsPass && (!anyHolding || !roundsLeft)
+        let roundsLeft = steps.contains { !$0.isCommand && doneBefore($0) + 1 < rounds(of: $0) }
+        let isClear = commandsPass && dirty.isEmpty && (!anyHolding || !roundsLeft)
         let sitOut = results.filter { result in
-            result.kind == .reviewer && steps.first { $0.id == result.stepID }.map { !isOwedRound($0, round: round) } == true
+            result.kind == .reviewer && steps.first { $0.id == result.stepID }.map { !isOwed($0, done: doneBefore($0)) } == true
         }.map(\.label)
         var results = results
         if !isClear && roundsLeft {
@@ -214,7 +244,17 @@ nonisolated enum LocalReview {
                 results[index].status = .holding
             }
         }
-        return Verdict(results: results, isClear: isClear, unconfirmed: isClear ? [] : unconfirmed, sitOut: sitOut)
+        // A round held by a failing command or uncommitted changes doesn't use
+        // up a reviewer's round (see `Verdict.charged`), nor does a step that
+        // didn't run.
+        var charged: [String: Int] = [:]
+        for step in steps where !step.isCommand { charged[step.id] = doneBefore(step) }
+        if commandsPass && dirty.isEmpty {
+            for step in steps where !step.isCommand && isOwed(step, done: doneBefore(step)) && didRun(step) {
+                charged[step.id] = doneBefore(step) + 1
+            }
+        }
+        return Verdict(results: results, isClear: isClear, unconfirmed: isClear ? [] : unconfirmed, sitOut: sitOut, dirty: dirty, charged: charged)
     }
 
     // MARK: What the reviewers and the session are told
@@ -240,7 +280,8 @@ nonisolated enum LocalReview {
     }
 
     /// What the session is told after a round: whether the push is clear or
-    /// held, the commands that failed, the reviewers that didn't answer (their
+    /// held, the commands that failed, any changes not committed, the
+    /// reviewers that didn't answer (their
     /// review didn't happen; they hold the push only for findings of theirs
     /// from earlier rounds that nothing has re-checked), the reviewers whose
     /// rounds were used up, the findings that hold it and the rest as
@@ -255,6 +296,10 @@ nonisolated enum LocalReview {
             .map { "- `\($0.label)`: \($0.summary)" }
         if !failed.isEmpty {
             out += "\n\nCommands that failed (make them pass):\n" + failed.joined(separator: "\n")
+        }
+        if !verdict.dirty.isEmpty {
+            out += "\n\nThe worktree has changes that aren't committed:\n" + verdict.dirty.map { "- \($0)" }.joined(separator: "\n")
+                + "\nThe reviewers read them, but a push sends only what's committed, so nothing was cleared. Commit them (or stash or remove them if they don't belong), then push again. A file a command generates belongs in git's ignore list, not in a commit."
         }
         if !silent.isEmpty {
             out += "\n\nReviewers that didn't answer, so their review didn't happen:\n" + silent.map { "- \($0.label): \($0.summary)" }.joined(separator: "\n")

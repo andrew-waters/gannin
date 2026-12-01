@@ -37,11 +37,34 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
     /// the same request read again isn't run twice. Cleared when a relaunch
     /// finds the round still running, so the request still on disk runs again.
     var requestToken: String?
-    /// What the agent is to be told when it next starts, after its session was
-    /// ended while a round ran: it was waiting for that round's message. Kept
-    /// here, not only in memory, so a quit before the restart doesn't lose it,
-    /// and cleared once the note has been sent.
-    var stoppedNote: String?
+    /// What the local review has said to the agent that hasn't been sent: it
+    /// was waiting for a round's message, or told its round was stopped, and
+    /// claude was busy, not running, or the app quit first. Kept here, not
+    /// only in memory (`SessionStore.pendingPrompts`), so none of that is
+    /// lost; cleared once it is sent, and when a new round starts, whose
+    /// message replaces it.
+    var owedMessage: String?
+    /// How many rounds each reviewer step has had in this check, by step id
+    /// (`LocalReview.Verdict.charged`). Counted again from nothing once a
+    /// commit has been let through.
+    var stepRounds: [String: Int] = [:]
+    /// The tag the round in hand runs under, which names its folders in the
+    /// temporary folder. Kept so a round whose scripts outlived a crash can
+    /// be found and stopped at the next launch.
+    var roundTag: String?
+    /// A push held that ran outside the session's worktree, which nothing was
+    /// reviewed for. Push Anyway is the way out of it. Replaced by the next
+    /// such request and cleared when it is let through; a round in the worktree
+    /// doesn't clear it, because that round doesn't decide this push (a harness
+    /// session's plan is pushed from the harness root, then its code from the
+    /// worktree).
+    var elsewhere: ElsewherePush?
+
+    /// A push held in a directory that isn't the session's worktree.
+    struct ElsewherePush: Codable, Hashable, Sendable {
+        var directory: String
+        var sha: String
+    }
 }
 
 extension LocalReviewRun {
@@ -53,6 +76,7 @@ extension LocalReviewRun {
     mutating func interrupt() {
         status = .idle
         round = max(round - 1, 0)
+        roundTag = nil
     }
 
     /// Every key is optional, so a build that adds a field still reads what an
@@ -67,12 +91,15 @@ extension LocalReviewRun {
             earlier: try container.decodeIfPresent([SessionTranscript.Finding].self, forKey: .earlier) ?? [],
             overridden: try container.decodeIfPresent(Bool.self, forKey: .overridden) ?? false,
             requestToken: try container.decodeIfPresent(String.self, forKey: .requestToken),
-            stoppedNote: try container.decodeIfPresent(String.self, forKey: .stoppedNote)
+            owedMessage: try container.decodeIfPresent(String.self, forKey: .owedMessage),
+            stepRounds: try container.decodeIfPresent([String: Int].self, forKey: .stepRounds) ?? [:],
+            roundTag: try container.decodeIfPresent(String.self, forKey: .roundTag),
+            elsewhere: try? container.decodeIfPresent(ElsewherePush.self, forKey: .elsewhere)
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case status, round, sha, results, earlier, overridden, requestToken, stoppedNote
+        case status, round, sha, results, earlier, overridden, requestToken, owedMessage, stepRounds, roundTag, elsewhere
     }
 }
 
@@ -83,6 +110,24 @@ extension CodeSession {
     /// Whether any of them is a reviewer, rather than a command: only a
     /// reviewer takes the place of the pair review's second agent.
     var localReviewHasReviewer: Bool { localReviewSteps.contains { !$0.isCommand } }
+
+    /// Whether the session should have its pushes wait for its workflow's local
+    /// review: an issue's own session (not a quick change or a scheduled run,
+    /// which nobody is there to answer for) whose workflow, as it was when the
+    /// session started, has a `local` stage, on this Mac outside a sandbox.
+    /// The hook and the reviewers run here, so a session in a sandbox or on a
+    /// server isn't gated. It reads only the session, so it can be asked
+    /// before the start script and settings are written.
+    var wantsGate: Bool {
+        canPairReview && !hasNoIssue && !isQuickChange && routineRun == nil
+            && !isRemote && !isSandboxed && !localReviewSteps.isEmpty
+    }
+
+    /// Whether the gate's reviewers will take the place of pair review's
+    /// second agent in this session, known from the start: the
+    /// `ready-for-review` script isn't written for it, and its brief doesn't
+    /// ask for it.
+    var gateReplacesPairReview: Bool { wantsGate && localReviewHasReviewer }
 }
 
 /// A round in progress, kept so a stop can reach what it started.
@@ -94,16 +139,9 @@ struct LocalRoundInProgress {
 
 extension SessionStore {
     /// Whether the session should have its pushes wait for its workflow's local
-    /// review: an issue's own session (not a quick change or a scheduled run,
-    /// which nobody is there to answer for) whose workflow, as it was when the
-    /// session started, has a `local` stage, on this Mac outside a sandbox.
-    /// The hook and the reviewers run here, so a session in a sandbox or on a
-    /// server isn't gated. This decides what goes in the settings claude is
-    /// started with; `gatesPushes` is whether it was.
-    func wantsGate(_ session: CodeSession) -> Bool {
-        session.canPairReview && !session.hasNoIssue && !session.isQuickChange && session.routineRun == nil
-            && !session.isRemote && !session.isSandboxed && !session.localReviewSteps.isEmpty
-    }
+    /// review (`CodeSession.wantsGate`). This decides what goes in the
+    /// settings claude is started with; `gatesPushes` is whether it was.
+    func wantsGate(_ session: CodeSession) -> Bool { session.wantsGate }
 
     /// Whether the session's pushes wait for the local review now: it wants
     /// the gate and its claude was started with the hook. A session that
@@ -139,11 +177,48 @@ extension SessionStore {
         guard let root = Self.worktree(for: session), Self.isWithin(request.worktree, root) else {
             localDroppedTokens[id, default: []].insert(request.token)
             Self.removeRequestFile(inBackground: Self.directory(for: id))
+            // Kept with the session, so the panel can offer Push Anyway for it:
+            // the agent may not be able to push from inside the worktree.
+            var run = session.localReview ?? LocalReviewRun()
+            run.elsewhere = LocalReviewRun.ElsewherePush(directory: request.worktree, sha: request.sha)
+            update(id) { $0.localReview = run }
             let path = Self.worktreePath(for: session)
-            deliver("Gannin's local review only covers this session's worktree, \(path). That push ran in \(request.worktree), so nothing was reviewed and it is still held. Push from inside \(path) (cd into it, or use git -C with its path).", to: id)
+            tellLocalReview("Gannin's local review only covers this session's worktree, \(path). That push ran in \(request.worktree), so nothing was reviewed and it is still held. Push from inside \(path) (cd into it, or use git -C with its path).", to: id)
             return
         }
         startLocalRound(id, request)
+    }
+
+    /// Says `text` to the agent now if claude is waiting for a prompt, else
+    /// keeps it with the session (`LocalReviewRun.owedMessage`) and sends it
+    /// when claude is next ready, which can be after a relaunch.
+    func tellLocalReview(_ text: String, to id: UUID) {
+        if isRunning(id), state(id) == .idle {
+            submit(text, to: id)
+        } else {
+            queueLocalReview(text, for: id)
+        }
+    }
+
+    /// Keeps `text` for the agent's next prompt, in memory and with the session.
+    func queueLocalReview(_ text: String, for id: UUID) {
+        pendingPrompts[id] = [pendingPrompts[id], text].compactMap { $0 }.joined(separator: "\n\n")
+        update(id) { session in
+            var run = session.localReview ?? LocalReviewRun()
+            run.owedMessage = [run.owedMessage, text].compactMap { $0 }.joined(separator: "\n\n")
+            session.localReview = run
+        }
+    }
+
+    /// Takes back what the review owes the agent but hasn't sent: a new round
+    /// is about to say something that replaces it (the agent pushed again, so
+    /// it is not waiting on what was queued).
+    private func forgetOwedMessage(of id: UUID, in run: inout LocalReviewRun) {
+        guard let owed = run.owedMessage else { return }
+        run.owedMessage = nil
+        guard let pending = pendingPrompts[id] else { return }
+        let rest = pending.replacingOccurrences(of: owed, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingPrompts[id] = rest.isEmpty ? nil : rest
     }
 
     /// Whether `path` is `folder` or inside it, symbolic links followed (the
@@ -162,23 +237,35 @@ extension SessionStore {
             run.round = 0
             run.earlier = []
             run.overridden = false
+            run.stepRounds = [:]
         }
         let round = run.round + 1
+        let tag = UUID().uuidString
         run.status = .running
         run.round = round
         run.sha = request.sha
         run.results = []
         run.requestToken = request.token
+        run.roundTag = tag
+        // The agent pushed, so it isn't waiting on what was queued for it.
+        forgetOwedMessage(of: id, in: &run)
         update(id) { $0.localReview = run }
+        // Written now, not after the save delay, so the tag a recovery needs is
+        // on disk before the round's scripts start (the write is still asynchronous).
+        saveNow()
 
         let setup = session.harnessRepo.map { HarnessConfig(repo: $0) }
         let specialists = setup.map { self.specialists(org: session.org, setup: $0) } ?? [:]
         let entries = LocalReviewRunner.entries(stages: session.workflow?.local ?? [], specialists: specialists)
-        let tag = UUID().uuidString
         let earlier = run.earlier
+        let done = run.stepRounds
         let runner = localReviewRunner
+        // What a crash left running from an earlier round must be gone before
+        // this one starts, or its commands run beside the same commands here.
+        let recovery = localRecovery
         let task = Task {
-            let verdict = await LocalReviewRunner.round(worktree: URL(filePath: request.worktree), entries: entries, round: round, earlier: earlier, tagPrefix: tag, run: runner)
+            await recovery?.value
+            let verdict = await LocalReviewRunner.round(worktree: URL(filePath: request.worktree), entries: entries, round: round, done: done, earlier: earlier, tagPrefix: tag, run: runner)
             await finishLocalRound(id, request: request, round: round, verdict: verdict, tag: tag)
         }
         localRounds[id] = LocalRoundInProgress(task: task, entries: entries, tag: tag)
@@ -208,12 +295,14 @@ extension SessionStore {
                 stopped.round = round
                 stopped.results = verdict.results
                 update(id) { $0.localReview = stopped }
-                deliver("Gannin's local review had cleared \(request.sha.prefix(7)) when it was stopped, so the push goes through: push when you're ready.", to: id)
+                tellLocalReview("Gannin's local review had cleared \(request.sha.prefix(7)) when it was stopped, so the push goes through: push when you're ready.", to: id)
             }
             return end()
         }
         run.results = verdict.results
         run.earlier += verdict.results.flatMap(\.findings)
+        run.stepRounds = verdict.charged
+        run.roundTag = nil
         run.status = verdict.isClear ? .clear : .holding
         var message = LocalReview.message(round: round, sha: request.sha, verdict: verdict)
         if let problem {
@@ -221,6 +310,8 @@ extension SessionStore {
             run.status = .holding
             message += "\n\nGannin couldn't record that this commit is clear (\(problem)), so the push is still held."
         }
+        // The commit is let through now, so a push of it held from elsewhere isn't held any more.
+        if run.status == .clear, run.elsewhere?.sha == request.sha { run.elsewhere = nil }
         update(id) { $0.localReview = run }
         // Whatever request is in the file now was written while this round ran,
         // by an agent told to wait for this message: its next push will write
@@ -228,7 +319,7 @@ extension SessionStore {
         // still under way is dropped, not run.
         await Self.removeRequestFile(in: directory)
         end()
-        deliver(message, to: id)
+        tellLocalReview(message, to: id)
     }
 
     /// Lets `sha` through the gate: the hook reads it from `gate-clear` in the
@@ -297,7 +388,7 @@ extension SessionStore {
             // Gone while it wrote, or a round for a newer commit has started.
             guard sessions[id]?.localReview?.sha == sha else { return }
             if let problem {
-                deliver("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
+                tellLocalReview("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
                 return
             }
             // The agent may have pushed this commit again while it wrote, and
@@ -307,8 +398,30 @@ extension SessionStore {
             guard var run = sessions[id]?.localReview else { return }
             run.status = .clear
             run.overridden = true
+            if run.elsewhere?.sha == sha { run.elsewhere = nil }
             update(id) { $0.localReview = run }
-            deliver("Gannin is letting \(sha.prefix(7)) through without waiting for its local review: push when you're ready.", to: id)
+            tellLocalReview("Gannin is letting \(sha.prefix(7)) through without waiting for its local review: push when you're ready.", to: id)
+        }
+    }
+
+    /// Lets through a push that was held in a directory outside the session's
+    /// worktree (`LocalReviewRun.elsewhere`), which no round reviewed. The
+    /// hook reads `gate-clear` by commit, whichever directory it was run in,
+    /// so the commit that directory's HEAD was at is written there. Does
+    /// nothing if `sha` isn't the held push any more (a newer request
+    /// replaced it).
+    func pushAnywayElsewhere(_ id: UUID, sha: String) {
+        guard let session = sessions[id], gatesPushes(session), let held = session.localReview?.elsewhere, held.sha == sha else { return }
+        let record = localReviewRecord
+        Task {
+            let problem = await record(sha, Self.directory(for: id))
+            guard sessions[id]?.localReview?.elsewhere?.sha == sha else { return }
+            if let problem {
+                tellLocalReview("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
+                return
+            }
+            update(id) { $0.localReview?.elsewhere = nil }
+            tellLocalReview("Gannin is letting \(sha.prefix(7)), pushed from \(held.directory), through without a review: push when you're ready.", to: id)
         }
     }
 

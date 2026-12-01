@@ -545,6 +545,14 @@ final class SessionStore {
     /// Writes a commit to `gate-clear` in a session's folder off the main
     /// actor: nil when it did, else why it couldn't. Replaced in tests.
     @ObservationIgnored var localReviewRecord: @Sendable (String, URL) async -> String? = { await SessionStore.record(clear: $0, in: $1) }
+    /// Runs a script that stops what a round started and left running when
+    /// Gannin died (`LocalReviewRunner.recoveryScript`). Replaced in tests.
+    @ObservationIgnored var localReviewRecover: @Sendable (String) async -> Void = { script in
+        await Task.detached { _ = ScriptRunner.run(script, place: .local) }.value
+    }
+    /// Stopping what rounds left running at the last launch, which a new
+    /// round waits for before it starts.
+    @ObservationIgnored var localRecovery: Task<Void, Never>?
     /// A project's agent workflows: the team's, from its harness's team
     /// data (with what's pending on top), and the user's own; set by the app.
     @ObservationIgnored var agentWorkflows: (String, HarnessConfig) -> WorkflowLibrary = { _, _ in WorkflowLibrary() }
@@ -617,6 +625,8 @@ final class SessionStore {
         files = AsyncFileWriter(directory: directory, fileURL: { _ in directory.appending(path: "Sessions.json") })
         self.saveDelay = saveDelay
         self.defaults = defaults
+        // The tags of rounds that were running when Gannin last stopped.
+        var interruptedRounds: [String] = []
         if let data = try? Data(contentsOf: directory.appending(path: "Sessions.json")),
            let saved = try? JSONDecoder().decode([CodeSession].self, from: data) {
             sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
@@ -627,6 +637,7 @@ final class SessionStore {
                 // message, so forgetting the token lets that request run again,
                 // as the round it never finished.
                 if session.localReview?.status == .running {
+                    if let tag = session.localReview?.roundTag { interruptedRounds.append(tag) }
                     session.localReview?.interrupt()
                     session.localReview?.requestToken = nil
                 }
@@ -637,9 +648,19 @@ final class SessionStore {
             })
         }
         for session in sessions.values { Self.noteFolder(of: session) }
-        // A note for an agent whose session ended during a round, not yet sent.
+        // What the local review owed an agent and hadn't sent (a round's
+        // message, or that its round was stopped) when Gannin last stopped.
         for session in sessions.values {
-            if let note = session.localReview?.stoppedNote { pendingPrompts[session.id] = note }
+            if let owed = session.localReview?.owedMessage { pendingPrompts[session.id] = owed }
+        }
+        // What those rounds' scripts started may still be running (Gannin
+        // crashed or was killed, so nothing stopped them): stop it before a
+        // round runs the same commands again.
+        if !interruptedRounds.isEmpty {
+            localRecovery = Task { [interruptedRounds] in
+                let recover = self.localReviewRecover
+                for tag in interruptedRounds { await recover(LocalReviewRunner.recoveryScript(tagPrefix: tag)) }
+            }
         }
         SandboxCredentials.removeStoredSubscriptionToken()
         noteSandboxedHarnesses()
@@ -1002,15 +1023,13 @@ final class SessionStore {
     /// under way, which nothing is left to answer. The worktree stays. The
     /// agent was told to wait for that round's message, so it is told the round
     /// was stopped when it next starts, not left waiting. The note is kept with
-    /// the session (`LocalReviewRun.stoppedNote`), so quitting before that
+    /// the session (`LocalReviewRun.owedMessage`), so quitting before that
     /// start doesn't lose it.
     func end(_ id: UUID) {
         let stopped = cancelLocalReview(id)
         terminals[id]?.terminate()
         if let stopped {
-            let note = "Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked."
-            pendingPrompts[id] = [pendingPrompts[id], note].compactMap { $0 }.joined(separator: "\n\n")
-            update(id) { $0.localReview?.stoppedNote = note }
+            queueLocalReview("Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked.", for: id)
         }
     }
 
@@ -1278,9 +1297,10 @@ final class SessionStore {
         try? await SandboxLaunch.credentials(org: org).get()
     }
 
-    /// What a session's claude runs without asking: the pair review's script.
+    /// What a session's claude runs without asking: the pair review's script,
+    /// unless the session has none (`CodeSession.gateReplacesPairReview`).
     private static func allowedCommands(_ session: CodeSession) -> [String] {
-        session.canPairReview ? [session.readyForReviewScript, "./" + session.readyForReviewScript] : []
+        session.canPairReview && !session.gateReplacesPairReview ? [session.readyForReviewScript, "./" + session.readyForReviewScript] : []
     }
 
     func changeCount(_ id: UUID) -> Int { changeCounts[id] ?? 0 }

@@ -55,6 +55,9 @@ nonisolated enum GroupedRun {
             command + " &",
             "pid=$!",
             #"echo $pid > "$d/pid""#,
+            // When that process started, so `recoveryScript` can tell it from
+            // an unrelated one that was given the same pid since.
+            #"ps -o lstart= -p $pid > "$d/started" 2>/dev/null"#,
             // Stopped in the moment before the pid was written.
             "stopped && kill -TERM -$pid 2>/dev/null",
             // Its output goes nowhere, so it can't hold the script's open.
@@ -68,6 +71,39 @@ nonisolated enum GroupedRun {
             "kill -TERM -$watchdog 2>/dev/null",
             "kill -TERM -$pid 2>/dev/null",
         ]
+    }
+
+    /// A bash script that stops every run of a round `tagPrefix` named that
+    /// is still going, and removes their folders and the round's. It is for
+    /// a round whose script died with the app (a crash, a kill): the scripts
+    /// were children of Gannin, and what they started runs on in a process
+    /// group of its own, to its time limit.
+    ///
+    /// A group is stopped only if the process leading it started when the
+    /// run's `started` file says it did, so a pid the system has since given
+    /// to something else is left alone. The run's own script, if it is still
+    /// there, sees `cancel` and ends. A group asked to end (TERM) is given
+    /// `killGrace` seconds, then killed.
+    static func recoveryScript(tagPrefix: String) -> String {
+        let name = WorktreeCopy.safeName(tagPrefix)
+        return [
+            #"t="${TMPDIR:-/tmp}""#,
+            "for d in \"$t\"/gannin-*.\(name)-*; do",
+            #"  [ -d "$d" ] || continue"#,
+            #"  touch "$d/cancel" 2>/dev/null"#,
+            #"  if read -r pid < "$d/pid" 2>/dev/null && [ -n "$pid" ]; then"#,
+            #"    now=$(ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
+            #"    if [ -n "$now" ] && [ "$now" = "$was" ]; then"#,
+            #"      kill -TERM -- "-$pid" 2>/dev/null"#,
+            #"      n=0; while [ $n -lt \#(killGrace) ] && kill -0 -- "-$pid" 2>/dev/null; do sleep 1; n=$((n + 1)); done"#,
+            #"      kill -KILL -- "-$pid" 2>/dev/null"#,
+            "    fi",
+            "  fi",
+            #"  rm -rf "$d""#,
+            "done",
+            "rm -rf \"$t\"/gannin-local-review.\(name)",
+            "exit 0",
+        ].joined(separator: "\n") + "\n"
     }
 
     /// A bash script that stops the run in `folder`: the program and

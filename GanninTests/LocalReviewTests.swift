@@ -82,6 +82,61 @@ struct LocalReviewTests {
         #expect(LocalReview.sittingOut(reviewStep(rounds: 3), label: "Sec", provider: "Claude Code").summary == "Its 3 rounds are done.")
     }
 
+    // MARK: Rounds are counted per review
+
+    @Test func aRoundHeldByAFailingCommandDoesntUseUpTheReviewersRound() {
+        let steps = [AgentStep(id: "c", command: "make test"), reviewStep("r", rounds: 2)]
+        // The reviewer has had no round yet, though this is the third push.
+        let held = LocalReview.assess([command("make test", passed: false), reviewer("r")], steps: steps, round: 3, done: ["r": 0])
+        #expect(!held.isClear)
+        #expect(held.charged["r"] == 0)
+        #expect(held.sitOut.isEmpty)
+        // Once the commands pass the round counts, and the reviewer is still owed its second.
+        let passing = LocalReview.assess([command("make test"), reviewer("r")], steps: steps, round: 4, done: ["r": 0])
+        #expect(passing.isClear && passing.charged["r"] == 1)
+        let second = LocalReview.assess([command("make test"), reviewer("r", [finding("a.swift", 3, "major", "Off by one")])], steps: steps, round: 5, done: ["r": 1])
+        #expect(second.charged["r"] == 2)
+        // A major in the reviewer's last round no longer holds.
+        #expect(second.isClear)
+    }
+
+    @Test func aReviewerWithItsRoundsUsedSitsOutAndKeepsItsCount() {
+        let steps = [reviewStep("r", rounds: 1)]
+        let verdict = LocalReview.assess([LocalReview.sittingOut(steps[0], label: "Sec", provider: "Claude Code")], steps: steps, round: 4, done: ["r": 1])
+        #expect(verdict.sitOut == ["Sec"])
+        #expect(verdict.charged["r"] == 1)
+    }
+
+    @Test func aReviewerThatDidntRunIsNotCountedARound() {
+        let steps = [reviewStep("r", rounds: 3)]
+        let failed = LocalReview.StepResult(stepID: "r", label: "codex", kind: .reviewer, provider: "codex", status: .failed, summary: "It didn't run.")
+        let verdict = LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0], ran: [])
+        #expect(verdict.charged["r"] == 0)
+        // One that ran and failed was asked, so it is counted.
+        #expect(LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0], ran: ["r"]).charged["r"] == 1)
+    }
+
+    @Test func changesNotCommittedKeepARoundFromClearingOrCounting() {
+        let steps = [reviewStep("r", rounds: 1)]
+        let verdict = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], dirty: ["M a.swift", "?? b.swift"])
+        #expect(!verdict.isClear)
+        #expect(verdict.dirty == ["M a.swift", "?? b.swift"])
+        #expect(verdict.charged["r"] == 0)
+        // Even a reviewer on its last round, whose findings no longer hold.
+        let major = reviewer("r", [finding("a.swift", 3, "major", "Off by one")])
+        #expect(!LocalReview.assess([major], steps: steps, round: 1, done: ["r": 0], dirty: ["M a.swift"]).isClear)
+        #expect(LocalReview.assess([major], steps: steps, round: 1, done: ["r": 0]).isClear)
+    }
+
+    @Test func theMessageSaysWhatIsntCommittedAndWhatToDo() {
+        let steps = [reviewStep("r", rounds: 3)]
+        let verdict = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], dirty: ["M a.swift", "?? b.swift"])
+        let message = LocalReview.message(round: 1, sha: "abc1234567", verdict: verdict)
+        #expect(message.contains("holds the push"))
+        #expect(message.contains("- M a.swift") && message.contains("- ?? b.swift"))
+        #expect(message.contains("Commit them"))
+    }
+
     // MARK: Findings
 
     @Test func findingsAreReadLeniently() throws {

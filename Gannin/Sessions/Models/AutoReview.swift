@@ -594,10 +594,21 @@ extension SessionStore {
 
     /// A prompt waiting for claude to start, sent now it's ready.
     func sendPendingPrompt(_ id: UUID) {
-        guard let prompt = pendingPrompts.removeValue(forKey: id) else { return }
-        // The local review's note is part of it, and is sent now.
-        if sessions[id]?.localReview?.stoppedNote != nil { update(id) { $0.localReview?.stoppedNote = nil } }
+        let owed = sessions[id]?.localReview?.owedMessage
+        guard let prompt = Self.prompt(pendingPrompts.removeValue(forKey: id), owing: owed) else { return }
+        if owed != nil { update(id) { $0.localReview?.owedMessage = nil } }
         submit(prompt, to: id)
+    }
+
+    /// The prompt to send: `pending`, with what the local review `owed` the
+    /// agent put first unless `pending` already holds it. Other writers (pair
+    /// review findings, a review's prompt) replace `pendingPrompts[id]`
+    /// outright, so the owed message can be missing from it, and clearing it
+    /// as sent would lose it. Nil when there is nothing to send.
+    static func prompt(_ pending: String?, owing owed: String?) -> String? {
+        guard let owed, !owed.isEmpty else { return pending }
+        guard let pending, !pending.isEmpty else { return owed }
+        return pending.contains(owed) ? pending : owed + "\n\n" + pending
     }
 
     /// Logs something for the catch-up; already seen if you're looking at

@@ -133,8 +133,8 @@ struct LocalReviewRunnerTests {
         #expect(verdict.results[1].status == .holding)
         #expect(verdict.results[1].provider == "Claude Code")
         #expect(verdict.results[1].findings.map(\.reviewer) == ["sec"])
-        // The base branch, the command, the reviewer and the round's clean-up.
-        #expect(log.all.count == 4)
+        // The base branch, the command, the reviewer, the worktree's state and the round's clean-up.
+        #expect(log.all.count == 5)
         #expect(log.all.contains { $0.contains("gannin-command.t1-0") && $0.contains(base64("npm test")) })
         let prompt = LocalReview.reviewPrompt(persona: "", base: "origin/develop", earlier: [])
         #expect(log.all.contains { $0.contains(base64(prompt)) && $0.contains("--disallowedTools") })
@@ -635,6 +635,194 @@ struct LocalReviewRunnerTests {
         #expect(Date.now.timeIntervalSince(started) < 15)
         #expect(await isGone(command))
         #expect(tmpIsEmpty(box))
+    }
+
+    @Test func cancellingTheTaskAloneStopsTheCommandAndTheRoundReturnsPromptly() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let steps = commandEntry("echo $$ > '\(box.file("pid").path)'; exec sleep 300")
+        let runner = realRunner(box.environment), worktree = box.worktree
+        let task = Task { await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 1, earlier: [], tagPrefix: "cancel-alone", run: runner) }
+        #expect(await waitFor(box.file("pid")))
+        let command = try pid(in: box.file("pid"))
+
+        // No cancel script is run by the test: the round stops what it started itself.
+        let cancelled = Date.now
+        task.cancel()
+        let verdict = await task.value
+
+        #expect(verdict.results[0].summary == "Stopped.")
+        #expect(Date.now.timeIntervalSince(cancelled) < 5)
+        #expect(await isGone(command))
+        #expect(tmpIsEmpty(box))
+    }
+
+    // MARK: A round whose scripts outlived the app
+
+    /// Starts `command` as a round's command step would run it, then kills the
+    /// script that runs it, as a crash of the app does, leaving the command.
+    private func orphan(_ command: String, tagPrefix: String, _ box: Box) async throws -> Int32 {
+        let script = LocalReviewRunner.commandScript(command, in: box.worktree, tag: "\(tagPrefix)-0", timeout: 300)
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/bash")
+        process.arguments = ["-s"]
+        process.environment = box.environment
+        let input = Pipe()
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        input.fileHandleForWriting.write(Data(script.utf8))
+        try input.fileHandleForWriting.close()
+        #expect(await waitFor(box.file("pid")))
+        #expect(await waitFor(box.tmp.appending(path: "gannin-command.\(tagPrefix)-0/started")))
+        let command = try pid(in: box.file("pid"))
+        kill(process.processIdentifier, SIGKILL)
+        process.waitUntilExit()
+        return command
+    }
+
+    @Test func aCommandLeftRunningByADeadAppIsStoppedByRecovery() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let command = try await orphan("echo $$ > '\(box.file("pid").path)'; exec sleep 300", tagPrefix: "dead-app", box)
+        defer { kill(command, SIGKILL) }
+        // The script that ran it is gone, and nothing else stops it.
+        #expect(kill(command, 0) == 0)
+
+        let run = try await bash(LocalReviewRunner.recoveryScript(tagPrefix: "dead-app"), environment: box.environment)
+
+        #expect(run.status == 0)
+        #expect(await isGone(command))
+        // Its folder, which nothing else would remove, goes too.
+        #expect(tmpIsEmpty(box))
+    }
+
+    @Test func recoveryLeavesAProcessThatIsNotTheOneTheRunStarted() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let command = try await orphan("echo $$ > '\(box.file("pid").path)'; exec sleep 300", tagPrefix: "reused", box)
+        defer { kill(command, SIGKILL) }
+        // The pid now belongs to something that started at another time.
+        try "Mon Jan  1 00:00:00 2001\n".write(to: box.tmp.appending(path: "gannin-command.reused-0/started"), atomically: true, encoding: .utf8)
+
+        _ = try await bash(LocalReviewRunner.recoveryScript(tagPrefix: "reused"), environment: box.environment)
+
+        #expect(kill(command, 0) == 0)
+        #expect(tmpIsEmpty(box))
+    }
+
+    @Test func recoveryOnlyStopsTheRoundItWasAskedAbout() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let command = try await orphan("echo $$ > '\(box.file("pid").path)'; exec sleep 300", tagPrefix: "other-round", box)
+        defer { kill(command, SIGKILL) }
+
+        _ = try await bash(LocalReviewRunner.recoveryScript(tagPrefix: "another-round"), environment: box.environment)
+
+        #expect(kill(command, 0) == 0)
+        #expect(FileManager.default.fileExists(atPath: box.tmp.appending(path: "gannin-command.other-round-0").path))
+    }
+
+    // MARK: Changes that aren't committed
+
+    @Test func changesNotCommittedAreReadFromARealWorktree() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        makeRepo(box)
+        let prepare = LocalReviewRunner.prepareScript(worktree: box.worktree, tagPrefix: "d")
+        var run = try await bash(prepare, environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
+
+        try "work in progress\n".write(to: box.worktree.appending(path: "a.txt"), atomically: true, encoding: .utf8)
+        try "new\n".write(to: box.worktree.appending(path: "new.txt"), atomically: true, encoding: .utf8)
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(Set(LocalReviewRunner.changed(in: run.output)) == ["M a.txt", "?? new.txt"])
+        // The base is still read from the same output.
+        run = try await bash(prepare, environment: box.environment)
+        #expect(Set(LocalReviewRunner.changed(in: run.output)) == ["M a.txt", "?? new.txt"])
+        #expect(LocalReviewRunner.base(in: run.output) == "origin/main")
+        // A folder that isn't a repository has no changes to list.
+        run = try await bash(LocalReviewRunner.statusScript(worktree: box.root.appending(path: "bin")), environment: box.environment)
+        #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
+    }
+
+    @Test func aRoundOnAWorktreeWithChangesNotCommittedDoesntClear() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        makeRepo(box)
+        try "work in progress\n".write(to: box.worktree.appending(path: "a.txt"), atomically: true, encoding: .utf8)
+        let dirty = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("true"), round: 1, earlier: [], tagPrefix: "dirty", run: realRunner(box.environment))
+        #expect(dirty.results[0].status == .done)
+        #expect(!dirty.isClear)
+        #expect(dirty.dirty == ["M a.txt"])
+
+        // Committed, the same round clears.
+        Self.run(["/usr/bin/git", "commit", "-q", "-a", "-m", "work"], in: box.worktree, environment: box.environment)
+        let clean = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("true"), round: 1, earlier: [], tagPrefix: "clean", run: realRunner(box.environment))
+        #expect(clean.isClear && clean.dirty.isEmpty)
+
+        // A command that writes an untracked file (coverage output, a cache) doesn't hold the round it ran in: it isn't pushed.
+        let leaves = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("touch generated.txt"), round: 1, earlier: [], tagPrefix: "leaves", run: realRunner(box.environment))
+        #expect(leaves.isClear && leaves.dirty.isEmpty)
+        // The next round starts with it there, and holds, until it is ignored.
+        let next = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("true"), round: 1, earlier: [], tagPrefix: "next", run: realRunner(box.environment))
+        #expect(!next.isClear && next.dirty == ["?? generated.txt"])
+        let exclude = box.root.appending(path: "main/.git/info/exclude")
+        try FileManager.default.createDirectory(at: exclude.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "generated.txt\n".write(to: exclude, atomically: true, encoding: .utf8)
+        let ignored = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("true"), round: 1, earlier: [], tagPrefix: "ignored2", run: realRunner(box.environment))
+        #expect(ignored.isClear)
+        // A command that rewrites a tracked file holds: the commit isn't what passed.
+        let rewrites = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("echo x >> a.txt"), round: 1, earlier: [], tagPrefix: "rewrites", run: realRunner(box.environment))
+        #expect(!rewrites.isClear)
+        #expect(rewrites.dirty == ["M a.txt"])
+        #expect(tmpIsEmpty(box))
+    }
+
+    @Test func filesGanninWritesIntoTheWorktreeDontMakeItLookChanged() async throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        makeRepo(box)
+        // The start script keeps `.gannin/` out of git through the repository's `info/exclude`.
+        let common = box.root.appending(path: "main/.git/info")
+        try FileManager.default.createDirectory(at: common, withIntermediateDirectories: true)
+        try ".gannin/\n".write(to: common.appending(path: "exclude"), atomically: true, encoding: .utf8)
+        let gannin = box.worktree.appending(path: ".gannin")
+        try FileManager.default.createDirectory(at: gannin, withIntermediateDirectories: true)
+        try "brief\n".write(to: gannin.appending(path: "brief.md"), atomically: true, encoding: .utf8)
+        try "{}\n".write(to: gannin.appending(path: "settings.json"), atomically: true, encoding: .utf8)
+
+        let verdict = await LocalReviewRunner.round(worktree: box.worktree, entries: commandEntry("true"), round: 1, earlier: [], tagPrefix: "ignored", run: realRunner(box.environment))
+        #expect(verdict.isClear && verdict.dirty.isEmpty)
+    }
+
+    @Test func aReviewerIsCountedARoundOnlyWhenNoCommandHeldTheRound() async {
+        let log = Scripts()
+        let steps = entries([AgentStep(id: "t", command: "npm test"), AgentStep(id: "r", specialist: "sec")])
+        var answers = Answers()
+        answers.command = (1, "boom", "")
+        // The reviewer reads the code each time, and its rounds aren't used up.
+        let held = await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 3, done: ["r": 0], earlier: [], tagPrefix: "t1", run: fake(log, answers))
+        #expect(!held.isClear)
+        #expect(log.all.contains { $0.contains("--allowedTools") })
+        #expect(held.charged["r"] == 0)
+        // With the command passing, the round counts for it.
+        let passing = await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 4, done: ["r": 0], earlier: [], tagPrefix: "t1", run: fake(log))
+        #expect(passing.isClear && passing.charged["r"] == 1)
+        // A reviewer that has had its rounds sits out, and keeps its count.
+        let logOut = Scripts()
+        let out = await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 9, done: ["r": 3], earlier: [], tagPrefix: "t1", run: fake(logOut))
+        #expect(!logOut.all.contains { $0.contains("--allowedTools") })
+        #expect(out.sitOut == ["sec"])
+        #expect(out.charged["r"] == 3)
+    }
+
+    @Test func aReviewerStepWithAnUnknownProviderIsNotCountedARound() async {
+        let log = Scripts()
+        let steps = entries([AgentStep(id: "x", provider: "codex")])
+        let verdict = await LocalReviewRunner.round(worktree: worktree, entries: steps, round: 1, done: ["x": 0], earlier: [], tagPrefix: "t1", run: fake(log))
+        #expect(verdict.charged["x"] == 0)
     }
 
     @Test func aChildACommandLeavesRunningCantHoldTheRound() async throws {
