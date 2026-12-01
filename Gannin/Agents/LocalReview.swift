@@ -24,6 +24,12 @@ nonisolated enum LocalReview {
         enum Kind: String, Codable, Sendable {
             case command
             case reviewer
+
+            /// A kind a newer build wrote reads as a reviewer, so the result
+            /// (and the check it is in) is still read.
+            nonisolated init(from decoder: Decoder) throws {
+                self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .reviewer
+            }
         }
 
         enum Status: String, Codable, Sendable {
@@ -35,6 +41,12 @@ nonisolated enum LocalReview {
             case failed
             /// A reviewer with a finding that holds the push.
             case holding
+
+            /// A status a newer build wrote reads as failed, the one that
+            /// claims nothing about the work.
+            nonisolated init(from decoder: Decoder) throws {
+                self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .failed
+            }
         }
 
         var stepID: String
@@ -61,6 +73,14 @@ nonisolated enum LocalReview {
         /// marked `holding`.
         var results: [StepResult]
         var isClear: Bool
+        /// Findings from earlier rounds that hold the push and whose reviewer
+        /// gave no answer this round, so nothing has said they are dealt with.
+        /// They keep the push held (while a reviewer has a round left).
+        var unconfirmed: [SessionTranscript.Finding] = []
+        /// Reviewers whose rounds are used up: they didn't look at this round.
+        /// Rounds are counted per push, so a push held by a failing command
+        /// uses up a reviewer's rounds as a push held by its findings does.
+        var sitOut: [String] = []
     }
 
     // MARK: Steps
@@ -169,11 +189,24 @@ nonisolated enum LocalReview {
     /// the push, which they are only while a round is left. When a failed
     /// command alone holds it, the findings are still sent, but a reviewer
     /// that won't look again isn't marked as holding.
-    static func assess(_ results: [StepResult], steps: [AgentStep], round: Int) -> Verdict {
+    ///
+    /// `earlier` are the findings of the rounds before. One that holds the
+    /// push, from a reviewer that gave no answer this round, is still open:
+    /// that reviewer was asked to check whether it is dealt with and didn't,
+    /// so the push stays held rather than clear on a review that didn't
+    /// happen. A reviewer that never answered has no such findings, and
+    /// doesn't hold the push (`StepResult.Status.failed`).
+    static func assess(_ results: [StepResult], steps: [AgentStep], round: Int, earlier: [SessionTranscript.Finding] = []) -> Verdict {
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
-        let anyHolding = results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
+        let unconfirmed = results.filter { $0.kind == .reviewer && $0.status == .failed }.flatMap { result in
+            earlier.filter { $0.reviewer == result.label && holds($0, holdsAll: result.holdsAll) }
+        }
+        let anyHolding = !unconfirmed.isEmpty || results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
         let roundsLeft = steps.contains { !$0.isCommand && round < rounds(of: $0) }
         let isClear = commandsPass && (!anyHolding || !roundsLeft)
+        let sitOut = results.filter { result in
+            result.kind == .reviewer && steps.first { $0.id == result.stepID }.map { !isOwedRound($0, round: round) } == true
+        }.map(\.label)
         var results = results
         if !isClear && roundsLeft {
             for index in results.indices where results[index].kind == .reviewer
@@ -181,7 +214,7 @@ nonisolated enum LocalReview {
                 results[index].status = .holding
             }
         }
-        return Verdict(results: results, isClear: isClear)
+        return Verdict(results: results, isClear: isClear, unconfirmed: isClear ? [] : unconfirmed, sitOut: sitOut)
     }
 
     // MARK: What the reviewers and the session are told
@@ -208,22 +241,30 @@ nonisolated enum LocalReview {
 
     /// What the session is told after a round: whether the push is clear or
     /// held, the commands that failed, the reviewers that didn't answer (their
-    /// review didn't happen, though they don't hold the push), the findings
-    /// that hold it and the rest as suggestions that need no further round.
+    /// review didn't happen; they hold the push only for findings of theirs
+    /// from earlier rounds that nothing has re-checked), the reviewers whose
+    /// rounds were used up, the findings that hold it and the rest as
+    /// suggestions that need no further round.
     static func message(round: Int, sha: String, verdict: Verdict) -> String {
         let short = String(sha.prefix(7))
+        let silent = verdict.results.filter { $0.kind == .reviewer && $0.status == .failed }
         var out = verdict.isClear
-            ? "Gannin's local review is clear for \(short) (round \(round)): push when you're ready."
+            ? "Gannin's local review is clear for \(short) (round \(round))\(silent.isEmpty ? "" : ", though a reviewer didn't answer (below)"): push when you're ready."
             : "Gannin's local review, round \(round), on \(short), holds the push."
         let failed = verdict.results.filter { $0.kind == .command && $0.status == .failed }
             .map { "- `\($0.label)`: \($0.summary)" }
         if !failed.isEmpty {
             out += "\n\nCommands that failed (make them pass):\n" + failed.joined(separator: "\n")
         }
-        let silent = verdict.results.filter { $0.kind == .reviewer && $0.status == .failed }
-            .map { "- \($0.label): \($0.summary)" }
         if !silent.isEmpty {
-            out += "\n\nReviewers that didn't answer, so their review didn't happen:\n" + silent.joined(separator: "\n")
+            out += "\n\nReviewers that didn't answer, so their review didn't happen:\n" + silent.map { "- \($0.label): \($0.summary)" }.joined(separator: "\n")
+        }
+        if !verdict.unconfirmed.isEmpty {
+            out += "\n\nStill open from an earlier round, as the reviewer didn't answer this time to say they are dealt with (push again to have it look again):\n"
+                + verdict.unconfirmed.map(line).joined(separator: "\n")
+        }
+        if !verdict.sitOut.isEmpty {
+            out += "\n\nReviewers whose rounds are used up, so none of them looked at this round: " + verdict.sitOut.joined(separator: ", ") + "."
         }
         let findings = verdict.results.flatMap { result in
             result.findings.map { (finding: $0, holds: holds($0, holdsAll: result.holdsAll)) }

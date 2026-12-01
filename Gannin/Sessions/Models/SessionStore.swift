@@ -121,6 +121,10 @@ struct CodeSession: Codable, Identifiable, Hashable {
     /// Where its workflow's local review stands, once it has held a push
     /// (`LocalReviewSession.swift`).
     var localReview: LocalReviewRun? = nil
+    /// Whether the push gate's hook was in the settings claude was last
+    /// started with (`SessionStore.wantsGate` when they were written). Nil for
+    /// a session started before it was kept, or one never started here.
+    var gateInstalled: Bool? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -191,6 +195,7 @@ extension CodeSession {
         reviewRun = try? container.decodeIfPresent(ReviewRun.self, forKey: .reviewRun)
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
         localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
+        gateInstalled = try? container.decodeIfPresent(Bool.self, forKey: .gateInstalled)
     }
 }
 
@@ -534,6 +539,12 @@ final class SessionStore {
     @ObservationIgnored var localDroppedTokens: [UUID: Set<String>] = [:]
     /// How a round's scripts run; a test's own.
     @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
+    /// Runs a script that stops what a round started (`LocalReviewRunner.cancelScripts`).
+    /// Blocks until the script is done; replaced in tests.
+    @ObservationIgnored var localReviewCancel: @Sendable (String) -> Void = { _ = ScriptRunner.run($0, place: .local) }
+    /// Writes a commit to `gate-clear` in a session's folder off the main
+    /// actor: nil when it did, else why it couldn't. Replaced in tests.
+    @ObservationIgnored var localReviewRecord: @Sendable (String, URL) async -> String? = { await SessionStore.record(clear: $0, in: $1) }
     /// A project's agent workflows: the team's, from its harness's team
     /// data (with what's pending on top), and the user's own; set by the app.
     @ObservationIgnored var agentWorkflows: (String, HarnessConfig) -> WorkflowLibrary = { _, _ in WorkflowLibrary() }
@@ -626,6 +637,10 @@ final class SessionStore {
             })
         }
         for session in sessions.values { Self.noteFolder(of: session) }
+        // A note for an agent whose session ended during a round, not yet sent.
+        for session in sessions.values {
+            if let note = session.localReview?.stoppedNote { pendingPrompts[session.id] = note }
+        }
         SandboxCredentials.removeStoredSubscriptionToken()
         noteSandboxedHarnesses()
         reviewDrafts = sessions.compactMapValues(\.reviewDraft)
@@ -986,13 +1001,16 @@ final class SessionStore {
     /// Ends claude and the shell it runs in, and stops a local review round
     /// under way, which nothing is left to answer. The worktree stays. The
     /// agent was told to wait for that round's message, so it is told the round
-    /// was stopped when it next starts, not left waiting.
+    /// was stopped when it next starts, not left waiting. The note is kept with
+    /// the session (`LocalReviewRun.stoppedNote`), so quitting before that
+    /// start doesn't lose it.
     func end(_ id: UUID) {
         let stopped = cancelLocalReview(id)
         terminals[id]?.terminate()
         if let stopped {
             let note = "Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked."
             pendingPrompts[id] = [pendingPrompts[id], note].compactMap { $0 }.joined(separator: "\n\n")
+            update(id) { $0.localReview?.stoppedNote = note }
         }
     }
 
@@ -1057,6 +1075,19 @@ final class SessionStore {
         // Queued behind the save above, so a kill before the folder goes
         // leaves a folder nothing refers to, never a session without one.
         files.removeFolder(Self.directory(for: id))
+    }
+
+    /// The `settings.json` text a session started on this Mac gets, `directory`
+    /// being its folder as a shell expression. The gate's hook goes in only for
+    /// a session that wants the gate, and the session keeps whether it did
+    /// (`gateInstalled`): `gatesPushes` reads that, so a session started
+    /// without the hook (a routine's, handed back to you while claude runs)
+    /// isn't treated as gated.
+    func localSettings(for session: CodeSession, directory local: String, rules: SessionRules) -> String {
+        let gated = wantsGate(session)
+        if session.gateInstalled != gated { update(session.id) { $0.gateInstalled = gated } }
+        // A sandbox's statusLine can't run the user's own command, which is on the Mac.
+        return session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: gated ? LocalReviewGate.hookCommand(directory: local) : nil)
     }
 
     func launch(_ session: CodeSession, in terminal: SessionTerminal) {
@@ -1125,8 +1156,7 @@ final class SessionStore {
                 prepareSandbox(session, directory: real)
                 localSecrets = (session.org, real.appending(path: "secrets.env"))
             }
-            // A sandbox's statusLine can't run the user's own command, which is on the Mac.
-            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: gatesPushes(session) ? LocalReviewGate.hookCommand(directory: local) : nil).utf8).write(to: directory.appending(path: "settings.json"))
+            try? Data(localSettings(for: session, directory: local, rules: rules).utf8).write(to: directory.appending(path: "settings.json"))
             for (name, text) in session.agent.hookScripts {
                 // Atomic, so a hook never runs a half-written script.
                 try? Data(text.utf8).write(to: directory.appending(path: name), options: .atomic)
@@ -1756,7 +1786,7 @@ final class SessionStore {
         }
     }
 
-    private func apply(_ files: HookFiles, to session: CodeSession) {
+    func apply(_ files: HookFiles, to session: CodeSession) {
         let id = session.id
         var state = files.state
         // Not every prompt fires the Notification hook (a command that

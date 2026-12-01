@@ -17,7 +17,7 @@ import Foundation
 /// - `gate-clear`, written by Gannin: the commits let through, one per line.
 ///   The hook lets a push of a commit listed there go.
 ///
-/// A session's settings carry the hook only when `SessionStore.gatesPushes`.
+/// A session's settings carry the hook only when `SessionStore.wantsGate`.
 nonisolated enum LocalReviewGate {
     /// The hook's tool: every push and pull request command is a Bash call.
     static let matcher = "Bash"

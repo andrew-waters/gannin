@@ -595,6 +595,8 @@ extension SessionStore {
     /// A prompt waiting for claude to start, sent now it's ready.
     func sendPendingPrompt(_ id: UUID) {
         guard let prompt = pendingPrompts.removeValue(forKey: id) else { return }
+        // The local review's note is part of it, and is sent now.
+        if sessions[id]?.localReview?.stoppedNote != nil { update(id) { $0.localReview?.stoppedNote = nil } }
         submit(prompt, to: id)
     }
 

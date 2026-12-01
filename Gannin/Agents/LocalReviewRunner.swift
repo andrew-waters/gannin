@@ -138,7 +138,7 @@ enum LocalReviewRunner {
             }
         }
         _ = await run(#"rm -rf \#(roundFolder(tagPrefix: tagPrefix))"# + "\n")
-        return LocalReview.assess(entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round)
+        return LocalReview.assess(entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round, earlier: earlier)
     }
 
     /// Scripts that stop the runs `round` started, the commands and the

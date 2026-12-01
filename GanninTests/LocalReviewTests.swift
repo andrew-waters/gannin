@@ -238,6 +238,59 @@ struct LocalReviewTests {
         #expect(LocalReview.assess(results, steps: steps, round: 3).isClear)
     }
 
+    @Test func aReviewerThatGaveNoAnswerKeepsItsEarlierMajorHoldingWhileItHasRoundsLeft() {
+        var silent = reviewer("r")
+        silent.status = .failed
+        silent.summary = "Gave no list of findings."
+        let earlier = [finding("a.swift", 3, "major", "Off by one")]
+        let steps = [reviewStep(rounds: 3)]
+        let verdict = LocalReview.assess([silent], steps: steps, round: 2, earlier: earlier)
+        #expect(!verdict.isClear)
+        #expect(verdict.unconfirmed == earlier)
+        // Its answer in the result stays failed: it didn't answer, and says so.
+        #expect(verdict.results.map(\.status) == [.failed])
+        let message = LocalReview.message(round: 2, sha: "abcdef123456", verdict: verdict)
+        #expect(message.contains("holds the push"))
+        #expect(message.contains("Still open from an earlier round"))
+        #expect(message.contains("- [major] a.swift:3: Off by one (Sec)"))
+
+        // Its rounds run out as any reviewer's do.
+        let last = LocalReview.assess([silent], steps: steps, round: 3, earlier: earlier)
+        #expect(last.isClear && last.unconfirmed.isEmpty)
+        #expect(LocalReview.message(round: 3, sha: "abcdef123456", verdict: last).hasPrefix("Gannin's local review is clear for abcdef1 (round 3), though a reviewer didn't answer (below): push when you're ready."))
+    }
+
+    @Test func aMinorFromAnEarlierRoundOrAnotherReviewersMajorDoesNotHoldASilentReviewer() {
+        var silent = reviewer("r")
+        silent.status = .failed
+        // A minor doesn't hold, and a finding of another reviewer's isn't this one's to confirm.
+        let earlier = [finding("a.swift", 3, "minor", "Rename"), finding("b.swift", 4, "major", "Leak", by: "Other")]
+        let verdict = LocalReview.assess([silent], steps: [reviewStep(rounds: 3)], round: 2, earlier: earlier)
+        #expect(verdict.isClear && verdict.unconfirmed.isEmpty)
+        // A holds-all reviewer's minor does.
+        var strict = silent
+        strict.holdsAll = true
+        let held = LocalReview.assess([strict], steps: [reviewStep(rounds: 3, holds: "all")], round: 2, earlier: earlier)
+        #expect(!held.isClear && held.unconfirmed.map(\.comment) == ["Rename"])
+    }
+
+    @Test func aReviewerWhoseRoundsAreUsedUpIsNamedInTheMessage() {
+        // Three pushes held by a failing command used its one round; the fourth is clear without it.
+        let verdict = LocalReview.assess(
+            [command("npm test"), LocalReview.sittingOut(reviewStep(rounds: 1), label: "Sec", provider: "Claude Code")],
+            steps: [AgentStep(id: "t", command: "npm test"), reviewStep(rounds: 1)], round: 4
+        )
+        #expect(verdict.isClear)
+        #expect(verdict.sitOut == ["Sec"])
+        #expect(LocalReview.message(round: 4, sha: "abcdef123456", verdict: verdict).contains("Reviewers whose rounds are used up, so none of them looked at this round: Sec."))
+    }
+
+    @Test func aResultKindOrStatusFromANewerBuildIsReadAsTheCautiousOne() throws {
+        let json = #"{"stepID": "a", "label": "x", "kind": "robot", "provider": "p", "status": "mystery", "summary": "", "findings": [], "holdsAll": false}"#
+        let result = try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(json.utf8))
+        #expect(result.kind == .reviewer && result.status == .failed)
+    }
+
     // MARK: What the session is told
 
     @Test func aClearRoundSaysSo() {
@@ -322,7 +375,7 @@ struct LocalReviewTests {
         let verdict = LocalReview.assess([silent], steps: [reviewStep(rounds: 2)], round: 1)
         #expect(verdict.isClear)
         #expect(LocalReview.message(round: 1, sha: "abcdef123456", verdict: verdict) == """
-            Gannin's local review is clear for abcdef1 (round 1): push when you're ready.
+            Gannin's local review is clear for abcdef1 (round 1), though a reviewer didn't answer (below): push when you're ready.
 
             Reviewers that didn't answer, so their review didn't happen:
             - Sec: Gave no list of findings.
