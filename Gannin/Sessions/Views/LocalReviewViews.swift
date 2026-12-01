@@ -9,18 +9,57 @@ struct LocalReviewSection: View {
     @Environment(SessionStore.self) private var sessions
     /// The working session.
     let session: CodeSession
-    /// The commit the open confirmation names, kept from when Push Anyway was
-    /// pressed: the session's own can move on while the dialog is up.
-    @State private var confirmingSha: String?
-    /// The push held outside the worktree that the open confirmation names.
-    @State private var confirmingElsewhere: LocalReviewRun.ElsewherePush?
+
+    /// What an open confirmation names, kept from when its button was pressed:
+    /// the session's own can move on while the dialog is up, and the title,
+    /// message and action all read this, never the live state.
+    enum Confirming: Equatable {
+        case commit(String)
+        case elsewhere(LocalReviewRun.ElsewherePush)
+
+        var title: String {
+            switch self {
+            case .commit(let sha): "Let \(sha.prefix(7)) through without waiting for its local review?"
+            case .elsewhere(let held): "Let \(held.sha.prefix(7)) in \(held.directory) through without a review?"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .commit: "The session is told it can push. The reviewers and commands don't run on this commit."
+            case .elsewhere(let held): "\(held.directory) isn't this session's worktree, so Gannin reviewed nothing there. The session is told it can push \(held.sha.prefix(7))."
+            }
+        }
+    }
+
+    @State private var confirming: Confirming?
 
     var body: some View {
         let run = session.localReview
         Section {
+            // One dialog for the whole section, on a row that is always there:
+            // on the section itself a Form may repeat it on each row, and on a
+            // row that comes and goes it would vanish with the row.
             LabeledContent("Status") {
                 Text(run?.summary ?? "Waiting for the session to push")
                     .multilineTextAlignment(.trailing)
+            }
+            .confirmationDialog(
+                confirming?.title ?? "Let this through?",
+                isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+                titleVisibility: .visible, presenting: confirming
+            ) { what in
+                // What the dialog was shown for, handed over by `presenting`: a
+                // commit the agent pushed since isn't let through unseen, and the
+                // action has it even if dismissing clears the state first.
+                switch what {
+                case .commit(let sha):
+                    Button("Push Anyway", role: .destructive) { sessions.pushAnyway(session.id, sha: sha) }
+                case .elsewhere(let held):
+                    Button("Push Anyway", role: .destructive) { sessions.pushAnywayElsewhere(session.id, sha: held.sha) }
+                }
+            } message: { what in
+                Text(what.message)
             }
             ForEach(run?.results ?? [], id: \.stepID) { result in
                 LabeledContent(result.label) {
@@ -39,19 +78,8 @@ struct LocalReviewSection: View {
                 }
                 HStack {
                     Spacer()
-                    Button("Push Anyway") { confirmingElsewhere = elsewhere }
+                    Button("Push Anyway") { confirming = .elsewhere(elsewhere) }
                         .help("Let the commit that directory is at through without a review")
-                }
-                // On this row, not on the section with the other dialog, so each
-                // view has one. The row goes with the held push.
-                .confirmationDialog(
-                    "Let \(elsewhere.sha.prefix(7)) in \(elsewhere.directory) through without a review?",
-                    isPresented: Binding(get: { confirmingElsewhere != nil }, set: { if !$0 { confirmingElsewhere = nil } }),
-                    titleVisibility: .visible, presenting: confirmingElsewhere
-                ) { held in
-                    Button("Push Anyway", role: .destructive) { sessions.pushAnywayElsewhere(session.id, sha: held.sha) }
-                } message: { held in
-                    Text("\(held.directory) isn't this session's worktree, so Gannin reviewed nothing there. The session is told it can push \(held.sha.prefix(7)).")
                 }
             }
             // A row with no button would be an empty one.
@@ -62,8 +90,8 @@ struct LocalReviewSection: View {
                         Button("Stop") { sessions.stopLocalReview(session.id) }
                             .help("Stop the round and tell the session. The next push is checked again.")
                     }
-                    if run?.sha != nil, run?.status != .clear {
-                        Button("Push Anyway") { confirmingSha = run?.sha }
+                    if let sha = run?.sha, run?.status != .clear {
+                        Button("Push Anyway") { confirming = .commit(sha) }
                             .help("Let the held commit through without waiting for the review")
                     }
                 }
@@ -71,18 +99,13 @@ struct LocalReviewSection: View {
         } header: {
             Text("Local review")
         }
-        // On the section, which stays, not on a row that comes and goes.
-        .confirmationDialog(
-            "Let \(confirmingSha.map { String($0.prefix(7)) } ?? "this commit") through without waiting for its local review?",
-            isPresented: Binding(get: { confirmingSha != nil }, set: { if !$0 { confirmingSha = nil } }),
-            titleVisibility: .visible, presenting: confirmingSha
-        ) { sha in
-            // The commit the dialog was shown for, handed to the action by
-            // `presenting`: one the agent pushed since isn't let through unseen,
-            // and the action has one even if dismissing clears the state first.
-            Button("Push Anyway", role: .destructive) { sessions.pushAnyway(session.id, sha: sha) }
-        } message: { _ in
-            Text("The session is told it can push. The reviewers and commands don't run on this commit.")
+        // A dialog for a push that has been let through, or whose row is gone,
+        // would otherwise come back with old content.
+        .onChange(of: run?.elsewhere) { _, held in
+            if case .elsewhere = confirming, held == nil { confirming = nil }
+        }
+        .onChange(of: run?.status) { _, status in
+            if case .commit = confirming, status == .clear { confirming = nil }
         }
     }
 
