@@ -480,6 +480,7 @@ jobs:
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$(cat release-title.txt)" \
             --notes-file release-notes.md \
             "Gannin-$VERSION.dmg" "Gannin-$VERSION.dmg.sha256" Gannin.dmg \
