@@ -1,10 +1,14 @@
 name: Release
 
-# A tag (v1.2.0) is a release: the Swift Mac app (macos-26) and GPUI Mac app
-# (macos-15) build, sign with Developer ID, notarise and staple in parallel,
-# then publish atomically in one GitHub release:
-#   - Swift: Gannin-<version>.dmg, .sha256, Gannin.dmg, appcast.xml
-#   - GPUI:  Gannin-GPUI-<version>.dmg, .sha256, Gannin-GPUI.dmg, gpui-update.json
+# A tag (v1.2.0) is a release: the Swift Mac app (macos-26), GPUI Mac app
+# (macos-15), and GPUI Linux apps (ubuntu-24.04 x86_64 and ubuntu-24.04-arm
+# aarch64) build in parallel (macOS apps signed with Developer ID, notarised
+# and stapled), then publish atomically in one GitHub release:
+#   - Swift macOS: Gannin-<version>.dmg, .sha256, Gannin.dmg, appcast.xml
+#   - GPUI macOS:  Gannin-GPUI-<version>.dmg, .sha256, Gannin-GPUI.dmg
+#   - GPUI Linux:  Gannin-GPUI-<version>-linux-{x86_64,aarch64}.tar.gz, .sha256,
+#                  Gannin-GPUI-linux-{x86_64,aarch64}.tar.gz
+#   - GPUI feed:   gpui-update.json (macOS + Linux checksums and URLs)
 # pages.yml then deploys gannin.ai with both update feeds, and the Homebrew
 # cask in andrew-waters/homebrew-tap moves to the new version.
 #
@@ -316,11 +320,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download release notes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-
       - name: Install the Developer ID certificate
         env:
           CERTIFICATE_P12: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12 }}
@@ -434,24 +433,6 @@ jobs:
           xcrun stapler staple "$DMG"
           shasum -a 256 "$DMG" > "$DMG.sha256"
           cp "$DMG" Gannin-GPUI.dmg
-          SHA=$(cut -d' ' -f1 "$DMG.sha256")
-          python3 - "$VERSION" "${{ needs.prepare.outputs.build }}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA" <<'PY' > gpui-update.json
-          import json, sys
-          version, build, repo, tag, sha = sys.argv[1:6]
-          title = open("release-title.txt", encoding="utf-8").read().strip()
-          notes = open("release-notes.md", encoding="utf-8").read().strip()
-          json.dump({
-              "version": version,
-              "build": int(build),
-              "title": title,
-              "notes": notes,
-              "dmg_url": f"https://github.com/{repo}/releases/download/{tag}/Gannin-GPUI-{version}.dmg",
-              "sha256": sha,
-              "min_macos": "14.0",
-          }, sys.stdout, indent=2)
-          sys.stdout.write("\n")
-          PY
-          cat gpui-update.json
 
       - name: Upload GPUI release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -462,10 +443,85 @@ jobs:
             Gannin-GPUI-${{ needs.prepare.outputs.version }}.dmg
             Gannin-GPUI-${{ needs.prepare.outputs.version }}.dmg.sha256
             Gannin-GPUI.dmg
-            gpui-update.json
+
+  gpui-linux:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libssl-dev libsqlite3-dev libzstd-dev
+
+      - name: Set up Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and release build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gpui-pilot/target/release/build
+            gpui-pilot/target/release/deps
+            gpui-pilot/target/release/.fingerprint
+          key: ${{ runner.os }}-${{ matrix.arch }}-gpui-release-${{ hashFiles('gpui-pilot/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-gpui-release-
+
+      - name: Build and bundle GPUI Linux tarball
+        env:
+          MARKETING_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          TAR="Gannin-GPUI-${MARKETING_VERSION}-linux-${ARCH}.tar.gz"
+          OUT="$PWD/$TAR" gpui-pilot/scripts/bundle-linux.sh
+          sha256sum "$TAR" > "$TAR.sha256"
+          cp "$TAR" "Gannin-GPUI-linux-${ARCH}.tar.gz"
+
+      - name: Upload GPUI Linux release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpui-linux-${{ matrix.arch }}-release
+          retention-days: 1
+          path: |
+            Gannin-GPUI-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+            Gannin-GPUI-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz.sha256
+            Gannin-GPUI-linux-${{ matrix.arch }}.tar.gz
 
   publish:
-    needs: [prepare, swift, gpui]
+    needs: [prepare, swift, gpui, gpui-linux]
     runs-on: ubuntu-latest
 
     steps:
@@ -474,16 +530,55 @@ jobs:
         with:
           merge-multiple: true
 
+      - name: Write GPUI update feed
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          DMG_SHA=$(cut -d' ' -f1 "Gannin-GPUI-$VERSION.dmg.sha256")
+          LINUX_X86_SHA=$(cut -d' ' -f1 "Gannin-GPUI-$VERSION-linux-x86_64.tar.gz.sha256")
+          LINUX_ARM_SHA=$(cut -d' ' -f1 "Gannin-GPUI-$VERSION-linux-aarch64.tar.gz.sha256")
+          python3 - "$VERSION" "${{ needs.prepare.outputs.build }}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$DMG_SHA" "$LINUX_X86_SHA" "$LINUX_ARM_SHA" <<'PY' > gpui-update.json
+          import json, sys
+          version, build, repo, tag, dmg_sha, linux_x86_sha, linux_arm_sha = sys.argv[1:8]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          title = open("release-title.txt", encoding="utf-8").read().strip()
+          notes = open("release-notes.md", encoding="utf-8").read().strip()
+          json.dump({
+              "version": version,
+              "build": int(build),
+              "title": title,
+              "notes": notes,
+              "dmg_url": f"{base}/Gannin-GPUI-{version}.dmg",
+              "sha256": dmg_sha,
+              "min_macos": "14.0",
+              "linux": {
+                  "x86_64": {
+                      "url": f"{base}/Gannin-GPUI-{version}-linux-x86_64.tar.gz",
+                      "sha256": linux_x86_sha,
+                  },
+                  "aarch64": {
+                      "url": f"{base}/Gannin-GPUI-{version}-linux-aarch64.tar.gz",
+                      "sha256": linux_arm_sha,
+                  },
+              },
+          }, sys.stdout, indent=2)
+          sys.stdout.write("\n")
+          PY
+          cat gpui-update.json
+
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$(cat release-title.txt)" \
             --notes-file release-notes.md \
             "Gannin-$VERSION.dmg" "Gannin-$VERSION.dmg.sha256" Gannin.dmg \
-            "Gannin-GPUI-$VERSION.dmg" "Gannin-GPUI-$VERSION.dmg.sha256" Gannin-GPUI.dmg gpui-update.json \
+            "Gannin-GPUI-$VERSION.dmg" "Gannin-GPUI-$VERSION.dmg.sha256" Gannin-GPUI.dmg \
+            "Gannin-GPUI-$VERSION-linux-x86_64.tar.gz" "Gannin-GPUI-$VERSION-linux-x86_64.tar.gz.sha256" Gannin-GPUI-linux-x86_64.tar.gz \
+            "Gannin-GPUI-$VERSION-linux-aarch64.tar.gz" "Gannin-GPUI-$VERSION-linux-aarch64.tar.gz.sha256" Gannin-GPUI-linux-aarch64.tar.gz \
+            gpui-update.json \
             appcast.xml
 
       # Only once the release, its DMGs and update feeds are up, so gannin.ai

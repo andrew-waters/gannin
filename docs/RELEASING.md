@@ -45,9 +45,11 @@ brings its preferences, Application Support folder and token across once.
 
 ## Where things go
 
-- **The GitHub release here** has both Mac builds:
-  - Swift app: `Gannin-<version>.dmg`, its `.sha256`, the same DMG as `Gannin.dmg`, and `appcast.xml`. The appcast's enclosure is the release's `Gannin-<version>.dmg`, and the site's Download for Mac button is `releases/latest/download/Gannin.dmg`, so every download, by hand or by Sparkle, counts in the release's download numbers (which Delivery › Releases reads).
-  - GPUI app: `Gannin-GPUI-<version>.dmg`, its `.sha256`, `Gannin-GPUI.dmg`, and `gpui-update.json` (also published to `https://gannin.ai/gpui-update.json` for GPUI's built-in updater), signed with Developer ID, notarised and stapled alongside the Swift build.
+- **The GitHub release here** has the macOS and Linux builds:
+  - Swift app (macOS): `Gannin-<version>.dmg`, its `.sha256`, the same DMG as `Gannin.dmg`, and `appcast.xml`. The appcast's enclosure is the release's `Gannin-<version>.dmg`, and the site's Download for Mac button is `releases/latest/download/Gannin.dmg`, so every download, by hand or by Sparkle, counts in the release's download numbers (which Delivery › Releases reads).
+  - GPUI app (macOS): `Gannin-GPUI-<version>.dmg`, its `.sha256`, and `Gannin-GPUI.dmg`, signed with Developer ID, notarised and stapled alongside the Swift build.
+  - GPUI app (Linux): `Gannin-GPUI-<version>-linux-{x86_64,aarch64}.tar.gz`, their `.sha256` files, and `Gannin-GPUI-linux-{x86_64,aarch64}.tar.gz` (each tarball bundles `bin/gannin`, a `.desktop` entry, hicolor icons, and an `install.sh` for `~/.local` or a custom `PREFIX`).
+  - GPUI update feed: `gpui-update.json` (also published to `https://gannin.ai/gpui-update.json` for GPUI's built-in updater, with macOS DMG and Linux x86_64/aarch64 checksums and URLs).
 - **gannin.ai** is this repo's GitHub Pages site, deployed by `pages.yml`: `site/`, the user
   docs built from `docs-site/` into `/docs`, and the
   latest release's `appcast.xml`, so `https://gannin.ai/appcast.xml` is always the newest. It

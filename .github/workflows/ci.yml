@@ -219,3 +219,64 @@ jobs:
           export SDKROOT BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDKROOT"
           cargo test
           cargo build
+
+  # The Rust GPUI app (gpui-pilot/): tests and debug build on Linux (x86_64 and arm64).
+  gpui-linux:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.gpui != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libssl-dev libsqlite3-dev libzstd-dev
+
+      - name: Set up Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gpui-pilot/target
+          key: ${{ runner.os }}-${{ matrix.arch }}-gpui-debug-${{ hashFiles('gpui-pilot/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-gpui-debug-
+
+      - name: Test and build GPUI app
+        working-directory: gpui-pilot
+        run: |
+          cargo test
+          cargo build

@@ -11,16 +11,29 @@
 //!   running `.app` via a detached helper that relaunches cleanly.
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 pub const FEED_URL: &str = "https://gannin.ai/gpui-update.json";
 pub const FALLBACK_FEED_URL: &str = "https://github.com/andrew-waters/gannin/releases/latest/download/gpui-update.json";
+#[cfg(target_os = "macos")]
 pub const TEAM_ID: &str = "AKC33ZRNL9";
+#[cfg(target_os = "macos")]
 pub const BUNDLE_ID: &str = "dev.andon.gannin";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxAsset {
+    pub url: String,
+    pub sha256: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -35,6 +48,20 @@ pub struct UpdateInfo {
     pub sha256: String,
     #[serde(default)]
     pub min_macos: Option<String>,
+    #[serde(default)]
+    pub linux: BTreeMap<String, LinuxAsset>,
+}
+
+/// Download URL for the current platform and CPU architecture.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn download_url_for_platform(info: &UpdateInfo) -> String {
+    if cfg!(target_os = "macos") {
+        return info.dmg_url.clone();
+    }
+    if let Some(asset) = info.linux.get(std::env::consts::ARCH) {
+        return asset.url.clone();
+    }
+    format!("https://github.com/andrew-waters/gannin/releases/tag/v{}", info.version)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,9 +98,17 @@ pub fn current_bundle() -> Option<PathBuf> {
     (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app").then(|| bundle.to_path_buf())
 }
 
-/// `(CFBundleShortVersionString, CFBundleVersion)` from the running `.app`'s
-/// `Info.plist`, falling back to `Cargo.toml`'s version.
+fn compiled_version() -> (String, u64) {
+    let ver = option_env!("GANNIN_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).to_string();
+    let build = option_env!("GANNIN_BUILD").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (ver, build)
+}
+
+/// `(version, build)` from the running `.app`'s `Info.plist` on macOS, or from
+/// `GANNIN_VERSION`/`GANNIN_BUILD` compiled into Linux release binaries, falling
+/// back to `Cargo.toml`'s version.
 pub fn current_version() -> (String, u64) {
+    #[cfg(target_os = "macos")]
     if let Some(bundle) = current_bundle() {
         let plist = bundle.join("Contents/Info.plist");
         if let Some(ver) = plist_string(&plist, "CFBundleShortVersionString") {
@@ -81,16 +116,17 @@ pub fn current_version() -> (String, u64) {
             return (ver, build);
         }
     }
-    (env!("CARGO_PKG_VERSION").to_string(), 0)
+    compiled_version()
 }
 
-/// Development builds (`0.0.0`, `0.1.0`, or not running inside a `.app`) don't
-/// run automatic background update checks.
+/// Development builds (`0.0.0`, `0.1.0`, or not running inside a `.app` on macOS)
+/// don't run automatic background update checks.
 pub fn is_dev_build() -> bool {
     let (ver, _) = current_version();
-    current_bundle().is_none() || matches!(ver.as_str(), "0.0.0" | "0.1.0")
+    (cfg!(target_os = "macos") && current_bundle().is_none()) || matches!(ver.as_str(), "0.0.0" | "0.1.0")
 }
 
+#[cfg(target_os = "macos")]
 fn plist_string(plist: &Path, key: &str) -> Option<String> {
     let out = Command::new("/usr/libexec/PlistBuddy")
         .args(["-c", &format!("Print :{key}")])
@@ -313,6 +349,7 @@ fi
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("Couldn't read downloaded DMG: {e}"))?;
     let mut hasher = Sha256::new();
@@ -350,10 +387,23 @@ mod tests {
             "notes": "- Added Security > SBOM",
             "dmg_url": "https://github.com/andrew-waters/gannin/releases/download/v1.4.0/Gannin-GPUI-1.4.0.dmg",
             "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "min_macos": "14.0"
+            "min_macos": "14.0",
+            "linux": {
+                "x86_64": {
+                    "url": "https://github.com/andrew-waters/gannin/releases/download/v1.4.0/Gannin-GPUI-1.4.0-linux-x86_64.tar.gz",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "aarch64": {
+                    "url": "https://github.com/andrew-waters/gannin/releases/download/v1.4.0/Gannin-GPUI-1.4.0-linux-aarch64.tar.gz",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }
         }"#;
         let info: UpdateInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.version, "1.4.0");
         assert_eq!(info.build, 88);
+        assert_eq!(info.linux.len(), 2);
+        assert!(info.linux["x86_64"].url.ends_with("linux-x86_64.tar.gz"));
+        assert!(info.linux["aarch64"].url.ends_with("linux-aarch64.tar.gz"));
     }
 }

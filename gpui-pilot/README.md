@@ -42,20 +42,18 @@ wraps it as `target/release/Gannin.app`.
 
 ### Linux
 
-Needs a Rust toolchain, `cmake`, `clang`, `git`, `curl` and `gh` (signed in: the pilot uses gh's
-token, `gh auth token`, and signing in from the app signs gh in), plus GPUI's libraries for
-Wayland and X11 (on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libssl-dev`), as Zed's own
-`script/linux` installs them.
+Prebuilt `x86_64` and `aarch64` tarballs are attached to each GitHub Release (`Gannin-GPUI-linux-x86_64.tar.gz` and `Gannin-GPUI-linux-aarch64.tar.gz`); unpack one and run `./install.sh` to install `gannin`, its `.desktop` entry, and icons under `~/.local` (or `PREFIX=/usr/local ./install.sh`).
+
+To build from source, install a Rust toolchain, `cmake`, `clang`, `libclang-dev`, `pkg-config`, `git`, `curl` and `gh` (signed in: the pilot uses gh's token, `gh auth token`, and signing in from the app signs gh in), plus GPUI's libraries for Wayland and X11 (on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libfreetype-dev libssl-dev libsqlite3-dev libzstd-dev`):
 
 ```bash
 cd gpui-pilot
 cargo run --release
+# or package a tarball bundle:
+scripts/bundle-linux.sh
 ```
 
-Mac only: the screenshot thumbnail's file promises (New Issue takes plain file drops on Linux)
-and `scripts/bundle.sh`. Shortcuts use Command on a Mac and Control on Linux; the Linux build
-hasn't been run yet.
+Mac only: the screenshot thumbnail's file promises (New Issue takes plain file drops on Linux), in-app DMG self-install, and `scripts/bundle.sh`. Shortcuts use Command on a Mac and Control on Linux.
 
 ## What it reads
 
