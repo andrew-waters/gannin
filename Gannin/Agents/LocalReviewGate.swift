@@ -37,7 +37,10 @@ nonisolated enum LocalReviewGate {
         /// The top level of the repository the push runs in, where the round
         /// runs: never a subdirectory of it. A folder that isn't a repository
         /// itself but sits inside one (such as a harness issue's folder)
-        /// gives the enclosing repository's top level.
+        /// gives the enclosing repository's top level. It is spelt as the
+        /// directory was reached, symlinks and all, when that is the same
+        /// folder git puts the directory in, and as git's own
+        /// `--show-toplevel` otherwise.
         var worktree: String
         var sha: String
     }
@@ -67,8 +70,10 @@ nonisolated enum LocalReviewGate {
     /// no command, is blocked), splits it into parts at newlines, `;`, `&`,
     /// `|`, brackets, backticks and `$(` outside quotes, and reads each part's
     /// command word, past `VAR=value`, `function name` and wrappers, named by
-    /// their path or not: `env` (and what `env -S` is given, and its `-C`
-    /// directory), `sudo -u x` (and `-D`), `nice -n 5`, `timeout 60`, `xargs`,
+    /// their path or not: `env` (and what `env -S`, `-iS` or `--split-string`
+    /// is given, read with the words after it as one command line, as `env -S
+    /// git push` runs `git push`, and its `-C` directory), `sudo -u x` (and
+    /// `-D`), `nice -n 5`, `timeout 60`, `xargs`,
     /// `stdbuf`, `arch` and `xcrun`, with the options of theirs that take a
     /// value. A part is a push when that word is `git` (in any letter case)
     /// followed by `push` (after git's own options, such as `-C <dir>` and
@@ -77,7 +82,8 @@ nonisolated enum LocalReviewGate {
     /// quotes too, and in arithmetic, which the shell expands) and in the
     /// body of a here-document that expands them is read the same way. A part
     /// that only mentions the words, `git push --dry-run` and `--help` (`-n`
-    /// and `-h` too, in a bundle such as `-nv`), a deletion (`--delete`,
+    /// and `-h` too, in a bundle such as `-nv`, up to an `o`, which takes the
+    /// rest of its word or the next word as its value), a deletion (`--delete`,
     /// `-d`, `:branch`), `gh pr ready --undo` and `gh pr create --help` are
     /// let through. Every call is split this way, whatever its raw text
     /// says: quotes and backslashes can spell a word out of pieces (`git
@@ -89,8 +95,12 @@ nonisolated enum LocalReviewGate {
     /// shell, `git subtree push` or `gh api` gets round it, as does
     /// `gh pr create --head <other branch>`, and so does a plain `git push`
     /// that the repository's configuration makes push more than the checked
-    /// out branch (`push.default=matching`, `remote.<name>.push`). It
-    /// follows the shell's quoting only as far as it needs to: a `case`
+    /// out branch (`push.default=matching`, `remote.<name>.push`). A push
+    /// with `--recurse-submodules=on-demand` (or `only`) sends submodule
+    /// commits no round has seen. A call too large to read in the time the
+    /// hook has (more than 40 pushes, more than 1000 command substitutions, or
+    /// a size times their number past a limit) is held, whatever it holds,
+    /// with a message saying so. The hook follows the shell's quoting only as far as it needs to: a `case`
     /// pattern's `)` inside a `$( )` ends it early, and a `cd` in one
     /// element of a pipeline carries on past it. It also takes a `cd` to
     /// happen when it may not: after `false && cd /tmp; git push` the push
@@ -98,33 +108,46 @@ nonisolated enum LocalReviewGate {
     /// as run where the function is defined, not where it is called.
     ///
     /// A push runs in the directory its `git -C` (or `env -C`) names, else
-    /// the last `cd` before it in the call (one inside `( )`, `$( )` or
-    /// backticks lasts to their end), else the call's `cwd`: Claude's current
-    /// directory, not the session's folder. `~`, `$HOME` and relative paths
-    /// are followed; the `cwd` itself is taken literally, whatever
-    /// characters its name has. Then:
+    /// the last `cd` before it in the call (one inside `( )`, `$( )`,
+    /// backticks or `bash -c` lasts to their end; one inside `eval` lasts, as
+    /// `eval` runs in the current shell), else the call's `cwd`: Claude's
+    /// current directory, not the session's folder. `~`, `$HOME` and relative
+    /// paths are followed; the `cwd` itself is taken literally, whatever
+    /// characters its name has. A `cd` follows symlinks as the shell does
+    /// (`cd link/..` is the folder holding the link), `git -C` and `env -C`
+    /// as the program does (`..` is the real parent of the folder). JSON
+    /// `\uXXXX` escapes in the cwd and command, surrogate pairs included, are
+    /// read as the UTF-8 they stand for. Then:
     /// - A push in a directory that isn't in a git repository, or whose
     ///   repository has no commit yet, is let through: there is nothing to
     ///   review.
-    /// - It is reviewed in that repository's top level (`git rev-parse
-    ///   --show-cdup` up from the directory), never the directory itself:
-    ///   the request's worktree and commit are that top level's and its HEAD,
-    ///   so a push from a subdirectory, or from a folder that isn't a
-    ///   repository's root, is reviewed whole. A directory that is inside a
-    ///   linked worktree gets that worktree.
+    /// - It is reviewed in that repository's top level, never the directory
+    ///   itself: the request's worktree and commit are that top level's and
+    ///   its HEAD, so a push from a subdirectory, or from a folder that isn't
+    ///   a repository's root, is reviewed whole. The top level is found by
+    ///   going up from the directory as spelt (`git rev-parse --show-cdup`),
+    ///   keeping symlinks as they were reached, but only when that is the
+    ///   folder `git rev-parse --show-toplevel` names for the directory; when
+    ///   it isn't (a symlink into another repository's subfolder, where the
+    ///   count of `..` is of the real path), git's own top level is used. A
+    ///   directory that is inside a linked worktree gets that worktree. A
+    ///   directory inside a `.git` folder has no worktree: the push is held
+    ///   as one whose repository can't be told.
     /// - The call is held while any of its pushes is of a HEAD not in
     ///   `gate-clear`, and the request is for the first of them. A push that
     ///   names only branches other than the checked out one, all of them
     ///   clear, isn't held for HEAD.
     /// - A request whose worktree has a line break in its name is not written
     ///   (the file has a line a field): the call is held and Claude is told.
-    /// - Calls that are held at the same moment write the same request file,
-    ///   and the last write is the one Gannin reads. The hook checks the file
-    ///   again after writing, and a call whose request was replaced is held
-    ///   and told to push again; one that finds its own request is told a
-    ///   round has started. A request replaced after the hook has checked is
-    ///   Gannin's to handle (it is the same as a push asked for while a round
-    ///   runs).
+    /// - Every call writes the same request file, so of calls held at about
+    ///   the same time only the last write is there for Gannin to read. After
+    ///   writing, the hook reads the file back: a call whose request has been
+    ///   replaced is told to push again, and one that finds its own request, or
+    ///   no file (Gannin has taken it already), is told a round has started.
+    ///   The read-back narrows that window and doesn't close it: a request
+    ///   replaced after the read-back is lost with its call told a round has
+    ///   started. That call's findings reach the session through the round
+    ///   that did start, and a push after them asks again.
     /// - A push after a `git commit` (or a checkout of a branch or commit, a
     ///   pull, `gh pr checkout`, `git update-ref`, `git branch -f` or anything
     ///   else that moves HEAD) in the same call, in the same repository, is
@@ -133,11 +156,17 @@ nonisolated enum LocalReviewGate {
     ///   -- f`, `git reset HEAD f`) doesn't move HEAD.
     /// - A push that names a branch other than the checked out one
     ///   (`git push origin other`, `--all`, `--branches`, `--mirror` or any
-    ///   start of them git accepts, a refspec with a `*`, a bare `:`, or a
-    ///   command substitution) is held with no request
-    ///   unless that commit is already clear: a round reviews what is checked
-    ///   out, so it can't clear another branch. A tag, a deletion or a
-    ///   refspec that doesn't resolve here is not looked at.
+    ///   start of them git accepts, a refspec with a `*` or a bare `:`) is held
+    ///   with no request unless that commit is already clear: a round reviews
+    ///   what is checked out, so it can't clear another branch. The source of
+    ///   a refspec is judged by the commit it names, whether a branch, a tag
+    ///   (`v1:refs/heads/x`), a sha or `HEAD~1`. Not looked at: a tag pushed
+    ///   as a tag (`git push origin v1`, `v1:refs/tags/v1`, `--tags`), a
+    ///   deletion, a refspec that doesn't resolve here.
+    /// - A refspec with a command substitution in it can't be judged and the
+    ///   push is held with no request, saying so; `$(git branch
+    ///   --show-current)` and `$(git rev-parse --abbrev-ref HEAD)` (or the
+    ///   backtick forms) are the checked out branch, read as such.
     /// - `GIT_WORK_TREE=` (or a `GIT_DIR=` ending in `/.git`) in front of a
     ///   `git` word names the directory checked, in place of the current one.
     /// - A push whose directory can't be worked out (a variable, a folder
@@ -156,8 +185,9 @@ nonisolated enum LocalReviewGate {
     /// It is written for bash 3.2, the Mac's own, and run by the first bash
     /// on the box's `PATH`. It writes no temporary file but its request's.
     private static let check = #"""
-    # Bytes, not characters: in a UTF-8 locale sed refuses a line that isn't
-    # valid UTF-8, and a command with such text in it would go unread.
+    # Bytes, not characters: in a UTF-8 locale awk (its regular
+    # expression matching) and sed fail on a line that isn't valid UTF-8, and a
+    # command with such text in it would go unread.
     export LC_ALL=C
     IFS= read -r -d '' input
     # Never decide from the raw JSON that a call has no push in it: quotes and
@@ -224,11 +254,18 @@ nonisolated enum LocalReviewGate {
     pick() { printf '%s\n' "$picked" | sed -n "s/^$1://p" | sed -n 1p; }
     # Whether the call has the field.
     has() { case "$picked" in "$1:"*|*$'\n'"$1:"*) return 0 ;; esac; return 1; }
-    # Takes JSON's escapes out of a string. A \uXXXX is read for a newline, tab,
-    # carriage return or printable ASCII character, which is what a JSON writer
-    # may use one for (Claude Code writes control characters that way); any
-    # other becomes a space.
-    decode='function hex(h,   j, x, v) {
+    # Takes JSON's escapes out of a string. A \uXXXX is written out as the UTF-8
+    # bytes of the character it names (a surrogate pair as the one character it
+    # spells), so a folder with an accent in its name is found as it is on disk.
+    # Another control character, a lone surrogate or a malformed escape becomes
+    # a space.
+    decode='function utf8(c) {
+      if (c < 128) return sprintf("%c", c)
+      if (c < 2048) return sprintf("%c%c", 192 + int(c / 64), 128 + c % 64)
+      if (c < 65536) return sprintf("%c%c%c", 224 + int(c / 4096), 128 + int(c / 64) % 64, 128 + c % 64)
+      return sprintf("%c%c%c%c", 240 + int(c / 262144), 128 + int(c / 4096) % 64, 128 + int(c / 64) % 64, 128 + c % 64)
+    }
+    function hex(h,   j, x, v) {
       v = 0
       for (j = 1; j <= 4; j++) {
         x = index("0123456789abcdef", tolower(substr(h, j, 1)))
@@ -252,10 +289,15 @@ nonisolated enum LocalReviewGate {
         else if (d == "r") printf "\r"
         else if (d == "u") {
           v = hex(substr(t, 1, 4)); t = substr(t, 5)
+          # A high surrogate and the low one in the escape after it.
+          if (v >= 55296 && v <= 56319 && t == "" && k < n && substr(p[k + 1], 1, 1) == "u") {
+            lo = hex(substr(p[k + 1], 2, 4))
+            if (lo >= 56320 && lo <= 57343) { v = 65536 + (v - 55296) * 1024 + (lo - 56320); k++; t = substr(p[k], 6) }
+          }
           if (v == 10) printf "\n"
           else if (v == 9) printf "\t"
           else if (v == 13) printf "\r"
-          else if (v >= 32 && v <= 126) printf "%c", v
+          else if (v >= 32 && v < 55296 || v >= 57344 && v <= 1114111) printf "%s", utf8(v)
           else printf " "
         }
         else if (d == "b" || d == "f") printf " "
@@ -287,6 +329,15 @@ nonisolated enum LocalReviewGate {
     function flush() { word(); if (seg != "") print seg; seg = ""; drop = 0; hd = 0 }
     function enter() { flush(); print "\002"; pd++ }
     function leave() { flush(); if (pd > 0) { print "\003"; pd-- } }
+    # How many characters, up to and with the closing one (a regular expression
+    # in `endre`), the command at p is when it is `git branch --show-current` or
+    # `git rev-parse --abbrev-ref HEAD`, which print the checked out branch;
+    # else 0. Such a substitution is a \010 in the word, not a \007 and a
+    # command of its own, so a push of it can be read as a push of HEAD.
+    function headsub(p, endre) {
+      if (!match(substr(s, p, 64), "^ *git +(branch +--show-current|rev-parse +--abbrev-ref +HEAD) *" endre)) return 0
+      return RLENGTH
+    }
     # Where the `((` at p ends, when what is there reads as arithmetic (it ends
     # in `))`), else 0. Its `<<` is a shift, not a here-document.
     function arithend(p,   d, e, ch) {
@@ -362,6 +413,8 @@ nonisolated enum LocalReviewGate {
           if (c == "\"") q = ""
           else if (c == "\\" && i < n && index("\"\\$`\n", substr(s, i + 1, 1))) { i++; if (substr(s, i, 1) != "\n") w = w substr(s, i, 1) }
           else if (c == "$" && substr(s, i + 1, 2) == "((" && (e = arithend(i + 1)) > 0) { arith(i + 1, e); w = w "0"; i = e }
+          else if (c == "$" && substr(s, i + 1, 1) == "(" && (hm = headsub(i + 2, "\\)")) > 0) { w = w "\010"; i += 1 + hm }
+          else if (c == "`" && (hm = headsub(i + 1, "`")) > 0) { w = w "\010"; i += hm }
           else if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
             i++; w = w "\007"; sp++; sseg[sp] = seg; sw[sp] = w; dep[sp] = 0; kind[sp] = "p"
             seg = ""; w = ""; inw = 0; q = ""; print "\002"; pd++
@@ -420,6 +473,8 @@ nonisolated enum LocalReviewGate {
         }
         if (c == ")") { leave(); continue }
         if (c == "$" && substr(s, i + 1, 2) == "((" && (e = arithend(i + 1)) > 0) { arith(i + 1, e); w = w "0"; inw = 1; i = e; continue }
+        if (c == "$" && substr(s, i + 1, 1) == "(" && (hm = headsub(i + 2, "\\)")) > 0) { w = w "\010"; inw = 1; i += 1 + hm; continue }
+        if (c == "`" && !bt && (hm = headsub(i + 1, "`")) > 0) { w = w "\010"; inw = 1; i += hm; continue }
         if (c == "$" && i < n && substr(s, i + 1, 1) == "(") { if (sp > 0) dep[sp]++; w = w "\007"; inw = 1; enter(); i++; continue }
         if (c == "`") {
           if (bt) { leave(); bt = 0 }
@@ -468,11 +523,24 @@ nonisolated enum LocalReviewGate {
           '$HOME'|'$HOME/'*) [ -n "$HOME" ] || return 1; p=$HOME${p#'$HOME'} ;;
           '${HOME}'|'${HOME}/'*) [ -n "$HOME" ] || return 1; p=$HOME${p#'${HOME}'} ;;
         esac
-        case "$p" in *'$'*|*'`'*|*$'\007'*|"~"*) return 1 ;; esac
+        case "$p" in *'$'*|*'`'*|*$'\007'*|*$'\010'*|"~"*) return 1 ;; esac
       fi
       [ -n "$p" ] || return 1
       case "$p" in /*) ;; *) [ -n "$1" ] || return 1; p=$1/$p ;; esac
-      (CDPATH= cd -- "$p" 2>/dev/null && pwd)
+      # A fourth argument of P follows symlinks all the way, as a program that
+      # changes directory itself does, not as the shell's `cd` does.
+      if [ "$4" = P ]; then (CDPATH= cd -P -- "$p" 2>/dev/null && pwd -P); else (CDPATH= cd -- "$p" 2>/dev/null && pwd); fi
+    }
+    # Like resolve, for a directory that a program changes to itself (`git -C`,
+    # `env -C`, `sudo -D`): a `..` goes to the real parent of the folder, not
+    # to the one before it in the path as typed. The folder is spelt as it was
+    # reached when that is the same one, else as it really is.
+    resolvec() {
+      local l pp base=""
+      l=$(resolve "$1" "$2") || return 1
+      [ -z "$1" ] || base=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+      pp=$(resolve "$base" "$2" "" P) || return 1
+      if [ "$(CDPATH= cd -- "$l" 2>/dev/null && pwd -P)" = "$pp" ]; then printf '%s\n' "$l"; else printf '%s\n' "$pp"; fi
     }
     # Whether Gannin has let commit $1 through.
     cleared() {
@@ -484,6 +552,9 @@ nonisolated enum LocalReviewGate {
       return 1
     }
     held=""; heldsha=""; unsure=0; early=0; elsewhere=0
+    # A refspec that can't be evaluated (`undet`), and how many pushes were
+    # read, which is capped (`toomany`) because each costs several git runs.
+    undet=0; toomany=0; npush=0
     # The directories an earlier command of the call moved HEAD in (`git commit`,
     # a checkout, `gh pr checkout` and the like), or all of them (`movedall`)
     # when the directory of one couldn't be worked out. A push after one in the
@@ -556,6 +627,24 @@ nonisolated enum LocalReviewGate {
     # What a `git push` names, set by scan before it calls push: the refspecs
     # after the remote, and whether it is `--all` or `--mirror`, or `--delete`.
     prefs=(); pall=0; pdel=0
+    # A single quote, and what replaces it inside single quotes.
+    sq="'"; sqesc="'\\''"
+    # Sets bdry, bdel and bskip from the short options in a bundle `-uo`: `n`
+    # and `h` ask only for what a push would do or for help, `d` deletes, and
+    # `o` takes the rest of the word as its value, or the next word if there
+    # is no rest.
+    bundle() {
+      local f=$1 c
+      bdry=0; bdel=0; bskip=0
+      while [ -n "$f" ]; do
+        c=${f:0:1}; f=${f:1}
+        case "$c" in
+          o) [ -z "$f" ] && bskip=1; return ;;
+          n|h) bdry=1 ;;
+          d) bdel=1 ;;
+        esac
+      done
+    }
     # A push from directory $1 (empty when it isn't known), reviewed in that
     # directory's repository top level: where the push runs may be a
     # subdirectory, or a folder that isn't a repository root, and the round
@@ -568,7 +657,7 @@ nonisolated enum LocalReviewGate {
     # `--branches`, `--mirror`, a `*`, a bare `:`) or has a command substitution
     # in it (marked \007) is read as a push of other branches too.
     push() {
-      local sha r src t top m up alld=1 named=0 other=0
+      local sha r src dst t top phys m up cur alld=1 named=0 other=0
       if [ "$movedall" = 1 ]; then early=1; return; fi
       if [ ${#movedin[@]} -gt 0 ]; then
         [ -n "$1" ] || { early=1; return; }
@@ -582,9 +671,20 @@ nonisolated enum LocalReviewGate {
       [ -n "$1" ] || { unsure=1; return; }
       needgit
       git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 0
-      # `--show-cdup` and not `--show-toplevel`: the same folder, spelt as the
-      # directory was reached rather than with its symlinks resolved.
-      up=$(git -C "$1" rev-parse --show-cdup 2>/dev/null) && [ -n "$up" ] && top=$(resolve "$1" "$up") || top=$1
+      # Inside a repository's `.git` folder there is no worktree to review.
+      [ "$(git -C "$1" rev-parse --is-inside-git-dir 2>/dev/null)" = true ] && { unsure=1; return; }
+      npush=$((npush + 1))
+      [ $npush -gt 40 ] && { toomany=1; return; }
+      phys=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || phys=""
+      [ -n "$phys" ] || { unsure=1; return; }
+      # The top level spelt as the directory was reached (`--show-cdup` up from
+      # it, symlinks kept), unless that is a different folder from the one git
+      # itself puts the directory in: `--show-cdup` counts the `..` of the real
+      # path, so applying it to a path through a symlink can land elsewhere.
+      up=$(git -C "$1" rev-parse --show-cdup 2>/dev/null)
+      top=$1
+      if [ -n "$up" ]; then top=$(resolve "$1" "$up") || top=$phys; fi
+      [ "$(git -C "$top" rev-parse --show-toplevel 2>/dev/null)" = "$phys" ] || top=$phys
       sha=$(git -C "$top" rev-parse --verify -q HEAD 2>/dev/null) || return 0
       [ "$pdel" = 1 ] && return 0
       if [ "$pall" = 1 ]; then elsewhere=1; return; fi
@@ -593,15 +693,27 @@ nonisolated enum LocalReviewGate {
           case "${r#+}" in :?*) ;; *) alld=0 ;; esac
         done
         [ $alld = 1 ] && return 0
+        cur=""
         for r in "${prefs[@]}"; do
           r=${r#+}
           case "$r" in
-            *$'\007'*|:|*'*'*) elsewhere=1; return ;;
+            *$'\007'*) undet=1; return ;;
+            :|*'*'*) elsewhere=1; return ;;
             :?*) continue ;;
           esac
-          src=${r%%:*}
+          # `$(git branch --show-current)` was read as the checked out branch.
+          if [[ $r == *$'\010'* ]]; then
+            if [ -z "$cur" ]; then cur=$(git -C "$top" branch --show-current 2>/dev/null); [ -n "$cur" ] || cur=HEAD; fi
+            r=${r//$'\010'/$cur}
+          fi
+          src=${r%%:*}; dst=""
+          case "$r" in *:*) dst=${r#*:} ;; esac
           case "$src" in ""|HEAD|@) other=1; continue ;; esac
-          git -C "$top" show-ref --verify -q "refs/tags/$src" 2>/dev/null && { other=1; continue; }
+          # A tag pushed as a tag isn't looked at; a tag's commit pushed to a
+          # branch is judged like any other commit.
+          if git -C "$top" show-ref --verify -q "refs/tags/$src" 2>/dev/null; then
+            case "$dst" in ""|refs/tags/*) other=1; continue ;; esac
+          fi
           t=$(git -C "$top" rev-parse --verify -q "$src^{commit}" 2>/dev/null) || { other=1; continue; }
           if [ "$t" = "$sha" ]; then other=1
           elif cleared "$t"; then named=1
@@ -616,7 +728,7 @@ nonisolated enum LocalReviewGate {
     # Finds the pushes in command text $1, following `cd` in `here`. A `cd` in
     # a subshell or a command substitution lasts to its end, as in the shell.
     scan() {
-      local segs seg w n i j a b cmd sub d f wrap wname dur saved pgd pwt k skip nth t chg outer IFS=$'\n'
+      local segs seg w n i j a b cmd sub d f wrap wname dur saved pgd pwt k skip nth t chg outer pre sv sn cmdline qw IFS=$'\n'
       local stk; stk=(); chg=0
       segs=$(printf '%s' "$1" | awk "$split") || { unsure=1; return; }
       for seg in $segs; do
@@ -655,18 +767,42 @@ nonisolated enum LocalReviewGate {
             function) i=$((i+1)) ;;
             -*)
               [ $wrap = 1 ] || break
+              # `env -S string` (also `-iS string`, `-Sstring` and
+              # `--split-string=string`) runs the string split into words and
+              # then the words after it as one command line: `env -S git push`
+              # is `git push`.
+              if [ "$wname" = env ]; then
+                sn=0
+                case "$a" in
+                  --split-string) sv=${w[$((i+1))]}; sn=2 ;;
+                  --split-string=*) sv=${a#--split-string=}; sn=1 ;;
+                  --*) ;;
+                  -*S*)
+                    pre=${a%%S*}
+                    case "$pre" in
+                      *[uPCa]*) ;;
+                      *) sv=${a#*S}; sn=1; if [ -z "$sv" ]; then sv=${w[$((i+1))]}; sn=2; fi ;;
+                    esac ;;
+                esac
+                if [ $sn -gt 0 ]; then
+                  cmdline=$sv
+                  for ((k = i + sn; k < n; k++)); do
+                    qw=${w[$k]}; cmdline="$cmdline '${qw//$sq/$sqesc}'"
+                  done
+                  saved=$here; scan "$cmdline"; here=$saved
+                  i=$n; break
+                fi
+              fi
               case "$wname:$a" in
-                env:-S|env:--split-string) saved=$here; scan "${w[$((i+1))]}"; here=$saved; i=$((i+1)) ;;
-                env:-S?*) saved=$here; scan "${a#-S}"; here=$saved ;;
                 env:-C|env:--chdir|sudo:-D|sudo:--chdir)
                   [ $chg = 1 ] || outer=$here; chg=1
-                  here=$(resolve "$here" "${w[$((i+1))]}") || here=""; i=$((i+1)) ;;
+                  here=$(resolvec "$here" "${w[$((i+1))]}") || here=""; i=$((i+1)) ;;
                 env:--chdir=*|sudo:--chdir=*)
                   [ $chg = 1 ] || outer=$here; chg=1
-                  here=$(resolve "$here" "${a#--chdir=}") || here="" ;;
+                  here=$(resolvec "$here" "${a#--chdir=}") || here="" ;;
                 env:-C?*|sudo:-D?*)
                   [ $chg = 1 ] || outer=$here; chg=1
-                  here=$(resolve "$here" "${a#-?}") || here="" ;;
+                  here=$(resolvec "$here" "${a#-?}") || here="" ;;
                 env:-[uPa]|env:--unset|env:--argv0|sudo:-[ugChprtURT]|sudo:--user|sudo:--group|nice:-n|exec:-a|timeout:-s|timeout:-k|xargs:-[nILPdEsJRS]|time:-[fo]|caffeinate:-[tw]|stdbuf:-[ioe]|stdbuf:--input|stdbuf:--output|stdbuf:--error|arch:-[de]|arch:-arch|arch:-family|xcrun:-sdk|xcrun:--sdk|xcrun:-toolchain|xcrun:--toolchain) i=$((i+1)) ;;
               esac ;;
             *) if [ $wrap = 1 ] && [ $dur = 1 ]; then dur=0; else break; fi ;;
@@ -691,7 +827,7 @@ nonisolated enum LocalReviewGate {
               sub=""; j=$((i+1))
               while [ $j -lt $n ]; do
                 case "${w[$j]}" in
-                  -C) d=$(resolve "$d" "${w[$((j+1))]}") || d=""; j=$((j+2)) ;;
+                  -C) d=$(resolvec "$d" "${w[$((j+1))]}") || d=""; j=$((j+2)) ;;
                   -c|--config-env|--namespace|--super-prefix|--exec-path) j=$((j+2)) ;;
                   --git-dir|--work-tree) d=""; j=$((j+2)) ;;
                   --git-dir=*|--work-tree=*) d=""; j=$((j+1)) ;;
@@ -733,12 +869,10 @@ nonisolated enum LocalReviewGate {
                     # Short options bundle (`-nv`): `n` is a dry run, `h` is help,
                     # `d` a deletion, and `o` takes the next word as its value.
                     -?*)
-                      f=${a#-}
-                      case "$f" in
-                        o*) [ "$f" = o ] && skip=1 ;;
-                        *[nh]*) continue 2 ;;
-                        *d*) pdel=1 ;;
-                      esac ;;
+                      bundle "${a#-}"
+                      [ $bdry = 1 ] && continue 2
+                      [ $bdel = 1 ] && pdel=1
+                      [ $bskip = 1 ] && skip=1 ;;
                     *) nth=$((nth+1)); [ $nth -gt 1 ] && prefs+=("$a") ;;
                   esac
                 done
@@ -779,19 +913,31 @@ nonisolated enum LocalReviewGate {
               esac
             done ;;
           eval)
+            # `eval` runs in the current shell: a `cd` in it lasts.
             IFS=' '; a="${w[*]:$((i+1))}"; IFS=$'\n'
-            saved=$here; scan "$a"; here=$saved ;;
+            scan "$a" ;;
         esac
       done
       if [ "$chg" = 1 ]; then here=$outer; fi
     }
-    here=$(resolve "" "$cwd" literal) || here=""
-    start=$here
-    scan "$cmd"
     deny() {
       printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
       exit 0
     }
+    # Reading a call costs time that grows with its size times the number of
+    # command substitutions and `((` in it (each `((` may be searched for its
+    # end across the rest of the call), and about 3 ms for each substitution in
+    # a here-document. A call past these limits is held rather than read, so
+    # the hook can't run past its timeout, where a blocked call would depend on
+    # the setting's `onFailure`.
+    subs=$(printf '%s' "$cmd" | awk 'BEGIN { RS = "\034" } { s = s $0 } END { print gsub(/\$\(|`|\(\(/, "&", s) }')
+    case "$subs" in ""|*[!0-9]*) subs=0 ;; esac
+    if [ "$subs" -gt 1000 ] || [ $(( (subs + 1) * ${#cmd} )) -gt 50000000 ]; then
+      deny "This call is too large, or has too many command substitutions, for Gannin's local review to read in the time it has, so it is blocked to be safe. Split it into smaller calls."
+    fi
+    here=$(resolve "" "$cwd" literal) || here=""
+    start=$here
+    scan "$cmd"
     # Writes a request for a round on commit $2 in directory $1, or holds the
     # call saying why it couldn't.
     ask() {
@@ -805,9 +951,11 @@ nonisolated enum LocalReviewGate {
       if mkdir -p "$dir" 2>/dev/null && printf '%s\n%s\n%s\n' "$token" "$1" "$2" 2>/dev/null > "$tmp" && mv -f "$tmp" "$dir/gate-request" 2>/dev/null; then
         # Every call writes the same file, so a push asked for at the same
         # moment by another call may have replaced this request: Gannin only
-        # reviews the one it reads.
-        IFS= read -r first < "$dir/gate-request" 2>/dev/null
-        [ "$first" = "$token" ] && return 0
+        # reviews the one it reads. A file that is gone has been taken by
+        # Gannin already.
+        first=""
+        [ -e "$dir/gate-request" ] && IFS= read -r first < "$dir/gate-request" 2>/dev/null
+        { [ "$first" = "$token" ] || [ ! -e "$dir/gate-request" ]; } && return 0
         deny "This is held, but another push was held at the same moment and Gannin's local review takes one at a time, so it hasn't started on this one. Push again once its findings arrive, in a call of its own."
       fi
       rm -f "$tmp" 2>/dev/null
@@ -817,6 +965,8 @@ nonisolated enum LocalReviewGate {
     # The commit isn't made yet, so there is nothing to review: what is checked
     # out now may already be clear, and a request for it would let the new one go.
     [ "$early" = 1 ] && deny "This call commits (or checks out, pulls or the like) before it pushes, and Gannin's local review has to see the commit that is pushed. Do that first, then push in a call of its own."
+    [ "$toomany" = 1 ] && deny "This call has more than 40 pushes in it, more than Gannin's local review reads in the time it has. Push in smaller calls."
+    [ "$undet" = 1 ] && deny "This push names what it pushes with a command substitution that Gannin's local review can't evaluate, so it can't tell what is pushed. Push with an explicit branch name (git push origin <branch>) instead."
     # Gannin reviews what is checked out, so it can't clear a branch that isn't.
     [ "$elsewhere" = 1 ] && deny "This pushes a branch that isn't the one checked out (or every branch), and Gannin's local review only covers the checked out commit. Check the branch out in its worktree, and push it from there with a plain git push."
     if [ -n "$heldsha" ]; then
