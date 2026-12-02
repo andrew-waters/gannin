@@ -82,11 +82,35 @@ pub fn snapshot(org: &str, repo: &str) -> Option<Arc<Snapshot>> {
             return Some(held);
         }
     }
-    let files = read_files(&path, &commit)?;
+    let files = read_files(&path, &commit, wanted)?;
     let branch = reference.strip_prefix("origin/").unwrap_or(&reference).to_string();
     let snapshot = Arc::new(Snapshot { repo: repo.to_string(), branch, commit, files });
     if let Ok(mut read) = READ.lock() {
         read.get_or_insert_with(HashMap::new).insert(path, snapshot.clone());
+    }
+    Some(snapshot)
+}
+
+/// Every UTF-8 file under `prefix` (e.g. `"sbom/"`) on the harness's default
+/// branch, read lazily on demand and cached per `(clone, prefix, commit)` so
+/// large folders like `sbom/` don't slow down normal document loads.
+pub fn snapshot_prefix(org: &str, repo: &str, prefix: &str) -> Option<Arc<Snapshot>> {
+    let path = checkout(org, repo)?;
+    fetch(&path);
+    let reference = default_ref(&path)?;
+    let commit = git(&path, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")])?;
+    static READ_PREFIX: Mutex<Option<HashMap<(PathBuf, String), Arc<Snapshot>>>> = Mutex::new(None);
+    let key = (path.clone(), prefix.to_string());
+    if let Some(held) = READ_PREFIX.lock().ok().and_then(|r| r.as_ref().and_then(|m| m.get(&key).cloned())) {
+        if held.commit == commit {
+            return Some(held);
+        }
+    }
+    let files = read_files(&path, &commit, |p| p.starts_with(prefix))?;
+    let branch = reference.strip_prefix("origin/").unwrap_or(&reference).to_string();
+    let snapshot = Arc::new(Snapshot { repo: repo.to_string(), branch, commit, files });
+    if let Ok(mut read) = READ_PREFIX.lock() {
+        read.get_or_insert_with(HashMap::new).insert(key, snapshot.clone());
     }
     Some(snapshot)
 }
@@ -154,10 +178,10 @@ fn default_ref(path: &Path) -> Option<String> {
     ["origin/main", "origin/master"].into_iter().find(|r| git(path, &["rev-parse", "--verify", "--quiet", r]).is_some()).map(str::to_string)
 }
 
-/// The wanted files at `commit`, read in one `git cat-file --batch`.
-fn read_files(path: &Path, commit: &str) -> Option<Vec<(String, String)>> {
+/// The files matching `filter` at `commit`, read in one `git cat-file --batch`.
+fn read_files(path: &Path, commit: &str, filter: impl Fn(&str) -> bool) -> Option<Vec<(String, String)>> {
     let listed = git_bytes(path, &["ls-tree", "-r", "-z", "--name-only", commit])?;
-    let paths: Vec<String> = listed.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| wanted(p)).map(str::to_string).collect();
+    let paths: Vec<String> = listed.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| filter(p)).map(str::to_string).collect();
     if paths.is_empty() {
         return Some(Vec::new());
     }

@@ -29,7 +29,7 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-actions!(shell, [OpenSettings, ToggleSidebar, ToggleSync, ToggleTabsOnLeft, ToggleHarness, Refresh, NewAgentSession, NewClaudeSession, NewAgySession, UseClaudeDefault, UseAgyDefault, NewTerminal, NewAsk, NewQuickChange, NewPlan, CloseTab, NextTab, PreviousTab, OpenSwitcher, OpenFolder, NewWindow]);
+actions!(shell, [OpenSettings, CheckForUpdates, ToggleSidebar, ToggleSync, ToggleTabsOnLeft, ToggleHarness, Refresh, NewAgentSession, NewClaudeSession, NewAgySession, UseClaudeDefault, UseAgyDefault, NewTerminal, NewAsk, NewQuickChange, NewPlan, CloseTab, NextTab, PreviousTab, OpenSwitcher, OpenFolder, NewWindow]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
@@ -100,6 +100,8 @@ pub enum Nav {
     Queue,
     /// Security › Scans: the harness's scan targets and their runs.
     Scans,
+    /// Security › SBOM: apps, direct dependencies with provenance, and k8s deployments in `sbom/`.
+    Sbom,
     Settings,
     /// A session's tab, by the pilot's own number for it. Not restored at
     /// launch: its terminal ended with the last run.
@@ -109,6 +111,8 @@ pub enum Nav {
     Pull(u32),
     /// A kind of document in the team's harness.
     Harness(crate::harness::HarnessKind),
+    /// Browse and upload files in the connected harness (local or remote).
+    HarnessFiles,
     /// The review panel in each state, from a made-up PR (the pilot's own).
     ReviewPreview,
     /// The scheduler: its week and month.
@@ -151,10 +155,12 @@ impl Nav {
             Nav::Routines => "Routines",
             Nav::Queue => "Queue",
             Nav::Scans => "Scans",
+            Nav::Sbom => "SBOM",
             Nav::Settings => "Settings",
             Nav::Session(_) => "Session",
             Nav::Pull(_) => "Pull Request",
             Nav::Harness(kind) => kind.title(),
+            Nav::HarnessFiles => "Files",
             Nav::ReviewPreview => "Review Preview",
             Nav::SchedulePreview => "Schedule",
             Nav::WorkflowsPreview => "Workflows",
@@ -233,7 +239,7 @@ fn sections() -> Vec<Section> {
         // },
         // Claude Code's agents: the workflows sessions run through.
         Section { id: "agents", title: Some("Agents"), rows: vec![Item(AgentMetrics), Item(SchedulePreview), Item(WorkflowsPreview)] },
-        Section { id: "security", title: Some("Security"), rows: vec![Item(Scans)] },
+        Section { id: "security", title: Some("Security"), rows: vec![Item(Scans), Item(Sbom)] },
     ]
 }
 
@@ -444,6 +450,7 @@ enum Page {
     Scorecard(Entity<crate::scorecard::ScorecardPage>),
     Activity(Entity<crate::activity::ActivityPage>),
     Harness(Entity<crate::harness::HarnessPage>),
+    HarnessFiles(Entity<crate::harness_files::HarnessFilesPage>),
     ReviewPreview(Entity<crate::review_preview::ReviewPreview>),
     SchedulePreview(Entity<crate::schedule_page::SchedulePage>),
     WorkflowsPreview(Entity<crate::workflows_page::WorkflowsPage>),
@@ -452,6 +459,7 @@ enum Page {
     Releases(Entity<crate::releases::ReleasesPage>),
     Settings(Entity<crate::settings_page::SettingsPage>),
     Scans(Entity<crate::security_page::ScansPage>),
+    Sbom(Entity<crate::sbom_page::SbomPage>),
     Pull(Entity<crate::pull_page::PullPage>),
     None,
 }
@@ -929,15 +937,18 @@ impl Workspace {
     }
 
     fn apply_focus(&mut self, cx: &mut Context<Self>) {
-        // The Workflows and Schedule pages follow the window's org and harness.
+        // The Workflows, Schedule and Harness Files pages follow the window's org and harness.
         let (org, project) = (self.org.clone(), self.project.clone());
         let harness = self.active_harness();
         let harnesses = self.known_harnesses();
+        let files_target = self.active_harness_target();
         for page in self.pages() {
             match page {
                 Page::WorkflowsPreview(page) => page.update(cx, |page, cx| page.set_project(org.clone(), project.clone(), cx)),
                 Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), harnesses.clone(), cx)),
+                Page::HarnessFiles(page) => page.update(cx, |page, cx| page.set_target(files_target.clone(), cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
                 _ => {}
             }
         }
@@ -1173,6 +1184,7 @@ impl Workspace {
                 Page::Planning(cx.new(|cx| crate::planning_page::PlanningPage::new(org.clone(), server, cx)))
             }
             Nav::Harness(kind) => Page::Harness(cx.new(|cx| crate::harness::HarnessPage::new(org, kind, window, cx))),
+            Nav::HarnessFiles => Page::HarnessFiles(cx.new(|cx| crate::harness_files::HarnessFilesPage::new(self.active_harness_target(), window, cx))),
             Nav::AgentMetrics => Page::AgentMetrics(cx.new(|cx| crate::agent_metrics::AgentMetricsPage::new(org.clone(), cx))),
             Nav::Releases => Page::Releases(cx.new(|cx| crate::releases::ReleasesPage::new(org.clone(), window, cx))),
             Nav::Settings => Page::Settings(cx.new(|cx| crate::settings_page::SettingsPage::new(org.clone(), window, cx))),
@@ -1182,6 +1194,7 @@ impl Workspace {
                 page.update(cx, |page, _| page.set_me(me));
                 Page::Scans(page)
             }
+            Nav::Sbom => Page::Sbom(cx.new(|cx| crate::sbom_page::SbomPage::new(org.clone(), self.active_harness(), window, cx))),
             _ => Page::None,
         };
         let subscriptions = Self::watch(&page, window, cx);
@@ -1690,6 +1703,7 @@ impl Workspace {
     /// own (or `claude_id`, reopening one), so it can be saved and resumed.
     fn open_session_on(&mut self, kind: Kind, folder: PathBuf, launch: Option<crate::launch::Launch>, server: Option<crate::servers::Server>, claude_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let claude_id = (kind.is_agent() && launch.is_none()).then(|| claude_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+        let background = launch.as_ref().is_some_and(|l| l.unattended.is_some());
         if let Some(launch) = &launch {
             launch.refresh_hooks();
         }
@@ -1757,7 +1771,6 @@ impl Workspace {
                 this._subscriptions.push(cx.subscribe_in(&page, window, |this, _, event: &crate::issues::ShowSession, window, cx| this.show_session_tab(event.0, window, cx)));
                 this.sessions.push(page);
                 this.sync_reviewing(cx);
-                this.drawers.clear();
                 this.next_tab += 1;
                 // A name it was given before a relaunch comes back with it.
                 let name = this.session(id, cx).and_then(|p| p.read(cx).saved_key()).and_then(|key| this.session_names.remove(&key));
@@ -1775,14 +1788,16 @@ impl Workspace {
                         this.reopening -= 1;
                         this.seen.insert(id, chrono::Local::now());
                     }
-                    if !reopened || was_showing {
+                    if (!reopened && !background) || was_showing {
+                        this.drawers.clear();
                         this.activate(at, window, cx);
                     }
                     cx.notify();
                     return;
                 }
                 this.tabs.push(tab);
-                // Sessions reopened at launch don't take the tab that was showing.
+                // Sessions reopened at launch or started unattended by the schedule
+                // open in the background without stealing focus or switching tabs.
                 if this.reopening > 0 {
                     this.reopening -= 1;
                     // Coming back at launch isn't news: it starts as seen.
@@ -1790,10 +1805,14 @@ impl Workspace {
                     let reopened = this.session(id, cx).and_then(|p| p.read(cx).saved_key());
                     if reopened.is_some() && reopened == this.show_on_reopen {
                         this.show_on_reopen = None;
+                        this.drawers.clear();
                         this.activate(this.tabs.len() - 1, window, cx);
                     }
                     cx.notify();
+                } else if background {
+                    cx.notify();
                 } else {
+                    this.drawers.clear();
                     this.activate(this.tabs.len() - 1, window, cx);
                 }
             })
@@ -1807,6 +1826,37 @@ impl Workspace {
     /// The active harness repo in this window (`project`, else first project).
     fn active_harness(&self) -> Option<String> {
         self.project.clone().or_else(|| self.projects.first().map(|p| p.id.clone()))
+    }
+
+    /// The connected harness folder (local or on a remote server) for browsing
+    /// and uploading files.
+    fn active_harness_target(&self) -> Option<crate::harness_files::HarnessTarget> {
+        if let Some(opened) = &self.folder {
+            let server = opened.location.server.clone();
+            let found = self
+                .org
+                .as_deref()
+                .zip(self.project.as_deref())
+                .and_then(|(org, proj)| opened.harnesses.iter().find(|h| h.repo_id(org).eq_ignore_ascii_case(proj)))
+                .or_else(|| opened.harnesses.first());
+            if let Some(h) = found {
+                let label = h
+                    .name
+                    .clone()
+                    .or_else(|| h.repo.as_deref().map(|r| r.rsplit('/').next().unwrap_or(r).to_string()))
+                    .unwrap_or_else(|| h.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Harness".into()));
+                return Some(crate::harness_files::HarnessTarget { root: h.path.clone(), server, label });
+            }
+            return Some(crate::harness_files::HarnessTarget { root: opened.location.path.clone(), server, label: opened.location.name() });
+        }
+        let org = self.org.as_deref()?;
+        let harness = self.active_harness()?;
+        let root = crate::launch::harness_path(org, &harness);
+        if !root.exists() {
+            return None;
+        }
+        let label = harness.rsplit('/').next().unwrap_or(&harness).to_string();
+        Some(crate::harness_files::HarnessTarget { root, server: None, label })
     }
 
     /// Unique harness repos known in this window's folder and org config.
@@ -2165,13 +2215,19 @@ impl Workspace {
         let workflow = self.launch_workflows.remove(&launch.id);
         let gate = workflow.as_ref().is_some_and(|w| !w.steps_when(crate::workflows::When::Local).is_empty());
         if let Err(error) = launch.prepare(brief, prompt, disallow_edits, gate) {
-            let _ = window.prompt(gpui::PromptLevel::Critical, "Couldn't start the session", Some(&error.to_string()), &["OK"], cx);
+            if launch.unattended.is_none() {
+                let _ = window.prompt(gpui::PromptLevel::Critical, "Couldn't start the session", Some(&error.to_string()), &["OK"], cx);
+            } else {
+                eprintln!("Couldn't start scheduled session {}: {error}", launch.id);
+            }
             return;
         }
         if let Some(workflow) = workflow {
             self.start_workflow(&launch, workflow, cx);
         }
-        self.drawers.clear();
+        if launch.unattended.is_none() {
+            self.drawers.clear();
+        }
         let folder = launch.harness_path.clone();
         let kind = Kind::from_provider(launch.provider);
         self.open_session(kind, folder, Some(launch), window, cx);
@@ -2540,6 +2596,159 @@ impl Workspace {
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    // MARK: Updates
+
+    /// Checks for a newer GPUI release 15 seconds after launch and every 6 hours
+    /// thereafter, on signed release `.app` bundles only (never dev builds).
+    pub fn start_app_updater(cx: &mut gpui::App) {
+        if crate::updater::is_dev_build() {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
+            loop {
+                let found = cx.background_executor().spawn(async move { crate::updater::check() }).await;
+                if let Ok(Some(info)) = found {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info));
+                    let _ = cx.update(|cx| cx.refresh_windows());
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn update_pill(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        match crate::updater::state() {
+            crate::updater::UpdateState::Available(info) => {
+                let label = format!("Update {}", info.version);
+                let clicked = info.clone();
+                Some(
+                    div()
+                        .id("title-update-pill")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .bg(theme.good().opacity(0.18))
+                        .text_color(theme.good())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.good().opacity(0.28)))
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Install the latest Gannin GPUI update".into())).into())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.prompt_update(clicked.clone(), window, cx);
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                )
+            }
+            crate::updater::UpdateState::Installing(stage) => Some(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .bg(theme.blue().opacity(0.16))
+                    .text_color(theme.blue())
+                    .child(stage)
+                    .into_any_element(),
+            ),
+            crate::updater::UpdateState::Idle | crate::updater::UpdateState::Checking => None,
+        }
+    }
+
+    fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(crate::updater::state(), crate::updater::UpdateState::Checking | crate::updater::UpdateState::Installing(_)) {
+            return;
+        }
+        crate::updater::set_state(crate::updater::UpdateState::Checking);
+        cx.refresh_windows();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::updater::check() }).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(info)) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info.clone()));
+                    cx.refresh_windows();
+                    this.prompt_update(info, window, cx);
+                }
+                Ok(None) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Idle);
+                    cx.refresh_windows();
+                    let (ver, _) = crate::updater::current_version();
+                    let _ = window.prompt(gpui::PromptLevel::Info, "You're up to date", Some(&format!("Gannin {ver} is the latest GPUI release.")), &["OK"], cx);
+                }
+                Err(error) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Idle);
+                    cx.refresh_windows();
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't check for updates", Some(&error), &["OK"], cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_update(&mut self, info: crate::updater::UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let heading = if info.title.is_empty() {
+            format!("Gannin {} is available", info.version)
+        } else {
+            format!("Gannin {} — {}", info.version, info.title)
+        };
+        let mut detail = String::new();
+        if !info.notes.trim().is_empty() {
+            let trimmed: String = info.notes.trim().chars().take(1200).collect();
+            detail.push_str(&trimmed);
+            if info.notes.trim().len() > 1200 {
+                detail.push_str("\n…");
+            }
+            detail.push_str("\n\n");
+        }
+        detail.push_str("Downloads Gannin-GPUI, verifies its SHA-256 checksum and Developer ID signature, replaces Gannin.app, and relaunches.");
+        let answer = window.prompt(gpui::PromptLevel::Info, &heading, Some(&detail), &["Install & Relaunch", "Later"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| this.install_update(info, window, cx));
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, info: crate::updater::UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
+        crate::updater::set_state(crate::updater::UpdateState::Installing("Downloading…".into()));
+        cx.refresh_windows();
+        let info_run = info.clone();
+        let task = cx.background_executor().spawn(async move {
+            crate::updater::install_and_relaunch(&info_run, |stage| {
+                crate::updater::set_state(crate::updater::UpdateState::Installing(stage.to_string()));
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // Refresh the titlebar stage pill while the background install progresses.
+            let watcher = cx.spawn(async move |cx| {
+                let mut last = crate::updater::state();
+                while matches!(last, crate::updater::UpdateState::Installing(_)) {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    let cur = crate::updater::state();
+                    if cur != last {
+                        last = cur;
+                        let _ = cx.update(|_, cx| cx.refresh_windows());
+                    }
+                }
+            });
+            let result = task.await;
+            drop(watcher);
+            let _ = this.update_in(cx, |_, window, cx| {
+                if let Err(error) = result {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info));
+                    cx.refresh_windows();
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't install update", Some(&error), &["OK"], cx);
+                }
+            });
         })
         .detach();
     }
@@ -3484,9 +3693,11 @@ impl Workspace {
                 Page::Scorecard(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Activity(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Harness(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::HarnessFiles(page) => page.update(cx, |page, cx| page.reload(false, cx)),
                 Page::AgentMetrics(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Releases(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.reload(cx)),
                 _ => {}
             }
         }
@@ -5110,6 +5321,12 @@ impl Workspace {
         self.saved_folder = Some(opened.location.clone());
         let none = opened.harnesses.is_empty();
         self.folder = Some(opened.clone());
+        let files_target = self.active_harness_target();
+        for page in self.pages() {
+            if let Page::HarnessFiles(page) = page {
+                page.update(cx, |page, cx| page.set_target(files_target.clone(), cx));
+            }
+        }
         match org.clone() {
             Some(org) if self.org.as_deref() != Some(org.as_str()) => self.choose_org(org, window, cx),
             _ => self.load_settings(cx),
@@ -5217,6 +5434,7 @@ impl Workspace {
                 Page::Releases(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
                 Page::Settings(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), window, cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
                 _ => {}
             }
         }
@@ -5411,10 +5629,38 @@ impl Workspace {
                     .map_or_else(|| "No project".to_string(), |p| p.name.clone());
                 d.child(div().text_color(theme.tertiary).child("/")).child(self.switcher_button(Pick::Project, name, theme, cx))
             })
+            .when(self.active_harness_target().is_some(), |d| {
+                let active = self.current() == Some(Nav::HarnessFiles);
+                d.child(
+                    div()
+                        .id("title-harness-files")
+                        .ml_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if active { theme.fg } else { theme.secondary })
+                        .when(active, |d| d.bg(theme.row_selected))
+                        .hover(|s| s.bg(theme.row_selected))
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Browse and upload files in the connected harness".into())).into())
+                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate(Nav::HarnessFiles, event.modifiers().platform, window, cx);
+                        }))
+                        .child(gpui::svg().path("icons/folder.svg").size(px(13.)).text_color(if active { theme.fg } else { theme.secondary }))
+                        .child("Files"),
+                )
+            })
             .child(div().flex_1())
             .when(crate::state::beside(), |d| {
                 d.child(div().px_2().py_0p5().rounded_md().text_xs().bg(theme.orange().opacity(0.18)).text_color(theme.orange()).child("Test Copy"))
             })
+            .children(self.update_pill(theme, cx))
             .child(self.account(theme, cx))
     }
 
@@ -5776,6 +6022,7 @@ impl Workspace {
                     .px_2()
                     .pb_3()
                     .child(div().mt_3().mb_0p5().px_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.tertiary).child("Harness"))
+                    .child(self.nav_row(Nav::HarnessFiles, 0, None, current, theme, cx))
                     .children(crate::harness::HarnessKind::ALL.into_iter().map(|kind| self.nav_row(Nav::Harness(kind), 0, None, current, theme, cx))),
             )
             .child(self.resize_handle("resize-harness", Edge::Harness, cx))
@@ -7013,6 +7260,7 @@ impl Workspace {
                 Page::Scorecard(page) => page.into_any_element(),
                 Page::Activity(page) => page.into_any_element(),
                 Page::Harness(page) => page.into_any_element(),
+                Page::HarnessFiles(page) => page.into_any_element(),
                 Page::ReviewPreview(page) => page.into_any_element(),
                 Page::SchedulePreview(page) => page.into_any_element(),
                 Page::WorkflowsPreview(page) => page.into_any_element(),
@@ -7021,6 +7269,7 @@ impl Workspace {
                 Page::Releases(page) => page.into_any_element(),
                 Page::Settings(page) => page.into_any_element(),
                 Page::Scans(page) => page.into_any_element(),
+                Page::Sbom(page) => page.into_any_element(),
                 Page::Pull(page) => page.into_any_element(),
                 Page::None => div().into_any_element(),
             },
@@ -8163,6 +8412,7 @@ fn nav_icon(nav: Nav) -> &'static str {
         Nav::Ci => "icons/play_outlined.svg",
         Nav::Activity => "icons/git_graph.svg",
         Nav::Harness(kind) => kind.icon(),
+        Nav::HarnessFiles => "icons/folder.svg",
         Nav::ReviewPreview => "icons/eye.svg",
         Nav::SchedulePreview => "icons/clock.svg",
         Nav::WorkflowsPreview => "icons/git_graph.svg",
@@ -8171,6 +8421,7 @@ fn nav_icon(nav: Nav) -> &'static str {
         Nav::AgentMetrics => "icons/sparkle.svg",
         Nav::Releases => "icons/box.svg",
         Nav::Scans => crate::icons::SHIELD,
+        Nav::Sbom => "icons/box.svg",
         Nav::Session(_) => "icons/sparkle.svg",
         _ => "icons/file.svg",
     }
@@ -8280,6 +8531,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(Pick::Folder, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(window, cx)))
             // Escape closes the top drawer; the switcher takes it first when open.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.sign_in.is_some() {

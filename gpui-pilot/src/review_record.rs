@@ -365,6 +365,49 @@ pub fn commit_file(token: &str, harness: &str, path: &str, headline: &str, build
     Err("The harness kept moving while committing.".into())
 }
 
+/// Commits multiple text additions and/or deletions in one commit on the
+/// harness's default branch, retrying once if the branch moved and falling
+/// back to a pull request when branch rules require one.
+pub fn commit_files(token: &str, harness: &str, headline: &str, additions: &[(String, String)], deletions: &[String]) -> Result<Option<String>, String> {
+    if additions.is_empty() && deletions.is_empty() {
+        return Ok(None);
+    }
+    let (owner, name) = harness.split_once('/').ok_or("Not a harness repository")?;
+    let mut changes = serde_json::Map::new();
+    if !additions.is_empty() {
+        changes.insert(
+            "additions".into(),
+            Value::Array(additions.iter().map(|(path, text)| json!({ "path": path, "contents": base64(text.as_bytes()) })).collect()),
+        );
+    }
+    if !deletions.is_empty() {
+        changes.insert(
+            "deletions".into(),
+            Value::Array(deletions.iter().map(|path| json!({ "path": path })).collect()),
+        );
+    }
+    let changes = Value::Object(changes);
+    for attempt in 0..2 {
+        let head = gql(
+            token,
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id defaultBranchRef { name target { oid } } } }",
+            json!({ "owner": owner, "name": name }),
+        )?;
+        let repo_id = head["repository"]["id"].as_str().unwrap_or_default().to_string();
+        let branch = head["repository"]["defaultBranchRef"]["name"].as_str().ok_or("The harness has no default branch")?.to_string();
+        let oid = head["repository"]["defaultBranchRef"]["target"]["oid"].as_str().ok_or("The harness has no head")?.to_string();
+        match commit(token, harness, &branch, &oid, headline, &changes) {
+            Ok(()) => return Ok(None),
+            Err(error) if attempt == 0 && (error.contains("expected") || error.contains("Expected")) => continue,
+            Err(error) if error.to_lowercase().contains("pull request") || error.to_lowercase().contains("rule violation") => {
+                return via_pull_request(token, harness, &repo_id, &branch, &oid, headline, &changes);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err("The harness kept moving while committing.".into())
+}
+
 /// Removes `path` from the harness's default branch, as `commit_file`
 /// writes one (a pull request merged at once when the branch needs one).
 /// A note to show when it's left in an open pull request.

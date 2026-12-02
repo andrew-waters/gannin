@@ -23,6 +23,7 @@ mod explain;
 mod github;
 mod harness;
 mod harness_doc;
+mod harness_files;
 mod harness_git;
 mod history;
 mod icons;
@@ -81,6 +82,9 @@ mod work_panel;
 mod workflows;
 mod workflows_page;
 mod releases;
+mod sbom;
+mod sbom_page;
+mod sbom_scan;
 mod scorecard;
 mod security;
 mod security_page;
@@ -101,6 +105,7 @@ mod state;
 mod sync;
 mod todo_editor;
 mod todos;
+mod updater;
 mod work;
 mod zed;
 
@@ -169,7 +174,11 @@ fn handle_window_actions(cx: &mut App) {
 
 /// The app menu's items: Hide and friends on a Mac, then Quit.
 fn app_menu_items() -> Vec<MenuItem> {
-    let mut items = vec![MenuItem::action("Settings", shell::OpenSettings), MenuItem::separator()];
+    let mut items = vec![
+        MenuItem::action("Settings", shell::OpenSettings),
+        MenuItem::action("Check for Updates…", shell::CheckForUpdates),
+        MenuItem::separator(),
+    ];
     if cfg!(target_os = "macos") {
         items.extend([MenuItem::action("Hide Gannin", Hide), MenuItem::action("Hide Others", HideOthers), MenuItem::action("Show All", ShowAll), MenuItem::separator()]);
     }
@@ -534,6 +543,7 @@ fn main() {
         if !state::beside() {
             Workspace::reopen_windows(cx);
             Workspace::start_app_scheduler(cx);
+            Workspace::start_app_updater(cx);
             // Marra watches from the start, so what needs you notifies before
             // its window is first opened; claude itself waits for a message.
             marra_model::Marra::get(cx);
