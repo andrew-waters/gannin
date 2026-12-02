@@ -5,6 +5,11 @@ import SwiftUI
 /// Push Anyway for the commit it is holding. Push Anyway is the way out of a
 /// check that can't clear, such as a command that keeps failing, since the
 /// hook holds every commit the review hasn't cleared.
+///
+/// A session that wants the gate but whose claude wasn't started with the hook
+/// (`CodeSession.localReviewPane` is `.notGated`) gets only a line saying so:
+/// there is nothing to stop or let through, and a held round it still has saved
+/// is from before.
 struct LocalReviewSection: View {
     @Environment(SessionStore.self) private var sessions
     /// The working session.
@@ -30,9 +35,30 @@ struct LocalReviewSection: View {
             case .elsewhere(let held): "\(held.directory) isn't this session's worktree, so Gannin reviewed nothing there. The session is told it can push \(held.sha.prefix(7))."
             }
         }
+
+        /// The commit the confirmation named.
+        var sha: String {
+            switch self {
+            case .commit(let sha): sha
+            case .elsewhere(let held): held.sha
+            }
+        }
+
+        /// Lets through what the confirmation named, never what the session has
+        /// moved on to. False when the store refused: the push it named has
+        /// changed or was already dealt with.
+        @discardableResult
+        func confirm(in sessions: SessionStore, session id: UUID) -> Bool {
+            switch self {
+            case .commit(let sha): sessions.pushAnyway(id, sha: sha)
+            case .elsewhere(let held): sessions.pushAnywayElsewhere(id, sha: held.sha)
+            }
+        }
     }
 
     @State private var confirming: Confirming?
+    /// Said when Push Anyway was confirmed for a push that has since changed.
+    @State private var notice: String?
 
     var body: some View {
         let run = session.localReview
@@ -41,7 +67,7 @@ struct LocalReviewSection: View {
             // on the section itself a Form may repeat it on each row, and on a
             // row that comes and goes it would vanish with the row.
             LabeledContent("Status") {
-                Text(run?.summary ?? "Waiting for the session to push")
+                Text(statusLine(run))
                     .multilineTextAlignment(.trailing)
             }
             .confirmationDialog(
@@ -52,61 +78,87 @@ struct LocalReviewSection: View {
                 // What the dialog was shown for, handed over by `presenting`: a
                 // commit the agent pushed since isn't let through unseen, and the
                 // action has it even if dismissing clears the state first.
-                switch what {
-                case .commit(let sha):
-                    Button("Push Anyway", role: .destructive) { sessions.pushAnyway(session.id, sha: sha) }
-                case .elsewhere(let held):
-                    Button("Push Anyway", role: .destructive) { sessions.pushAnywayElsewhere(session.id, sha: held.sha) }
-                }
+                Button("Push Anyway", role: .destructive) { confirmed(what) }
             } message: { what in
                 Text(what.message)
             }
-            ForEach(run?.results ?? [], id: \.stepID) { result in
-                LabeledContent(result.label) {
-                    Text(result.summary)
-                        .multilineTextAlignment(.trailing)
-                        .foregroundStyle(tint(result.status))
-                }
-            }
-            // A push the hook held outside this worktree: no round was run for it,
-            // so this is its only way out in the app.
-            if let elsewhere = run?.elsewhere {
-                LabeledContent("Held elsewhere") {
-                    Text("A push from \(elsewhere.directory) (\(elsewhere.sha.prefix(7))) is held. That directory isn't this session's worktree, so nothing was reviewed.")
-                        .multilineTextAlignment(.trailing)
-                        .foregroundStyle(.orange)
-                }
-                HStack {
-                    Spacer()
-                    Button("Push Anyway") { confirming = .elsewhere(elsewhere) }
-                        .help("Let the commit that directory is at through without a review")
-                }
-            }
-            // A row with no button would be an empty one.
-            if run?.status == .running || (run?.sha != nil && run?.status != .clear) {
-                HStack {
-                    Spacer()
-                    if run?.status == .running {
-                        Button("Stop") { sessions.stopLocalReview(session.id) }
-                            .help("Stop the round and tell the session. The next push is checked again.")
-                    }
-                    if let sha = run?.sha, run?.status != .clear {
-                        Button("Push Anyway") { confirming = .commit(sha) }
-                            .help("Let the held commit through without waiting for the review")
-                    }
-                }
+            if session.localReviewPane == .gated {
+                gatedRows(run)
             }
         } header: {
             Text("Local review")
         }
-        // A dialog for a push that has been let through, or whose row is gone,
-        // would otherwise come back with old content.
-        .onChange(of: run?.elsewhere) { _, held in
-            if case .elsewhere = confirming, held == nil { confirming = nil }
-        }
+        // A dialog for a push that has been let through, replaced or whose row
+        // is gone would otherwise come back naming the old one.
+        .onChange(of: run?.elsewhere) { _, _ in confirming = nil }
+        .onChange(of: run?.sha) { _, _ in confirming = nil }
         .onChange(of: run?.status) { _, status in
-            if case .commit = confirming, status == .clear { confirming = nil }
+            if status == .clear { confirming = nil }
         }
+    }
+
+    private func statusLine(_ run: LocalReviewRun?) -> String {
+        switch session.localReviewPane {
+        case .gated, .hidden: run?.summary ?? "Waiting for the session to push"
+        case .notGated: session.gateInstalled == nil ? "Gated once Claude has started" : "Not gated until Claude is restarted"
+        }
+    }
+
+    @ViewBuilder
+    private func gatedRows(_ run: LocalReviewRun?) -> some View {
+        ForEach(run?.results ?? [], id: \.stepID) { result in
+            LabeledContent(result.label) {
+                Text(result.summary)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(tint(result.status))
+            }
+        }
+        // A push the hook held outside this worktree: no round was run for it,
+        // so this is its only way out in the app.
+        if let elsewhere = run?.elsewhere {
+            LabeledContent("Held elsewhere") {
+                Text("A push from \(elsewhere.directory) (\(elsewhere.sha.prefix(7))) is held. That directory isn't this session's worktree, so nothing was reviewed.")
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Spacer()
+                Button("Push Anyway") { notice = nil; confirming = .elsewhere(elsewhere) }
+                    .help("Let the commit that directory is at through without a review")
+            }
+        }
+        // A row with no button would be an empty one.
+        if run?.status == .running || (run?.sha != nil && run?.status != .clear) {
+            HStack {
+                Spacer()
+                if run?.status == .running {
+                    Button("Stop") { sessions.stopLocalReview(session.id) }
+                        .help("Stop the round and tell the session. The next push is checked again.")
+                }
+                if let sha = run?.sha, run?.status != .clear {
+                    Button("Push Anyway") { notice = nil; confirming = .commit(sha) }
+                        .help("Let the held commit through without waiting for the review")
+                }
+            }
+        }
+        if let notice {
+            Text(notice)
+                .font(.callout)
+                .foregroundStyle(.orange)
+        }
+    }
+
+    /// Runs what the dialog named. If the store refuses because the push has
+    /// changed since, the person is told, not left to think it went through.
+    private func confirmed(_ what: Confirming) {
+        let started = what.confirm(in: sessions, session: session.id)
+        guard !started else { return }
+        let live = session.localReview
+        let current = switch what {
+        case .commit: live?.sha == what.sha
+        case .elsewhere: live?.elsewhere?.sha == what.sha
+        }
+        if !current { notice = "That push has changed; nothing was let through." }
     }
 
     private func tint(_ status: LocalReview.StepResult.Status) -> AnyShapeStyle {

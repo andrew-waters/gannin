@@ -24,12 +24,11 @@ struct SessionActivityPane: View {
                 }
                 if let working = pairSession {
                     // A session that wants the gate shows where its local review
-                    // stands. One whose local stage has reviewers has no separate
-                    // pair review (and no `ready-for-review` script, which is
-                    // decided from the session alone too); commands alone leave
-                    // it as it was.
-                    if working.wantsGate { LocalReviewSection(session: working) }
-                    if !working.gateReplacesPairReview { PairReviewSection(session: working) }
+                    // stands, or that its pushes aren't held yet. One whose gate is
+                    // installed and whose local stage has reviewers has no separate
+                    // pair review; commands alone, or no hook, leave it as it was.
+                    if working.localReviewPane != .hidden { LocalReviewSection(session: working).id(working.id) }
+                    if working.showsPairReviewSection { PairReviewSection(session: working) }
                 }
                 helpers
                 if let transcript, !transcript.events.isEmpty {

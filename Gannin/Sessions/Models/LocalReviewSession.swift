@@ -268,9 +268,12 @@ extension CodeSession {
     /// The steps of the local review its workflow names; none without one.
     var localReviewSteps: [AgentStep] { (workflow?.local ?? []).flatMap(\.steps) }
 
-    /// Whether any of them is a reviewer, rather than a command: only a
-    /// reviewer takes the place of the pair review's second agent.
-    var localReviewHasReviewer: Bool { localReviewSteps.contains { !$0.isCommand } }
+    /// Whether any of them is a reviewer that can run, rather than a command:
+    /// only a reviewer takes the place of the pair review's second agent. A step
+    /// naming a provider this build doesn't know fails every round and no agent
+    /// reviews, so it doesn't count. A specialist's own provider isn't known
+    /// here (the harness isn't), so only the step's is read.
+    var localReviewHasReviewer: Bool { localReviewSteps.contains { !$0.isCommand && $0.namesRunnableProvider } }
 
     /// Whether the session should have its pushes wait for its workflow's local
     /// review: an issue's own session (not a quick change or a scheduled run,
@@ -303,6 +306,38 @@ extension CodeSession {
     /// A local stage of commands alone gates pushes but looks at nothing the
     /// way a reviewer does, so the session keeps its pair review.
     var replacesPairReview: Bool { gatesPushes && localReviewHasReviewer }
+
+    /// What the Activity pane shows of the local review. The store, the pane,
+    /// the pair review and the brief all read the gate from the properties
+    /// above, so none of them can disagree about whether pushes are held.
+    enum LocalReviewPane: Equatable {
+        /// The session isn't one that wants the gate.
+        case hidden
+        /// It wants the gate but its claude wasn't started with the hook, so
+        /// nothing holds its pushes (a routine's session handed back to you
+        /// while claude runs, or one not started yet).
+        case notGated
+        /// Its pushes are held for the review.
+        case gated
+    }
+
+    var localReviewPane: LocalReviewPane {
+        guard wantsGate else { return .hidden }
+        return gatesPushes ? .gated : .notGated
+    }
+
+    /// Whether the pane offers pair review: unless the gate's reviewers have
+    /// taken its place, which needs the gate to be installed.
+    var showsPairReviewSection: Bool { !replacesPairReview }
+}
+
+extension AgentStep {
+    /// Whether the provider the step names is one Gannin runs (none named is
+    /// Claude Code).
+    var namesRunnableProvider: Bool {
+        guard let named = provider?.trimmingCharacters(in: .whitespaces), !named.isEmpty else { return true }
+        return ProviderID(name: named) != nil
+    }
 }
 
 /// A round in progress, kept so a stop can reach what it started.
@@ -462,14 +497,14 @@ extension SessionStore {
         guard top.isRepository else {
             holdElsewhere(
                 id, directory: request.worktree, sha: request.sha, token: request.token,
-                text: "Gannin couldn't tell which repository \(request.worktree) is in (git didn't answer in time, or it isn't a repository), so nothing was reviewed and the push is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't, wait: the person running the session can let it through with Push Anyway in the session's Local review section. Don't push it again meanwhile."
+                text: "Gannin couldn't tell which repository \(request.worktree) is in (git didn't answer in time, or it isn't a repository), so nothing was reviewed and the push is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't, don't push it again: the person running the session can let it through with Push Anyway in the Local review section of the session's Activity pane, and you'll be told when they have. Say in your reply that it is waiting."
             )
             return
         }
         guard let root = Self.worktree(for: session), Self.isWithin(top.path, root) else {
             holdElsewhere(
                 id, directory: top.path, sha: request.sha, token: request.token,
-                text: "Gannin's local review only covers this session's worktree, \(path). That push ran in \(top.path), so nothing was reviewed and it is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't (a plan pushed from the harness root, say), wait: the person running the session can let it through with Push Anyway in the session's Local review section. Don't push it again meanwhile."
+                text: "Gannin's local review only covers this session's worktree, \(path). That push ran in \(top.path), so nothing was reviewed and it is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't (a plan pushed from the harness root, say), don't push it again: the person running the session can let it through with Push Anyway in the Local review section of the session's Activity pane, and you'll be told when they have. Say in your reply that it is waiting."
             )
             return
         }
@@ -626,27 +661,10 @@ extension SessionStore {
         if verdict.isClear { localRecording[id] = request.sha }
         let problem = verdict.isClear ? await record(request.sha, directory) : nil
         if localRecording[id] == request.sha { localRecording[id] = nil }
-        guard var run = current() else {
-            // Stopped while the commit was being recorded: the hook reads
-            // `gate-clear` and already lets it through, so the check and the
-            // agent are told that rather than that it was only stopped.
-            if verdict.isClear, problem == nil, var stopped = sessions[id]?.localReview, stopped.status == .idle,
-               stopped.requestToken == request.token, stopped.sha == request.sha {
-                let text = "Gannin's local review had cleared \(request.sha.prefix(7)) when it was stopped, so the push goes through: push when you're ready."
-                stopped.status = .clear
-                stopped.round = round
-                stopped.results = verdict.results
-                stopped.checks[key]?.finished = true
-                // What the stop owed the agent for this round, if it hasn't been
-                // sent, said it was only stopped; this replaces it. Pieces owed
-                // for other requests stay.
-                stopped.owed.removeAll { $0.owner == request.token }
-                stopped.owed.append(LocalReviewRun.Owed(text: text, owner: request.token))
-                update(id) { $0.localReview = stopped }
-                sendOwed(to: id)
-            }
-            return end()
-        }
+        // A stop and a Push Anyway do nothing while the commit is being
+        // recorded (`localRecording`), so only the session's removal ends the
+        // round here.
+        guard var run = current() else { return end() }
         var check = run.checks[key] ?? LocalReviewRun.RepositoryCheck()
         run.results = verdict.results
         // A step that answered replaces what it raised before with what it
@@ -749,15 +767,20 @@ extension SessionStore {
     /// clear verdict for the commit is being written (the round's own, which
     /// lets it through) or a Push Anyway for it already is: a second write
     /// would add the commit to `gate-clear` again and tell the session twice.
-    /// The panel's Push Anyway button is what calls this.
-    func pushAnyway(_ id: UUID, sha shown: String) {
+    /// The section's Push Anyway button is what calls this. Returns whether the
+    /// write was started, false when the guards above refused it.
+    ///
+    /// A round this stops, and the request it was for, are gone, so if the
+    /// write then fails the agent is told to push again: nothing else will
+    /// start a round for it. A request left in the file by a quit is removed
+    /// only once the write has succeeded: if it fails, the check is still
+    /// interrupted and the request is what runs it again.
+    @discardableResult
+    func pushAnyway(_ id: UUID, sha shown: String) -> Bool {
         guard let session = sessions[id], gatesPushes(session), let held = session.localReview, held.status != .clear, let sha = held.sha,
-              shown == sha, localRecording[id] != sha, !(localOverriding[id]?.contains(sha) ?? false) else { return }
+              shown == sha, localRecording[id] != sha, !(localOverriding[id]?.contains(sha) ?? false) else { return false }
         localOverriding[id, default: []].insert(sha)
-        cancelLocalReview(id, notify: false)
-        // A request for this commit still in the file (a quit left it to run
-        // again) is moot now.
-        Self.removeRequestFile(inBackground: Self.directory(for: id))
+        let stoppedARound = cancelLocalReview(id, notify: false) != nil
         let record = localReviewRecord
         Task {
             let problem = await record(sha, Self.directory(for: id))
@@ -765,9 +788,15 @@ extension SessionStore {
             // Gone while it wrote, or a round for a newer commit has started.
             guard sessions[id]?.localReview?.sha == sha else { return }
             if let problem {
-                tellLocalReview("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held.", to: id)
+                let next = stoppedARound
+                    ? "Push again to have it checked, or the person running the session can try Push Anyway again."
+                    : "The person running the session can try Push Anyway again."
+                tellLocalReview("Gannin couldn't let \(sha.prefix(7)) through (\(problem)), so the push is still held. \(next)", to: id)
                 return
             }
+            // A request for this commit still in the file (a quit left it to
+            // run again) is moot now.
+            Self.removeRequestFile(inBackground: Self.directory(for: id))
             // The agent may have pushed this commit again while it wrote, and
             // a round have started on it: the commit is let through now, so
             // that round has nothing left to decide.
@@ -780,6 +809,7 @@ extension SessionStore {
             update(id) { $0.localReview = run }
             tellLocalReview("Gannin is letting \(sha.prefix(7)) through without waiting for its local review: push when you're ready.", to: id)
         }
+        return true
     }
 
     /// Lets through a push that was held in a directory outside the session's
@@ -788,10 +818,12 @@ extension SessionStore {
     /// so the commit that directory's HEAD was at is written there. Does
     /// nothing if `sha` isn't the held push any more (a newer request
     /// replaced it).
-    func pushAnywayElsewhere(_ id: UUID, sha: String) {
+    /// Returns whether the write was started.
+    @discardableResult
+    func pushAnywayElsewhere(_ id: UUID, sha: String) -> Bool {
         let key = "elsewhere-" + sha
         guard let session = sessions[id], gatesPushes(session), let held = session.localReview?.elsewhere, held.sha == sha,
-              !(localOverriding[id]?.contains(key) ?? false) else { return }
+              !(localOverriding[id]?.contains(key) ?? false) else { return false }
         localOverriding[id, default: []].insert(key)
         let record = localReviewRecord
         Task {
@@ -805,6 +837,7 @@ extension SessionStore {
             update(id) { $0.localReview?.elsewhere = nil }
             tellLocalReview("Gannin is letting \(sha.prefix(7)), pushed from \(held.directory), through without a review: push when you're ready.", to: id)
         }
+        return true
     }
 
     /// The Stop button: stops the round, which tells the session it was
