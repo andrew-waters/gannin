@@ -191,12 +191,15 @@ impl Launch {
         Ok(())
     }
 
-    /// Refreshes generated `agy` hook files when reopening an existing session.
+    /// Refreshes generated `agy` hook files (and patches older `start.sh` scripts
+    /// so `agy --resume` clears `state=starting` to `idle`, since `agy` only fires
+    /// `SessionStart` on brand-new conversations) when reopening an existing session.
     pub fn refresh_hooks(&self) {
         if self.provider != crate::agent::Provider::Agy {
             return;
         }
-        let prev = std::fs::read_to_string(self.dir().join("agy-hook.py")).unwrap_or_default();
+        let dir = self.dir();
+        let prev = std::fs::read_to_string(dir.join("agy-hook.py")).unwrap_or_default();
         let disallow_edits = if prev.is_empty() {
             matches!(self.flow, Flow::Review | Flow::Ask)
         } else {
@@ -204,6 +207,15 @@ impl Launch {
         };
         let gate = prev.contains("GATE = True");
         let _ = self.write_agy_hooks(disallow_edits, gate);
+
+        let start_path = dir.join("start.sh");
+        if let Ok(script) = std::fs::read_to_string(&start_path) {
+            let needle = "if [ -e \"$session/agent_id\" ] && [ -s \"$session/agent_id\" ]; then\n  agy --resume ";
+            if script.contains(needle) {
+                let replacement = "if [ -e \"$session/agent_id\" ] && [ -s \"$session/agent_id\" ]; then\n  (sleep 2; [ \"$(cat \"$session/state\" 2>/dev/null)\" = starting ] && printf idle > \"$session/state\") &\n  agy --resume ";
+                let _ = std::fs::write(&start_path, script.replacen(needle, replacement, 1));
+            }
+        }
     }
 
     /// Writes the brief, the hooks and the start script, and the session's
@@ -414,6 +426,7 @@ cd "$folder" || fail "The session folder isn't there."
 command -v agy >/dev/null 2>&1 || fail "agy isn't on your PATH. Install Antigravity CLI, then Resume the session."
 {trust_cmd}
 if [ -e "$session/agent_id" ] && [ -s "$session/agent_id" ]; then
+  (sleep 2; [ "$(cat "$session/state" 2>/dev/null)" = starting ] && printf idle > "$session/state") &
   agy --resume "$(cat "$session/agent_id")"{mode_flag}{model_flag} --add-dir "$harness"
 else
   agy{mode_flag}{model_flag} --add-dir "$harness" -i {prompt}
@@ -886,5 +899,6 @@ mod tests {
         let agy_script = agy.start_script("review", true);
         assert!(agy_script.contains("--mode plan --dangerously-skip-permissions"));
         assert!(agy_script.contains("trustedWorkspaces"));
+        assert!(agy_script.contains("printf idle > \"$session/state\""));
     }
 }

@@ -392,13 +392,14 @@ impl ReviewPanel {
                     }
                     // Claude's up: its input takes a moment more to be
                     // ready, so the buttons wait that long, then redraw.
-                    if this.started_at.is_none() && this.claude_state().is_some_and(|s| s != "starting") {
+                    if this.started_at.is_none() && (this.claude_state().is_some_and(|s| s != "starting") || this.takes_input()) {
                         this.started_at = Some(Instant::now());
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(SETTLE).await;
                             this.update(cx, |_, cx| cx.notify()).ok();
                         })
                         .detach();
+                        cx.notify();
                     }
                     if this.activity != activity {
                         this.activity = activity;
@@ -635,9 +636,13 @@ impl ReviewPanel {
         self.started_at.is_some_and(|at| at.elapsed() >= SETTLE) || (self.claude_state().as_deref() == Some("starting") && self.opened_at.elapsed() >= Duration::from_secs(45))
     }
 
-    /// Whether claude is waiting for the person, so Review Again can go.
+    /// Whether the agent is waiting for the person, so Review Again can go.
+    /// A resumed session whose hooks never cleared `"starting"` (e.g. an older
+    /// `agy --resume` script) also counts as idle once `takes_input()`'s fallback
+    /// has elapsed and a prior result is already present.
     fn idle(&self) -> bool {
         self.claude_state().as_deref() == Some("idle")
+            || (self.claude_state().as_deref() == Some("starting") && self.result.is_some() && self.takes_input())
     }
 
     /// Review Again was pressed and claude hasn't shown it's started yet.
@@ -665,7 +670,7 @@ impl ReviewPanel {
     }
 
     fn working(&self) -> bool {
-        !matches!(self.claude_state().as_deref(), Some("idle") | Some("exited") | Some("stopped") | Some("needs-you"))
+        !self.idle() && !matches!(self.claude_state().as_deref(), Some("exited") | Some("stopped") | Some("needs-you"))
     }
 
     fn running(&self) -> bool {
@@ -1496,7 +1501,7 @@ impl ReviewPanel {
         match self.claude_state().as_deref() {
             Some("exited") | Some("stopped") => ("Not running".into(), theme.secondary),
             Some("needs-you") => ("Needs you".into(), theme.orange()),
-            Some("starting") if self.result.is_some() => (format!("Starting {}", self.provider().label()), theme.secondary),
+            Some("starting") if self.result.is_some() && !self.idle() => (format!("Starting {}", self.provider().label()), theme.secondary),
             _ if self.working() => (if self.result.is_some() { "Reviewing again".into() } else { "Reading the PR".into() }, theme.secondary),
             _ if self.result.is_some() => ("Review ready".into(), theme.good()),
             _ => (String::new(), theme.secondary),
