@@ -45,11 +45,9 @@ brings its preferences, Application Support folder and token across once.
 
 ## Where things go
 
-- **The GitHub release here** has everything: `Gannin-<version>.dmg`, its `.sha256`, the same
-  DMG as `Gannin.dmg`, and `appcast.xml`. The appcast's enclosure is the release's
-  `Gannin-<version>.dmg`, and the site's Download for Mac button is
-  `releases/latest/download/Gannin.dmg`, so every download, by hand or by Sparkle, counts in
-  the release's download numbers (which Delivery › Releases reads).
+- **The GitHub release here** has both Mac builds:
+  - Swift app: `Gannin-<version>.dmg`, its `.sha256`, the same DMG as `Gannin.dmg`, and `appcast.xml`. The appcast's enclosure is the release's `Gannin-<version>.dmg`, and the site's Download for Mac button is `releases/latest/download/Gannin.dmg`, so every download, by hand or by Sparkle, counts in the release's download numbers (which Delivery › Releases reads).
+  - GPUI app: `Gannin-GPUI-<version>.dmg`, its `.sha256`, `Gannin-GPUI.dmg`, and `gpui-update.json` (also published to `https://gannin.ai/gpui-update.json` for GPUI's built-in updater), signed with Developer ID, notarised and stapled alongside the Swift build.
 - **gannin.ai** is this repo's GitHub Pages site, deployed by `pages.yml`: `site/`, the user
   docs built from `docs-site/` into `/docs`, and the
   latest release's `appcast.xml`, so `https://gannin.ai/appcast.xml` is always the newest. It

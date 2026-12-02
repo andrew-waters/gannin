@@ -236,6 +236,106 @@ jobs:
           # Download button (releases/latest/download/Gannin.dmg).
           cp "$DMG" Gannin.dmg
 
+      - name: Set up Rust and cmake for GPUI
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            if [ -d /opt/homebrew/opt/rustup/bin ]; then
+              echo "/opt/homebrew/opt/rustup/bin" >> "$GITHUB_PATH"
+              export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+            else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            fi
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and release build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gpui-pilot/target/release/build
+            gpui-pilot/target/release/deps
+            gpui-pilot/target/release/.fingerprint
+          key: ${{ runner.os }}-gpui-release-${{ hashFiles('gpui-pilot/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gpui-release-
+
+      - name: Build, bundle and sign GPUI app
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          MIN_SYSTEM_VERSION: "14.0"
+          SIGN_IDENTITY: "Developer ID Application"
+        run: |
+          gpui-pilot/scripts/bundle.sh
+          APP=gpui-pilot/target/release/Gannin.app
+          reported=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
+          if [[ "$reported" != "$MARKETING_VERSION" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but the GPUI app says $reported."
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --verbose=2 "$APP" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "::error::The GPUI app isn't signed with Developer ID."; exit 1; }
+
+      - name: Make, notarise and staple GPUI DMG
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          DMG="Gannin-GPUI-$VERSION.dmg"
+          mkdir -p dmg-gpui
+          cp -R gpui-pilot/target/release/Gannin.app dmg-gpui/
+          ln -s /Applications dmg-gpui/Applications
+          hdiutil create -volname "Gannin GPUI $VERSION" -srcfolder dmg-gpui -ov -format UDZO "$DMG"
+          codesign --sign "Developer ID Application" --timestamp "$DMG"
+          if ! xcrun notarytool submit "$DMG" \
+               --key "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+               --wait --output-format json > notarisation-gpui.json; then
+            cat notarisation-gpui.json || true
+          fi
+          cat notarisation-gpui.json
+          status=$(python3 -c 'import json; print(json.load(open("notarisation-gpui.json")).get("status", ""))')
+          if [[ "$status" != "Accepted" ]]; then
+            id=$(python3 -c 'import json; print(json.load(open("notarisation-gpui.json")).get("id", ""))')
+            [[ -n "$id" ]] && xcrun notarytool log "$id" \
+              --key "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" || true
+            echo "::error::GPUI notarisation was $status."
+            exit 1
+          fi
+          xcrun stapler staple "$DMG"
+          shasum -a 256 "$DMG" > "$DMG.sha256"
+          cp "$DMG" Gannin-GPUI.dmg
+          SHA=$(cut -d' ' -f1 "$DMG.sha256")
+          python3 - "$VERSION" "${{ steps.version.outputs.build }}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA" <<'PY' > gpui-update.json
+          import json, sys
+          version, build, repo, tag, sha = sys.argv[1:6]
+          title = open("release-title.txt", encoding="utf-8").read().strip()
+          notes = open("release-notes.md", encoding="utf-8").read().strip()
+          json.dump({
+              "version": version,
+              "build": int(build),
+              "title": title,
+              "notes": notes,
+              "dmg_url": f"https://github.com/{repo}/releases/download/{tag}/Gannin-GPUI-{version}.dmg",
+              "sha256": sha,
+              "min_macos": "14.0",
+          }, sys.stdout, indent=2)
+          sys.stdout.write("\n")
+          PY
+          cat gpui-update.json
+
       - name: Sign for Sparkle and write the appcast
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
@@ -282,7 +382,9 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "$(cat release-title.txt)" \
             --notes-file release-notes.md \
-            "Gannin-$VERSION.dmg" "Gannin-$VERSION.dmg.sha256" Gannin.dmg appcast.xml
+            "Gannin-$VERSION.dmg" "Gannin-$VERSION.dmg.sha256" Gannin.dmg \
+            "Gannin-GPUI-$VERSION.dmg" "Gannin-GPUI-$VERSION.dmg.sha256" Gannin-GPUI.dmg gpui-update.json \
+            appcast.xml
 
       # Only once the release, its DMG and appcast are up, so gannin.ai's
       # appcast never names a file that isn't there yet. Run from main, which

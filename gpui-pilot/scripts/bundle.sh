@@ -20,7 +20,10 @@ fi
 
 app=target/release/Gannin.app
 icons=../Gannin/Assets.xcassets/AppIcon.appiconset
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version="${MARKETING_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
+build="${BUILD_NUMBER:-$version}"
+min_macos="${MIN_SYSTEM_VERSION:-14.0}"
+sign_identity="${SIGN_IDENTITY:--}"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -45,13 +48,18 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>$version</string>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>CFBundleVersion</key><string>$build</string>
+    <key>LSMinimumSystemVersion</key><string>$min_macos</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
 
-# Signed ad hoc, so macOS treats the bundle as one app.
-codesign --force --sign - "$app" 2>/dev/null || true
-echo "Bundled $app"
+if [ "$sign_identity" = "-" ]; then
+    # Signed ad hoc locally, so macOS treats the bundle as one app.
+    codesign --force --sign - "$app" 2>/dev/null || true
+else
+    # Developer ID release signing with hardened runtime + secure timestamp for notarisation.
+    codesign --force --deep --options runtime --timestamp --sign "$sign_identity" "$app"
+fi
+echo "Bundled $app ($version, build $build)"
