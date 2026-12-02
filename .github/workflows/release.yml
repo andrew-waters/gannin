@@ -1,17 +1,16 @@
 name: Release
 
-# A tag (v1.2.0) is a release: the Mac app archived and signed with
-# Developer ID, notarised, packed in a DMG, signed for Sparkle, and published
-# as a GitHub release here: the DMG, its checksum, the same DMG as Gannin.dmg
-# (gannin.ai's Download button, through releases/latest/download) and the
-# appcast, whose enclosure is the release's DMG, so every download counts on
-# the release. pages.yml then deploys gannin.ai with the new appcast.xml, and
-# the Homebrew cask in andrew-waters/homebrew-tap moves to the new version.
+# A tag (v1.2.0) is a release: the Swift Mac app (macos-26) and GPUI Mac app
+# (macos-15) build, sign with Developer ID, notarise and staple in parallel,
+# then publish atomically in one GitHub release:
+#   - Swift: Gannin-<version>.dmg, .sha256, Gannin.dmg, appcast.xml
+#   - GPUI:  Gannin-GPUI-<version>.dmg, .sha256, Gannin-GPUI.dmg, gpui-update.json
+# pages.yml then deploys gannin.ai with both update feeds, and the Homebrew
+# cask in andrew-waters/homebrew-tap moves to the new version.
 #
 # The notes are the version's section of CHANGELOG.md, shown on GitHub and
-# in Sparkle's update panel; a tag without one isn't released. The tag
-# message's first line is the title, and any more lines an introduction above
-# the changes. Promote Unreleased in a pull request
+# in the update panels; a tag without one fails in `prepare` before anything
+# is built. Promote Unreleased in a pull request
 # (scripts/promote-changelog.sh 1.2.0), merge it, then tag with
 #   git tag -a v1.2.0 -m "Title" && git push origin v1.2.0
 #
@@ -19,7 +18,7 @@ name: Release
 #   DEVELOPER_ID_CERTIFICATE_P12, DEVELOPER_ID_CERTIFICATE_PASSWORD  signing
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8  App Store Connect API key, for
 #     Developer ID signing and notarisation
-#   SPARKLE_PRIVATE_KEY  the update signing key (account "gannin")
+#   SPARKLE_PRIVATE_KEY  the Swift update signing key (account "gannin")
 #   HOMEBREW_TAP_DEPLOY_KEY  write deploy key on andrew-waters/homebrew-tap
 on:
   push:
@@ -35,13 +34,16 @@ concurrency:
 
 env:
   TEAM_ID: AKC33ZRNL9
-  # The oldest macOS an update is offered to; keep with project.yml.
+  # The oldest macOS the Swift update is offered to; keep with project.yml.
   MIN_SYSTEM_VERSION: "26.0"
   SPARKLE_VERSION: 2.9.4
 
 jobs:
-  release:
-    runs-on: macos-26
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,12 +51,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Set up Xcode
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: latest-stable
-
-      # The version is the tag's; the build number (which Sparkle compares)
+      # The version is the tag's; the build number (which updaters compare)
       # is this workflow's run number, so it only goes up.
       - name: Version from the tag
         id: version
@@ -69,10 +66,6 @@ jobs:
 
       # The notes are this version's section of CHANGELOG.md, so a tag with
       # no section (or an empty one) stops here, before anything is built.
-      # The title is the tag message's first line, and any lines after it go
-      # above the changes as an introduction. The tag message is read from
-      # the API: actions/checkout makes a tag a lightweight ref, so git alone
-      # would find the commit's subject.
       - name: Notes from the changelog and the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,6 +93,35 @@ jobs:
             python3 .github/scripts/changelog_to_html.py "$VERSION" CHANGELOG.md
           } > release-notes.html
           cat release-title.txt release-notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          retention-days: 1
+          path: |
+            release-title.txt
+            release-notes.md
+            release-notes.html
+
+  swift:
+    needs: prepare
+    runs-on: macos-26
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
 
       - name: Generate the project
         run: |
@@ -156,8 +178,8 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            MARKETING_VERSION="${{ needs.prepare.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ needs.prepare.outputs.build }}" \
             OTHER_CODE_SIGN_FLAGS="--timestamp"
 
       - name: Export with Developer ID
@@ -194,7 +216,7 @@ jobs:
         run: |
           APP=build/export/Gannin.app
           reported=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
-          if [[ "$reported" != "${{ steps.version.outputs.version }}" ]]; then
+          if [[ "$reported" != "${{ needs.prepare.outputs.version }}" ]]; then
             echo "::error::The tag is $GITHUB_REF_NAME but the app says $reported."
             exit 1
           fi
@@ -203,7 +225,7 @@ jobs:
 
       - name: Make the DMG
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
           mkdir -p dmg
           cp -R build/export/Gannin.app dmg/
           ln -s /Applications dmg/Applications
@@ -215,7 +237,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          DMG="Gannin-${{ steps.version.outputs.version }}.dmg"
+          DMG="Gannin-${{ needs.prepare.outputs.version }}.dmg"
           if ! xcrun notarytool submit "$DMG" \
                --key "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
                --wait --output-format json > notarisation.json; then
@@ -235,6 +257,101 @@ jobs:
           # The same DMG under a name that never changes, for the site's
           # Download button (releases/latest/download/Gannin.dmg).
           cp "$DMG" Gannin.dmg
+
+      - name: Sign for Sparkle and write the appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "::error::SPARKLE_PRIVATE_KEY isn't set."
+            exit 1
+          fi
+          curl -sL -o sparkle.tar.xz "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+          tar -xf sparkle.tar.xz bin/sign_update
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle_key"
+          # sparkle:edSignature="..." length="..."
+          SIGNATURE=$(./bin/sign_update "Gannin-$VERSION.dmg" --ed-key-file "$RUNNER_TEMP/sparkle_key")
+          rm -f "$RUNNER_TEMP/sparkle_key"
+          TITLE=$(python3 -c 'import html,sys; print(html.escape(open("release-title.txt").read().strip()))')
+          NOTES=$(cat release-notes.html)
+          cat > appcast.xml <<EOF
+          <?xml version="1.0" standalone="yes"?>
+          <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+            <channel>
+              <title>Gannin</title>
+              <item>
+                <title>${TITLE}</title>
+                <sparkle:version>${{ needs.prepare.outputs.build }}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>${MIN_SYSTEM_VERSION}</sparkle:minimumSystemVersion>
+                <description><![CDATA[
+          ${NOTES}
+          ]]></description>
+                <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S +0000")</pubDate>
+                <enclosure url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/Gannin-${VERSION}.dmg" type="application/octet-stream" ${SIGNATURE} />
+              </item>
+            </channel>
+          </rss>
+          EOF
+          cat appcast.xml
+
+      - name: Upload Swift release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swift-release
+          retention-days: 1
+          path: |
+            Gannin-${{ needs.prepare.outputs.version }}.dmg
+            Gannin-${{ needs.prepare.outputs.version }}.dmg.sha256
+            Gannin.dmg
+            appcast.xml
+
+  gpui:
+    needs: prepare
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+
+      - name: Install the Developer ID certificate
+        env:
+          CERTIFICATE_P12: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$CERTIFICATE_P12" ]]; then
+            echo "::error::DEVELOPER_ID_CERTIFICATE_P12 isn't set."
+            exit 1
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+
+      - name: Install the App Store Connect key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          if [[ -z "$ASC_KEY_P8" || -z "$ASC_KEY_ID" ]]; then
+            echo "::error::ASC_KEY_P8 and ASC_KEY_ID aren't set."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
 
       - name: Set up Rust and cmake for GPUI
         run: |
@@ -273,8 +390,8 @@ jobs:
 
       - name: Build, bundle and sign GPUI app
         env:
-          MARKETING_VERSION: ${{ steps.version.outputs.version }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          MARKETING_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
           MIN_SYSTEM_VERSION: "14.0"
           SIGN_IDENTITY: "Developer ID Application"
         run: |
@@ -293,7 +410,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
           DMG="Gannin-GPUI-$VERSION.dmg"
           mkdir -p dmg-gpui
           cp -R gpui-pilot/target/release/Gannin.app dmg-gpui/
@@ -318,7 +435,7 @@ jobs:
           shasum -a 256 "$DMG" > "$DMG.sha256"
           cp "$DMG" Gannin-GPUI.dmg
           SHA=$(cut -d' ' -f1 "$DMG.sha256")
-          python3 - "$VERSION" "${{ steps.version.outputs.build }}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA" <<'PY' > gpui-update.json
+          python3 - "$VERSION" "${{ needs.prepare.outputs.build }}" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$SHA" <<'PY' > gpui-update.json
           import json, sys
           version, build, repo, tag, sha = sys.argv[1:6]
           title = open("release-title.txt", encoding="utf-8").read().strip()
@@ -336,49 +453,32 @@ jobs:
           PY
           cat gpui-update.json
 
-      - name: Sign for Sparkle and write the appcast
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
-            echo "::error::SPARKLE_PRIVATE_KEY isn't set."
-            exit 1
-          fi
-          curl -sL -o sparkle.tar.xz "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
-          tar -xf sparkle.tar.xz bin/sign_update
-          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle_key"
-          # sparkle:edSignature="..." length="..."
-          SIGNATURE=$(./bin/sign_update "Gannin-$VERSION.dmg" --ed-key-file "$RUNNER_TEMP/sparkle_key")
-          rm -f "$RUNNER_TEMP/sparkle_key"
-          TITLE=$(python3 -c 'import html,sys; print(html.escape(open("release-title.txt").read().strip()))')
-          NOTES=$(cat release-notes.html)
-          cat > appcast.xml <<EOF
-          <?xml version="1.0" standalone="yes"?>
-          <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
-            <channel>
-              <title>Gannin</title>
-              <item>
-                <title>${TITLE}</title>
-                <sparkle:version>${{ steps.version.outputs.build }}</sparkle:version>
-                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
-                <sparkle:minimumSystemVersion>${MIN_SYSTEM_VERSION}</sparkle:minimumSystemVersion>
-                <description><![CDATA[
-          ${NOTES}
-          ]]></description>
-                <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S +0000")</pubDate>
-                <enclosure url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/Gannin-${VERSION}.dmg" type="application/octet-stream" ${SIGNATURE} />
-              </item>
-            </channel>
-          </rss>
-          EOF
-          cat appcast.xml
+      - name: Upload GPUI release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpui-release
+          retention-days: 1
+          path: |
+            Gannin-GPUI-${{ needs.prepare.outputs.version }}.dmg
+            Gannin-GPUI-${{ needs.prepare.outputs.version }}.dmg.sha256
+            Gannin-GPUI.dmg
+            gpui-update.json
+
+  publish:
+    needs: [prepare, swift, gpui]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
 
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
           gh release create "$GITHUB_REF_NAME" \
             --title "$(cat release-title.txt)" \
             --notes-file release-notes.md \
@@ -386,23 +486,23 @@ jobs:
             "Gannin-GPUI-$VERSION.dmg" "Gannin-GPUI-$VERSION.dmg.sha256" Gannin-GPUI.dmg gpui-update.json \
             appcast.xml
 
-      # Only once the release, its DMG and appcast are up, so gannin.ai's
-      # appcast never names a file that isn't there yet. Run from main, which
-      # the github-pages environment deploys from.
+      # Only once the release, its DMGs and update feeds are up, so gannin.ai
+      # never names a file that isn't there yet. Run from main, which the
+      # github-pages environment deploys from.
       - name: Deploy gannin.ai
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
 
       # The Homebrew cask (Casks/gannin.rb in andrew-waters/homebrew-tap) takes
-      # the new version and the DMG's checksum. Last, and never failing the
-      # release: the app is out by now, and docs/RELEASING.md bumps it by hand.
+      # the new version and the Swift DMG's checksum. Last, and never failing
+      # the release: the app is out by now, and docs/RELEASING.md bumps it by hand.
       - name: Bump the Homebrew cask
         continue-on-error: true
         env:
           TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
           if [[ -z "$TAP_DEPLOY_KEY" ]]; then
             echo "::warning::HOMEBREW_TAP_DEPLOY_KEY isn't set, so the cask is still on the last version. See docs/RELEASING.md."
             exit 0
@@ -416,7 +516,7 @@ jobs:
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
           git clone --depth 1 git@github.com:andrew-waters/homebrew-tap.git tap
-          sed -i '' -E \
+          sed -i -E \
             -e "s/^  version \".*\"$/  version \"$VERSION\"/" \
             -e "s/^  sha256 \".*\"$/  sha256 \"$SHA\"/" \
             tap/Casks/gannin.rb
