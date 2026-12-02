@@ -871,7 +871,7 @@ impl Render for HarnessFilesPage {
         let is_remote = target.server.is_some();
         let host_badge = match &target.server {
             Some(s) => (true, s.name()),
-            None => (false, "This Mac".to_string()),
+            None => (false, if cfg!(target_os = "macos") { "This Mac" } else { "This Machine" }.to_string()),
         };
 
         // Toolbar
@@ -1077,7 +1077,7 @@ impl Render for HarnessFilesPage {
                     })
                     .when_some(b.reveal_path.clone(), |d, path| {
                         d.child(
-                            Self::chip("hf-banner-reveal", "Reveal in Finder", false, &theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            Self::chip("hf-banner-reveal", if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in Files" }, false, &theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.reveal_path(&path);
                             })),
                         )
@@ -1240,7 +1240,7 @@ impl Render for HarnessFilesPage {
                                     .text_xs()
                                     .text_color(theme.secondary)
                                     .hover(|s| s.bg(theme.row_selected))
-                                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Download a copy to this Mac".into())).into())
+                                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip(if cfg!(target_os = "macos") { "Download a copy to this Mac" } else { "Save a copy locally" }.into())).into())
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         this.download(dl_entry.clone(), cx);
@@ -1284,7 +1284,7 @@ impl Render for HarnessFilesPage {
                             .border_color(theme.border)
                             .bg(theme.bg)
                             .text_xs()
-                            .font_family("Menlo")
+                            .font_family(crate::zed::MONO)
                             .child(body.clone()),
                     )
                     .into_any_element(),
@@ -1356,7 +1356,7 @@ impl Render for HarnessFilesPage {
                         .flex_col()
                         .gap_1()
                         .child(div().text_xs().text_color(theme.secondary).child("Path for sessions"))
-                        .child(div().p_2().rounded_md().border_1().border_color(theme.border).bg(theme.bg).text_xs().font_family("Menlo").child(abs.clone()))
+                        .child(div().p_2().rounded_md().border_1().border_color(theme.border).bg(theme.bg).text_xs().font_family(crate::zed::MONO).child(abs.clone()))
                         .child(
                             div()
                                 .flex()
