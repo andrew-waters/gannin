@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       relevant: ${{ steps.diff.outputs.relevant }}
+      gpui: ${{ steps.diff.outputs.gpui }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -34,8 +35,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Relevant unless every changed file is CHANGELOG.md or under .gannin/,
-      # sessions/, plans/ or requirements/.
+      # Swift `build`/`docs` are relevant unless every changed file is
+      # CHANGELOG.md, Gannin's harness files, or gpui-pilot/.
+      # `gpui` runs on pushes to main or whenever gpui-pilot/ or ci.yml changes.
       - name: Check for changes other than the changelog and Gannin's own files
         id: diff
         env:
@@ -44,14 +46,18 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           relevant=true
+          gpui=true
           if [ "$EVENT" = "pull_request" ]; then
             # A failed diff (a commit missing from the clone, no merge base)
             # must not read as "nothing else changed".
             changed=$(git diff --name-only --no-renames "$BASE...$HEAD") || { echo "git diff failed; running CI"; changed=x; }
-            others=$(printf '%s\n' "$changed" | grep -vE '^(CHANGELOG\.md$|\.gannin/|sessions/|plans/|requirements/)' || true)
+            others=$(printf '%s\n' "$changed" | grep -vE '^(CHANGELOG\.md$|\.gannin/|sessions/|plans/|requirements/|gpui-pilot/)' || true)
             [ -z "$others" ] && relevant=false
+            gpui_changed=$(printf '%s\n' "$changed" | grep -E '^(gpui-pilot/|\.github/workflows/ci\.yml$)' || true)
+            [ -z "$gpui_changed" ] && gpui=false
           fi
           echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+          echo "gpui=$gpui" >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
@@ -161,3 +167,55 @@ jobs:
         run: |
           npm ci
           npm run build
+
+  # The Rust GPUI app (gpui-pilot/): tests and debug build on macOS.
+  gpui:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.gpui != 'false' }}
+    runs-on: macos-26
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust and cmake
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            if [ -d /opt/homebrew/opt/rustup/bin ]; then
+              echo "/opt/homebrew/opt/rustup/bin" >> "$GITHUB_PATH"
+              export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+            else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            fi
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            gpui-pilot/target
+          key: ${{ runner.os }}-gpui-debug-${{ hashFiles('gpui-pilot/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gpui-debug-
+
+      - name: Test and build GPUI app
+        working-directory: gpui-pilot
+        run: |
+          SDKROOT="$(xcrun --show-sdk-path)"
+          export SDKROOT BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDKROOT"
+          cargo test
+          cargo build
