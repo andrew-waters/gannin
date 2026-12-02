@@ -185,9 +185,9 @@ nonisolated enum LocalReviewGate {
     /// It is written for bash 3.2, the Mac's own, and run by the first bash
     /// on the box's `PATH`. It writes no temporary file but its request's.
     private static let check = #"""
-    # Bytes, not characters: in a UTF-8 locale awk (its regular
-    # expression matching) and sed fail on a line that isn't valid UTF-8, and a
-    # command with such text in it would go unread.
+    # Bytes, not characters: in a UTF-8 locale the Mac's awk fails on a line that
+    # isn't valid UTF-8 (in its regular expression matching), and a command with
+    # such text in it would go unread.
     export LC_ALL=C
     IFS= read -r -d '' input
     # Never decide from the raw JSON that a call has no push in it: quotes and
