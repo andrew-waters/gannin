@@ -100,14 +100,25 @@ nonisolated enum LocalReview {
         /// the folder wasn't there), when that is so. Nothing is cleared on a
         /// worktree that couldn't be checked.
         var unchecked: String?
-        /// The specialists a step names that couldn't be found (the team's
-        /// harness may not be loaded yet). Their reviewers didn't run, and the
-        /// round isn't counted for them.
-        var unresolved: [String] = []
+        /// The commit the worktree's HEAD was at when it wasn't the one asked
+        /// about, at the start of the round or at its end. The commands and
+        /// reviewers read the worktree as it is, so what they judged isn't the
+        /// commit the hook is holding, and nothing is cleared or counted.
+        var moved: String?
+        /// Whether the round was held because nothing in this check has been
+        /// reviewed: no command ran and no reviewer answered (they couldn't run,
+        /// gave no answer, or have used up their rounds without one). Clearing
+        /// then would let a commit through that no check ever looked at.
+        var unreviewed = false
         /// Whether the reviewers were left unrun because the round was held
         /// before they started (changes not committed, a worktree that couldn't
-        /// be checked, a specialist not found). The commands still ran.
+        /// be checked, a commit that moved). The commands still ran, unless the
+        /// commit had moved.
         var reviewersSkipped = false
+        /// Whether something in this round, or an earlier one of the check,
+        /// was looked at: a command ran, or a reviewer answered. Kept with the
+        /// check (`LocalReviewRun.RepositoryCheck.reviewed`).
+        var reviewed = false
         /// How many rounds each reviewer step has had once this round is
         /// counted, by step id. Only a round a reviewer ran in, that wasn't
         /// held by a failing command or uncommitted changes, counts: those are
@@ -241,14 +252,20 @@ nonisolated enum LocalReview {
     /// by step id (none for a step not in it). Left out, every reviewer is
     /// taken to have had the rounds before `round`, which is right while no
     /// round has been held without them. A non-empty `dirty` (changes not
-    /// committed), an `unchecked` worktree or an `unresolved` specialist keeps
-    /// the round from clearing, and from being counted for the reviewers.
-    /// A step that failed to run, one whose provider this build doesn't know
-    /// included, is counted a round like any other failed reviewer, so its
-    /// rounds run out and it stops holding the push.
+    /// committed), an `unchecked` worktree or a `moved` HEAD keeps the round
+    /// from clearing, and from being counted for the reviewers. A step that
+    /// failed to run (one whose provider this build doesn't know, or whose
+    /// specialist wasn't found, included) is counted a round like any other
+    /// failed reviewer, so its rounds run out and it stops holding the push.
+    /// Running out of rounds never clears a commit nothing has looked at,
+    /// though: `reviewedBefore` is whether an earlier round of the check ran a
+    /// command or had a reviewer answer, and without it, or a command or answer
+    /// in this round, the round is `unreviewed`. A caller that tracks no
+    /// history passes `true`, which leaves this rule to the round's own results.
     static func assess(
         _ results: [StepResult], steps: [AgentStep], round: Int, earlier: [Earlier] = [],
-        done: [String: Int]? = nil, dirty: [String] = [], unchecked: String? = nil, unresolved: [String] = [], reviewersSkipped: Bool = false
+        done: [String: Int]? = nil, dirty: [String] = [], unchecked: String? = nil, moved: String? = nil,
+        reviewersSkipped: Bool = false, reviewedBefore: Bool = true
     ) -> Verdict {
         func doneBefore(_ step: AgentStep) -> Int { done.map { $0[step.id] ?? 0 } ?? round - 1 }
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
@@ -257,8 +274,15 @@ nonisolated enum LocalReview {
         }
         let anyHolding = !unconfirmed.isEmpty || results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
         let roundsLeft = steps.contains { !$0.isCommand && doneBefore($0) + 1 < rounds(of: $0) }
-        let checked = dirty.isEmpty && unchecked == nil && unresolved.isEmpty
-        let isClear = commandsPass && checked && (!anyHolding || !roundsLeft)
+        let checked = dirty.isEmpty && unchecked == nil && moved == nil
+        // A reviewer that answered this round: not one that failed, sat out its
+        // used-up rounds or was left unrun.
+        let answered = !reviewersSkipped && results.contains { result in
+            result.kind == .reviewer && result.status != .failed
+                && steps.first { $0.id == result.stepID }.map { isOwed($0, done: doneBefore($0)) } == true
+        }
+        let reviewed = reviewedBefore || answered || results.contains { $0.kind == .command }
+        let isClear = commandsPass && checked && reviewed && (!anyHolding || !roundsLeft)
         let sitOut = results.filter { result in
             result.kind == .reviewer && steps.first { $0.id == result.stepID }.map { !isOwed($0, done: doneBefore($0)) } == true
         }.map(\.label)
@@ -280,7 +304,7 @@ nonisolated enum LocalReview {
         }
         return Verdict(
             results: results, isClear: isClear, unconfirmed: unconfirmed, sitOut: sitOut, dirty: dirty, unchecked: unchecked,
-            unresolved: unresolved, reviewersSkipped: reviewersSkipped, charged: charged
+            moved: moved, unreviewed: commandsPass && checked && !reviewed, reviewersSkipped: reviewersSkipped, reviewed: reviewed, charged: charged
         )
     }
 
@@ -324,18 +348,20 @@ nonisolated enum LocalReview {
         if !failed.isEmpty {
             out += "\n\nCommands that failed (make them pass):\n" + failed.joined(separator: "\n")
         }
+        if let head = verdict.moved {
+            out += "\n\nThe worktree's HEAD is \(head.prefix(7)), not \(short), so what was checked isn't the commit you pushed and nothing was cleared or counted. Push again from where HEAD is now."
+        }
         if let why = verdict.unchecked {
             out += "\n\nGannin couldn't check whether the worktree has changes that aren't committed (\(why)), so nothing was cleared. Make sure the worktree is there and `git status` works in it, then push again; if it can't, the person running the session can let the push through with Push Anyway."
+        }
+        if verdict.unreviewed {
+            out += "\n\nNothing has checked this commit: no command ran and no reviewer could answer (see below), so it isn't cleared, whatever rounds the reviewers have left. The person running the session can let the push through with Push Anyway."
         }
         if !verdict.dirty.isEmpty {
             out += "\n\nThe worktree has changes that aren't committed:\n" + verdict.dirty.map { "- \($0)" }.joined(separator: "\n")
                 + "\nA push sends only what's committed, so nothing was cleared"
                 + (verdict.reviewersSkipped ? ", and the reviewers weren't run" : "")
-                + ". Commit them, or stash or remove them if they don't belong, then push again. A file a command generated: remove it, or add it to git's local exclude (`.git/info/exclude`; `git rev-parse --git-path info/exclude` names the file in a linked worktree), not to .gitignore, which would put the change in the push. A command that rewrites a tracked file (a formatter, a generator) holds every round: commit what it writes, or the person running the session can let the push through with Push Anyway. `.DS_Store`, `.claude/settings.local.json` and `.gannin/` aren't counted."
-        }
-        if !verdict.unresolved.isEmpty {
-            out += "\n\nThe reviewers weren't run: these specialists couldn't be found (the team's harness may not be loaded yet), so the round wasn't counted. Push again in a moment, or the person running the session can let the push through with Push Anyway:\n"
-                + verdict.unresolved.map { "- \($0)" }.joined(separator: "\n")
+                + ". Commit them, or stash or remove them if they don't belong, then push again. A file a command generated: remove it, or add it to git's local exclude (`.git/info/exclude`; `git rev-parse --git-path info/exclude` names the file in a linked worktree), not to .gitignore, which would put the change in the push. A command that rewrites a tracked file (a formatter, a generator) holds every round: commit what it writes, or the person running the session can let the push through with Push Anyway. An untracked `.DS_Store` or `.claude/settings.local.json`, and `.gannin/`, aren't counted, but one of them that git tracks and that changed is listed above like any other file. Don't commit `.claude/settings.local.json`: Claude Code writes permission rules to it."
         }
         if !silent.isEmpty {
             out += "\n\nReviewers that didn't answer, so their review didn't happen:\n" + silent.map { "- \($0.label): \($0.summary)" }.joined(separator: "\n")

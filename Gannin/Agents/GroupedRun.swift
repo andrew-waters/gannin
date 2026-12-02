@@ -12,6 +12,15 @@ nonisolated enum GroupedRun {
     /// stop or at its time limit, before its group is killed (KILL).
     static let killGrace = 10
 
+    /// The shell's own view of how a process's start time is written, for the
+    /// writer and the reader of a run's `started` file: the same locale and
+    /// zone on both sides, or one start time reads as two (the format follows
+    /// them) and a group left by a crash is never stopped.
+    static let startEnvironment = "LC_ALL=C TZ=UTC0"
+
+    /// A line that writes the start time of `$pid` into the run's `started` file.
+    static let recordStart = "\(startEnvironment) ps -o lstart= -p $pid > \"$d/started\" 2>/dev/null"
+
     /// A run folder for `tag` in the temporary folder, as a shell word.
     static func folder(_ name: String, tag: String) -> String {
         #""${TMPDIR:-/tmp}/gannin-\#(name).\#(WorktreeCopy.safeName(tag))""#
@@ -57,7 +66,7 @@ nonisolated enum GroupedRun {
             #"echo $pid > "$d/pid""#,
             // When that process started, so `recoveryScript` can tell it from
             // an unrelated one that was given the same pid since.
-            "LC_ALL=C TZ=UTC0 ps -o lstart= -p $pid > \"$d/started\" 2>/dev/null",
+            recordStart,
             // Stopped in the moment before the pid was written.
             "stopped && kill -TERM -$pid 2>/dev/null",
             // Its output goes nowhere, so it can't hold the script's open.
@@ -100,7 +109,7 @@ nonisolated enum GroupedRun {
             #"  if read -r pid < "$d/pid" 2>/dev/null && [ -n "$pid" ]; then"#,
             // The same locale and zone as the run wrote `started` in, or the
             // same start time could read as two.
-            #"    now=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
+            #"    now=$(\#(startEnvironment) ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
             #"    if [ -n "$now" ] && [ "$now" = "$was" ]; then"#,
             #"      kill -TERM -- "-$pid" 2>/dev/null"#,
             #"      n=0; while [ $n -lt \#(killGrace) ] && kill -0 -- "-$pid" 2>/dev/null; do sleep 1; n=$((n + 1)); done"#,

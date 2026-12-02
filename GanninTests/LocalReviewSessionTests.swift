@@ -2,10 +2,21 @@ import Foundation
 import Testing
 @testable import Gannin
 
+/// Runs a suite's tests as a build with the Push Anyway panel, which gating a
+/// session needs (`LocalReviewGate.pushAnywayAvailable`).
+nonisolated struct WithPushAnywayPanel: TestTrait, SuiteTrait, TestScoping, Sendable {
+    let isRecursive = true
+
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        try await LocalReviewGate.$pushAnywayAvailable.withValue(true) { try await function() }
+    }
+}
+
 /// A session whose workflow has a local review: the hook's request becomes a
 /// round, its verdict clears the commit or holds it, and the session is told.
 /// The round's scripts are answered by a fake.
 @MainActor
+@Suite(WithPushAnywayPanel())
 struct LocalReviewSessionTests {
     private nonisolated final class Calls: @unchecked Sendable {
         private let lock = NSLock()
@@ -28,15 +39,34 @@ struct LocalReviewSessionTests {
         }
     }
 
+    /// Where a fake worktree's HEAD is.
+    private nonisolated final class Head: @unchecked Sendable {
+        private let lock = NSLock()
+        private var asked = "", other: String?
+        /// The commit last asked about, unless HEAD was moved.
+        var requested: String {
+            get { lock.lock(); defer { lock.unlock() }; return asked }
+            set { lock.lock(); asked = newValue; lock.unlock() }
+        }
+        /// Another commit HEAD is at, nil to follow the requests.
+        var moved: String? {
+            get { lock.lock(); defer { lock.unlock() }; return other }
+            set { lock.lock(); other = newValue; lock.unlock() }
+        }
+        var value: String { lock.lock(); defer { lock.unlock() }; return other ?? asked }
+    }
+
+    private let head = Head()
     private let empty = "```json\n[]\n```"
     private let major = "```json\n[{\"path\": \"a.swift\", \"line\": 3, \"severity\": \"major\", \"comment\": \"Off by one\"}]\n```"
     private let folder = FileManager.default.temporaryDirectory.appending(path: "LocalReviewSessionTests-\(UUID().uuidString)", directoryHint: .isDirectory)
 
-    /// A store whose requests are placed at once, as if no directory were in a
-    /// repository; `realStore()` asks git, as the app does.
+    /// A store that takes each request's directory to be its repository's top
+    /// level, as the hook reports it, without asking git (the test's worktree
+    /// isn't a repository); `realStore()` asks git, as the app does.
     private func store() -> SessionStore {
         let made = realStore()
-        made.localReviewTopImmediately = { SessionStore.RepositoryTop(path: $0, isRepository: false) }
+        made.localReviewTop = { SessionStore.RepositoryTop(path: $0, isRepository: true) }
         return made
     }
 
@@ -65,6 +95,23 @@ struct LocalReviewSessionTests {
         sessions.localReviewCancel = { cancels.add($0) }
     }
 
+    /// What the agent has been told and not yet sent: what the review owes it
+    /// (`LocalReviewRun.owed`), else what is waiting in `pendingPrompts`.
+    private func owedText(_ store: SessionStore, _ id: UUID) -> String? {
+        store.sessions[id]?.localReview?.owedMessage ?? store.pendingPrompts[id]
+    }
+
+    /// Waits until a request's repository has been looked up and its round is
+    /// running (the round stays registered, as one under way, from the moment
+    /// the request is read).
+    private func started(_ store: SessionStore, _ id: UUID) async -> LocalRoundInProgress? {
+        for _ in 0..<200 {
+            if let round = store.localRounds[id], !round.resolving { return round }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return nil
+    }
+
     /// Polls for `done`, as `wait` does for a run.
     private func eventually(_ done: () -> Bool) async -> Bool {
         for _ in 0..<200 {
@@ -78,12 +125,17 @@ struct LocalReviewSessionTests {
     /// again once they run out), after `delay`.
     /// `commandFails` makes every command fail while it is on, and `dirty` has
     /// the worktree report a change that isn't committed.
+    /// The fake worktree's HEAD is the commit the test last made a request for
+    /// (`request(_:_:in:)`), unless `self.head` is pinned to another.
     private func fake(_ calls: Calls, delay: Duration = .zero, commandFails: Switch = Switch(), dirty: Switch = Switch(), startDirty: Switch = Switch(), replies: [String]) -> LocalReviewRunner.Runner {
-        { script in
+        let head = self.head
+        return { script in
             calls.add(script)
+            // The state of the worktree, read as the scripts print it: HEAD and an all-clear status.
+            let state = "\n\(LocalReviewRunner.headMarker)\(head.value)\n\n\(LocalReviewRunner.statusMarker)ok\n"
             // The start script: the base branch and, when asked for, a change that isn't committed.
             if script.contains("symbolic-ref") {
-                return (0, (startDirty.value ? "\n\(LocalReviewRunner.changedMarker) M a.swift\n" : "") + "origin/main\n", "")
+                return (0, state + (startDirty.value ? "\n\(LocalReviewRunner.changedMarker) M a.swift\n" : "") + "\n\(LocalReviewRunner.baseMarker)origin/main\n", "")
             }
             if script.contains("--allowedTools") {
                 let n = calls.nextClaude()
@@ -91,13 +143,25 @@ struct LocalReviewSessionTests {
                 return (0, replies[min(n, replies.count) - 1], "")
             }
             if script.contains("gannin-command.") { return commandFails.value ? (1, "boom", "") : (0, "ok", "") }
-            if script.contains("status --porcelain") { return (0, dirty.value ? "\n\(LocalReviewRunner.changedMarker) M a.swift\n" : "", "") }
+            if script.contains("status --porcelain") { return (0, state + (dirty.value ? "\n\(LocalReviewRunner.changedMarker) M a.swift\n" : ""), "") }
             return (0, "ok", "")
         }
     }
 
+    /// What the scripts that read the worktree's state (HEAD and a clean status) print, for a
+    /// runner of a test's own; nil for any other script.
+    private nonisolated static func readState(_ script: String, head: String) -> ExtraReviewer.Result? {
+        let state = "\n\(LocalReviewRunner.headMarker)\(head)\n\n\(LocalReviewRunner.statusMarker)ok\n"
+        if script.contains("symbolic-ref") { return (0, state + "\n\(LocalReviewRunner.baseMarker)origin/main\n", "") }
+        if script.contains("status --porcelain") { return (0, state, "") }
+        return nil
+    }
+
     /// A request for the session's worktree, or for `directory` when given.
-    private func request(_ token: String, _ sha: String, in directory: String? = nil) -> String { "\(token)\n\(directory ?? worktree)\n\(sha)\n" }
+    private func request(_ token: String, _ sha: String, in directory: String? = nil) -> String {
+        head.requested = sha
+        return "\(token)\n\(directory ?? worktree)\n\(sha)\n"
+    }
 
     private func cleared(_ id: UUID) -> String? {
         try? String(contentsOf: SessionStore.directory(for: id).appending(path: LocalReviewGate.clearFile), encoding: .utf8)
@@ -191,13 +255,13 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         sessions.add(made)
         sessions.reviewRequested(made.id, note: "")
-        #expect(sessions.pendingPrompts[made.id]?.contains("no separate pair review") != true)
+        #expect(owedText(sessions, made.id)?.contains("no separate pair review") != true)
         // With a reviewer in the stage it is replaced.
         let reviewed = session()
         defer { clean(reviewed.id) }
         sessions.add(reviewed)
         sessions.reviewRequested(reviewed.id, note: "")
-        #expect(sessions.pendingPrompts[reviewed.id]?.contains("no separate pair review") == true)
+        #expect(owedText(sessions, reviewed.id)?.contains("no separate pair review") == true)
     }
 
     @Test func theSettingsGetTheHookOnlyForASessionThatWantsTheGateAndKeepWhetherTheyDid() throws {
@@ -339,7 +403,7 @@ struct LocalReviewSessionTests {
         recordCancels(sessions, cancels)
         sessions.add(made)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        let round = try #require(sessions.localRounds[made.id])
+        let round = try #require(await started(sessions, made.id))
         sessions.remove(made.id)
         #expect(sessions.localRounds[made.id] == nil)
         #expect(sessions.sessions[made.id] == nil)
@@ -469,14 +533,16 @@ struct LocalReviewSessionTests {
         prepare(made.id)
 
         sessions.localReviewRequestRead(request("tok-1", "abc1234567"), for: made.id)
-        #expect(sessions.sessions[made.id]?.localReview?.status == .running)
+        // Registered the moment it is read, while its repository is still being looked up.
+        #expect(sessions.localRounds[made.id]?.sha == "abc1234567")
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
 
         let run = sessions.sessions[made.id]?.localReview
         #expect(run?.round == 1 && run?.sha == "abc1234567" && run?.requestToken == "tok-1")
+        #expect(run?.directory == worktree)
         #expect(run?.results.count == 1)
         #expect(cleared(made.id) == "abc1234567\n")
-        #expect(sessions.pendingPrompts[made.id]?.contains("clear for abc1234 (round 1)") == true)
+        #expect(owedText(sessions, made.id)?.contains("clear for abc1234 (round 1)") == true)
         // The round stays registered until the request file is removed.
         #expect(await eventually { sessions.localRounds[made.id] == nil })
     }
@@ -491,9 +557,9 @@ struct LocalReviewSessionTests {
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
         #expect(cleared(made.id) == nil)
-        #expect(sessions.pendingPrompts[made.id]?.contains("holds the push") == true)
-        #expect(sessions.pendingPrompts[made.id]?.contains("- [major] a.swift:3: Off by one (Gannin's reviewer)") == true)
-        let earlier = sessions.sessions[made.id]?.localReview?.earlier ?? []
+        #expect(owedText(sessions, made.id)?.contains("holds the push") == true)
+        #expect(owedText(sessions, made.id)?.contains("- [major] a.swift:3: Off by one (Gannin's reviewer)") == true)
+        let earlier = sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier ?? []
         #expect(earlier.map(\.finding.comment) == ["Off by one"])
         #expect(earlier.map(\.stepID) == ["r"])
 
@@ -525,12 +591,14 @@ struct LocalReviewSessionTests {
         sessions.localReviewRequestRead(request("tok-2", "ccccccc3333"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.sha == "ccccccc3333" && $0?.status == .clear })
         #expect(sessions.sessions[made.id]?.localReview?.round == 1)
-        #expect(sessions.sessions[made.id]?.localReview?.earlier.isEmpty == true)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier.isEmpty == true)
     }
 
     @Test func aRequestWhileARoundRunsIsLeftToItsMessage() async {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
+        // The worktree stays at the first round's commit, whatever a request read meanwhile names.
+        head.moved = "aaaaaaa1111"
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(300), replies: [empty])
         sessions.add(made)
         prepare(made.id)
@@ -584,7 +652,7 @@ struct LocalReviewSessionTests {
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         #expect(await eventually { !FileManager.default.fileExists(atPath: file.path) })
         // A message sent after the request was removed: nothing the agent wrote before it is left to run.
-        #expect(sessions.pendingPrompts[made.id]?.contains("clear for aaaaaaa") == true)
+        #expect(owedText(sessions, made.id)?.contains("clear for aaaaaaa") == true)
     }
 
     @Test func onceARoundIsOverARequestIsANewPush() async {
@@ -617,7 +685,7 @@ struct LocalReviewSessionTests {
 
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
-        #expect(sessions.pendingPrompts[made.id]?.contains("couldn't record") == true)
+        #expect(owedText(sessions, made.id)?.contains("couldn't record") == true)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         #expect(cleared(made.id) == "earlier0000\n")
     }
@@ -629,7 +697,7 @@ struct LocalReviewSessionTests {
         recordCancels(sessions, cancels)
         sessions.add(made)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        let round = try #require(sessions.localRounds[made.id])
+        let round = try #require(await started(sessions, made.id))
         sessions.end(made.id)
         #expect(sessions.localRounds[made.id] == nil)
         #expect(sessions.sessions[made.id]?.localReview?.status == .idle)
@@ -639,7 +707,7 @@ struct LocalReviewSessionTests {
         #expect(await eventually { cancels.all == [SessionStore.combined(wanted)] })
         // The agent was told to wait for the round's message: it is told the
         // round was stopped when it next starts.
-        #expect(sessions.pendingPrompts[made.id]?.contains("stopped its local review of aaaaaaa") == true)
+        #expect(owedText(sessions, made.id)?.contains("stopped its local review of aaaaaaa") == true)
     }
 
     @Test func theNoteForAnAgentWhoseSessionEndedSurvivesAQuitUntilItIsSent() async throws {
@@ -657,9 +725,13 @@ struct LocalReviewSessionTests {
         // Quit before claude was started again: the note is read back and waits to be sent.
         let again = store()
         #expect(again.sessions[made.id]?.localReview?.owedMessage == note)
-        #expect(again.pendingPrompts[made.id] == note)
+        // Kept with the session, not in memory: a ready claude is told it is owed.
+        #expect(again.pendingPrompts[made.id] == nil && again.owesLocalReview(made.id))
         // Sent, it is cleared, so a later start doesn't send it again.
+        var submitted: [String] = []
+        again.pendingPromptSent = { _, text in submitted.append(text) }
         again.sendPendingPrompt(made.id)
+        #expect(submitted == [note])
         #expect(again.sessions[made.id]?.localReview?.owedMessage == nil)
         #expect(again.pendingPrompts[made.id] == nil)
     }
@@ -676,12 +748,13 @@ struct LocalReviewSessionTests {
         // Claude wasn't ready for it, so it is kept with the session.
         let owed = try #require(first.sessions[made.id]?.localReview?.owedMessage)
         #expect(owed.contains("clear for aaaaaaa"))
-        #expect(first.pendingPrompts[made.id] == owed)
+        // Only with the session: the same text isn't also queued in memory to be matched against later.
+        #expect(first.pendingPrompts[made.id] == nil)
         first.flushSave()
 
         let again = store()
         #expect(again.sessions[made.id]?.localReview?.owedMessage == owed)
-        #expect(again.pendingPrompts[made.id] == owed)
+        #expect(again.pendingPrompts[made.id] == nil)
         again.sendPendingPrompt(made.id)
         #expect(again.sessions[made.id]?.localReview?.owedMessage == nil)
         #expect(again.pendingPrompts[made.id] == nil)
@@ -692,15 +765,44 @@ struct LocalReviewSessionTests {
         #expect(store().pendingPrompts[made.id] == nil)
     }
 
-    @Test func theOwedMessageIsPutBeforeAPromptThatReplacedItAndNeverSentTwice() {
-        // Another writer replaced the queue, so the owed message isn't in it.
-        #expect(SessionStore.prompt("findings", owing: "result") == "result\n\nfindings")
-        // Already part of it, as `queueLocalReview` makes it.
-        #expect(SessionStore.prompt("result\n\nfindings", owing: "result") == "result\n\nfindings")
-        // Nothing queued but a message owed, or the reverse.
-        #expect(SessionStore.prompt(nil, owing: "result") == "result")
-        #expect(SessionStore.prompt("findings", owing: nil) == "findings")
-        #expect(SessionStore.prompt(nil, owing: nil) == nil)
+    @Test func whatIsOwedIsPutBeforeWhatIsQueuedAndTheTwoAreNeverMatchedByText() {
+        #expect(SessionStore.prompt("findings", owing: ["result"]) == "result\n\nfindings")
+        #expect(SessionStore.prompt("findings", owing: ["one", "two"]) == "one\n\ntwo\n\nfindings")
+        // A queue that happens to contain the owed text is still a queue: both are sent.
+        #expect(SessionStore.prompt("result\n\nfindings", owing: ["result"]) == "result\n\nresult\n\nfindings")
+        #expect(SessionStore.prompt(nil, owing: ["result"]) == "result")
+        #expect(SessionStore.prompt("findings", owing: []) == "findings")
+        #expect(SessionStore.prompt(nil, owing: []) == nil)
+    }
+
+    @Test func aPieceOwedIsSentOnceWhateverIsAppendedBetweenItAndTheNext() {
+        let sessions = store(), made = session()
+        defer { clean(made.id) }
+        sessions.add(made)
+        sessions.queueLocalReview("verdict", for: made.id)
+        // Pair review's text lands between two owed pieces, and its text happens to repeat one.
+        sessions.deliver("verdict", to: made.id)
+        sessions.queueLocalReview("note", for: made.id)
+        var submitted: [String] = []
+        sessions.pendingPromptSent = { _, text in submitted.append(text) }
+        sessions.sendPendingPrompt(made.id)
+        #expect(submitted == ["verdict\n\nnote\n\nverdict"])
+        #expect(sessions.sessions[made.id]?.localReview?.owed.isEmpty == true && sessions.pendingPrompts[made.id] == nil)
+    }
+
+    @Test func aNewRoundTakesBackOnlyWhatTheReviewOwedNotWhatPairReviewQueued() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        sessions.queueLocalReview("a stale verdict", for: made.id)
+        sessions.deliver("pair review findings", to: made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        #expect(sessions.pendingPrompts[made.id] == "pair review findings")
+        let owed = sessions.sessions[made.id]?.localReview?.owedMessage ?? ""
+        #expect(owed.contains("clear for aaaaaaa") && !owed.contains("stale"))
     }
 
     @Test func sendingAPromptThatReplacedTheQueuedResultClearsWhatWasOwedOnce() async throws {
@@ -743,12 +845,12 @@ struct LocalReviewSessionTests {
 
         // The agent pushed again, so it isn't waiting for that: its message is replaced by the next round's.
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await started(sessions, made.id) != nil)
         #expect(sessions.sessions[made.id]?.localReview?.owedMessage == nil)
         #expect(sessions.pendingPrompts[made.id] == nil)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         let owed = try #require(sessions.sessions[made.id]?.localReview?.owedMessage)
         #expect(owed.contains("clear for bbbbbbb") && !owed.contains("holds the push"))
-        #expect(sessions.pendingPrompts[made.id] == owed)
     }
 
     @Test func aQuitDuringARoundLeavesNothingOwedFromBeforeIt() async throws {
@@ -762,6 +864,7 @@ struct LocalReviewSessionTests {
         first.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(first, made.id) { $0?.status == .holding })
         first.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await started(first, made.id) != nil)
         first.flushSave()
 
         // The held round's message was taken back when the next began, so the rerun isn't preceded by it.
@@ -772,19 +875,24 @@ struct LocalReviewSessionTests {
         #expect(again.pendingPrompts[made.id] == nil)
     }
 
-    @Test func quittingKillsWhatTheRoundsStartedAndLeavesThemRunningForTheNextLaunch() async throws {
-        let sessions = store(), calls = Calls(), cancels = Calls(), made = session()
+    /// What quitting asks to be killed names the run folders the round's own
+    /// scripts make (`gannin-claude-review.<tag>-<step>`), whatever builds the
+    /// cancel script; the real scripts are run in `quittingKillsTheCommandOfARoundRunByTheRealScripts`.
+    @Test func quittingAsksForOneScriptThatNamesEveryRunTheRoundStartedAndLeavesTheRoundRunning() async throws {
+        let sessions = store(), calls = Calls(), cancels = Calls(), made = session(steps: [AgentStep(id: "c", command: "make"), AgentStep(id: "r")])
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(300), replies: [empty])
         recordCancels(sessions, cancels)
         sessions.add(made)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        let round = try #require(sessions.localRounds[made.id])
+        let round = try #require(await started(sessions, made.id))
+        let name = WorktreeCopy.safeName(round.tag)
         sessions.stopLocalRoundsForQuit()
-        // Killed there and then, not left to a task that may never run.
-        // One script for all the round's steps, so quitting waits for one shell.
-        #expect(cancels.all == [SessionStore.combined(LocalReviewRunner.cancelScripts(entries: round.entries, tagPrefix: round.tag))])
-        #expect(!cancels.all.isEmpty)
+        // Killed there and then, not left to a task that may never run, with one script for both steps so quitting waits for one shell.
+        #expect(cancels.all.count == 1)
+        let script = cancels.all.first ?? ""
+        #expect(script.contains("gannin-command.\(name)-0") && script.contains("gannin-claude-review.\(name)-1"))
+        #expect(script.components(separatedBy: "kill -TERM").count > 2)
         // Still running, as saved, so the next launch runs it again.
         #expect(sessions.sessions[made.id]?.localReview?.status == .running)
     }
@@ -821,18 +929,19 @@ struct LocalReviewSessionTests {
         try elsewhere.write(to: file, atomically: true, encoding: .utf8)
 
         sessions.localReviewRequestRead(elsewhere, for: made.id)
-        #expect(sessions.localRounds[made.id] == nil)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere != nil && sessions.localRounds[made.id] == nil })
         // Kept, so the panel can let it through.
         #expect(sessions.sessions[made.id]?.localReview?.elsewhere == LocalReviewRun.ElsewherePush(directory: "/Users/someone/other-repo", sha: "aaaaaaa1111"))
         #expect(sessions.sessions[made.id]?.localReview?.status == .idle)
         #expect(calls.all.isEmpty)
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains(worktree) && told.contains("/Users/someone/other-repo") && told.contains("push from inside") && told.contains("Push Anyway"))
         #expect(await eventually { !FileManager.default.fileExists(atPath: file.path) })
         // Read again it isn't told again.
-        sessions.pendingPrompts[made.id] = nil
+        let owedBefore = sessions.sessions[made.id]?.localReview?.owed.count
         sessions.localReviewRequestRead(elsewhere, for: made.id)
-        #expect(sessions.pendingPrompts[made.id] == nil)
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(sessions.sessions[made.id]?.localReview?.owed.count == owedBefore)
     }
 
     @Test func aRepoFolderInsideTheWorktreeIsReviewedAndALookalikeOrADotDotPathIsNot() async {
@@ -843,8 +952,10 @@ struct LocalReviewSessionTests {
         prepare(made.id)
         // A harness session's worktree holds one folder per repo.
         sessions.localReviewRequestRead(request("tok-0", "aaaaaaa1111", in: worktree + "-other"), for: made.id)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere?.directory == worktree + "-other" && sessions.localRounds[made.id] == nil })
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: worktree + "/../elsewhere"), for: made.id)
-        #expect(sessions.localRounds[made.id] == nil)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere?.directory == worktree + "/../elsewhere" && sessions.localRounds[made.id] == nil })
+        #expect(sessions.sessions[made.id]?.localReview?.status == .idle)
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222", in: worktree + "/api"), for: made.id)
         #expect(sessions.localRounds[made.id] != nil)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
@@ -860,7 +971,7 @@ struct LocalReviewSessionTests {
             prepare(made.id)
             sessions.apply(HookFiles(state: state, gateRequest: request("tok-1", "aaaaaaa1111")), to: made)
             #expect(await eventually { sessions.localRounds[made.id] != nil }, "state \(state ?? "none")")
-            #expect(sessions.sessions[made.id]?.localReview?.requestToken == "tok-1")
+            #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-1" }, "state \(state ?? "none")")
         }
     }
 
@@ -871,6 +982,7 @@ struct LocalReviewSessionTests {
         sessions.add(made)
         prepare(made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: "/Users/someone/other-repo"), for: made.id)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere != nil })
         sessions.pendingPrompts[made.id] = nil
 
         // A commit that isn't the held one is no business of this button's.
@@ -882,7 +994,7 @@ struct LocalReviewSessionTests {
         sessions.pushAnywayElsewhere(made.id, sha: "aaaaaaa1111")
         #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere == nil })
         #expect(cleared(made.id) == "aaaaaaa1111\n")
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains("aaaaaaa") && told.contains("/Users/someone/other-repo") && told.contains("without a review"))
         // Nothing was reviewed, so no round ran.
         #expect(calls.all.isEmpty)
@@ -895,7 +1007,7 @@ struct LocalReviewSessionTests {
         sessions.add(made)
         prepare(made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: "/Users/someone/other-repo"), for: made.id)
-        #expect(sessions.sessions[made.id]?.localReview?.elsewhere != nil)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere != nil && sessions.localRounds[made.id] == nil })
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         // That round reviewed another commit: the held push is still held, and can still be let through.
@@ -906,21 +1018,49 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.localReview?.elsewhere == nil)
         // A newer push from elsewhere replaces it.
         sessions.localReviewRequestRead(request("tok-3", "ccccccc3333", in: "/Users/someone/third"), for: made.id)
-        #expect(sessions.sessions[made.id]?.localReview?.elsewhere == LocalReviewRun.ElsewherePush(directory: "/Users/someone/third", sha: "ccccccc3333"))
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere == LocalReviewRun.ElsewherePush(directory: "/Users/someone/third", sha: "ccccccc3333") })
     }
 
     @Test func theHeldPushAndTheOwedMessageAreKeptWithTheSession() throws {
+        var check = LocalReviewRun.RepositoryCheck()
+        check.round = 2
+        check.stepRounds = ["r": 1, "c": 0]
+        check.reviewed = true
         let run = LocalReviewRun(
-            status: .holding, round: 2, sha: "aaaaaaa1111", requestToken: "tok-1", owedMessage: "Fix it.", stepRounds: ["r": 1, "c": 0], roundTag: "tag-1",
-            elsewhere: LocalReviewRun.ElsewherePush(directory: "/elsewhere", sha: "bbbbbbb2222")
+            status: .holding, round: 2, sha: "aaaaaaa1111", requestToken: "tok-1", owed: [LocalReviewRun.Owed(text: "Fix it.")], roundTag: "tag-1",
+            pendingRecovery: ["old-tag"], elsewhere: LocalReviewRun.ElsewherePush(directory: "/elsewhere", sha: "bbbbbbb2222"), checks: ["/repo": check]
         )
         let again = try JSONDecoder().decode(LocalReviewRun.self, from: JSONEncoder().encode(run))
         #expect(again == run)
         // Older or newer data still reads: every key is optional, and the earlier name of the owed message is simply unknown.
         let old = try JSONDecoder().decode(LocalReviewRun.self, from: Data(#"{"status": "holding", "round": 2, "stoppedNote": "Old."}"#.utf8))
-        #expect(old.status == .holding && old.round == 2 && old.owedMessage == nil && old.stepRounds.isEmpty && old.roundTag == nil && old.elsewhere == nil)
-        let odd = try JSONDecoder().decode(LocalReviewRun.self, from: Data(#"{"elsewhere": {"directory": 3}, "stepRounds": {"r": 2}}"#.utf8))
-        #expect(odd.elsewhere == nil && odd.stepRounds == ["r": 2])
+        #expect(old.status == .holding && old.round == 2 && old.owedMessage == nil && old.checks.isEmpty && old.roundTag == nil && old.elsewhere == nil)
+        let odd = try JSONDecoder().decode(LocalReviewRun.self, from: Data(#"{"elsewhere": {"directory": 3}, "checks": {"/r": {"stepRounds": {"r": 2}}}}"#.utf8))
+        #expect(odd.elsewhere == nil && odd.checks["/r"]?.stepRounds == ["r": 2])
+        // What an earlier build kept as one string is still owed.
+        let before = try JSONDecoder().decode(LocalReviewRun.self, from: Data(#"{"owedMessage": "Wait for it."}"#.utf8))
+        #expect(before.owedMessage == "Wait for it.")
+    }
+
+    @Test func aChangeOfShapeInsideTheResultsLosesOnlyWhatChangedNotWhatIsOwedOrTheRoundsTag() throws {
+        let json = #"""
+        {"status": "holding", "round": 2, "sha": "aaaaaaa1111", "roundTag": "tag-9", "pendingRecovery": ["t"],
+         "owed": [{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "text": "Fix it."}, {"id": 4}],
+         "results": [
+           {"stepID": "ok", "label": "L", "kind": "command", "provider": "Command", "status": "done", "summary": "Passed", "findings": [], "holdsAll": false},
+           {"stepID": "newer", "label": "L", "kind": "reviewer", "provider": "x", "status": "done", "summary": "s", "findings": {"changed": "shape"}, "holdsAll": false},
+           {"stepID": "also-ok", "label": "M", "kind": "reviewer", "provider": "x", "status": "holding", "summary": "s", "holdsAll": false,
+            "findings": [{"path": "a", "comment": "c"}]}
+         ],
+         "checks": {"/r": {"round": 1, "earlier": [{"stepID": "a", "finding": {"nested": 1}}], "participants": {"x": {"label": 1}}, "stepRounds": {"r": 1}}}}
+        """#
+        let run = try JSONDecoder().decode(LocalReviewRun.self, from: Data(json.utf8))
+        #expect(run.owedMessage == "Fix it." && run.roundTag == "tag-9" && run.pendingRecovery == ["t"])
+        #expect(run.status == .holding && run.sha == "aaaaaaa1111")
+        // The result whose shape changed is dropped alone; the others are kept.
+        #expect(run.results.map(\.stepID) == ["ok", "also-ok"])
+        #expect(run.results.last?.findings.count == 1)
+        #expect(run.checks["/r"]?.stepRounds == ["r": 1] && run.checks["/r"]?.earlier.isEmpty == true && run.checks["/r"]?.participants.isEmpty == true)
     }
 
     // MARK: Rounds are counted per review
@@ -940,26 +1080,26 @@ struct LocalReviewSessionTests {
             #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-\(n)" && $0?.status == .holding })
         }
         #expect(calls.claudeCount == 3)
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 0)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 0)
 
         // The command is fixed, in code the reviewer hasn't seen: it has both its rounds left.
         failing.value = false
         sessions.localReviewRequestRead(request("tok-4", "bbbbbbb0004"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-4" && $0?.status == .holding })
         #expect(calls.claudeCount == 4)
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 1)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 1)
         #expect(cleared(made.id) == nil)
 
         sessions.localReviewRequestRead(request("tok-5", "ccccccc0005"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-5" && $0?.status == .clear })
         #expect(calls.claudeCount == 5)
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 2)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 2)
         #expect(cleared(made.id) == "ccccccc0005\n")
 
         // A commit let through ends the check: the counts start over.
         sessions.localReviewRequestRead(request("tok-6", "ddddddd0006"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-6" && $0?.status != .running })
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 1)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 1)
     }
 
     // MARK: Changes that aren't committed
@@ -975,16 +1115,16 @@ struct LocalReviewSessionTests {
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
         #expect(cleared(made.id) == nil)
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains("holds the push") && told.contains("- M a.swift") && told.contains("Commit them"))
         // The reviewer read it, but wasn't charged: the code it read isn't what is pushed.
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 0)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 0)
 
         dirty.value = false
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
         #expect(cleared(made.id) == "bbbbbbb2222\n")
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 1)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 1)
     }
 
     // MARK: What a crash left running
@@ -1102,6 +1242,22 @@ struct LocalReviewSessionTests {
         process.waitUntilExit()
     }
 
+    /// What `git <arguments>` prints in `directory`, without its trailing newline.
+    private func gitOutput(_ arguments: [String], in directory: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        process.environment = ProcessInfo.processInfo.environment.merging(["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"]) { $1 }
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// A repository with a commit at `directory`, made if it isn't there.
     private func makeRepository(at directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1163,6 +1319,7 @@ struct LocalReviewSessionTests {
     @Test func aPushFromElsewhereWhileARoundRunsIsRecordedAndAnswered() async throws {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
+        head.moved = "aaaaaaa1111"
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(400), replies: [empty])
         sessions.add(made)
         prepare(made.id)
@@ -1170,8 +1327,8 @@ struct LocalReviewSessionTests {
         #expect(sessions.localRounds[made.id] != nil)
         // The agent pushes the harness plan meanwhile.
         sessions.localReviewRequestRead(request("tok-2", "ccccccc3333", in: "/Users/someone/harness"), for: made.id)
-        #expect(sessions.sessions[made.id]?.localReview?.elsewhere == LocalReviewRun.ElsewherePush(directory: "/Users/someone/harness", sha: "ccccccc3333"))
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere == LocalReviewRun.ElsewherePush(directory: "/Users/someone/harness", sha: "ccccccc3333") })
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains("/Users/someone/harness") && told.contains("Push Anyway"))
         // The round it ran beside is unaffected.
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
@@ -1193,8 +1350,8 @@ struct LocalReviewSessionTests {
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
         #expect(cleared(made.id) == nil)
         #expect(calls.claudeCount == 0)
-        #expect(sessions.pendingPrompts[made.id]?.contains("couldn't check whether the worktree has changes") == true)
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 0)
+        #expect(owedText(sessions, made.id)?.contains("couldn't check whether the worktree has changes") == true)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 0)
     }
 
     @Test func aRoundHeldAtItsStartForUncommittedChangesRunsNoReviewerAndAddsNoFindings() async {
@@ -1208,17 +1365,17 @@ struct LocalReviewSessionTests {
         // The start script reported the change, not the end one: the reviewer never ran.
         #expect(calls.claudeCount == 0)
         let run = sessions.sessions[made.id]?.localReview
-        #expect(run?.earlier.isEmpty == true)
-        #expect(run?.stepRounds["r"] == 0)
+        #expect(run?.check(for: worktree).earlier.isEmpty == true)
+        #expect(run?.check(for: worktree).stepRounds["r"] == 0)
         #expect(run?.results.first?.summary.hasPrefix("Not run") == true)
-        #expect(sessions.pendingPrompts[made.id]?.contains("the reviewers weren't run") == true)
+        #expect(owedText(sessions, made.id)?.contains("the reviewers weren't run") == true)
 
         // Committed, the next round reviews it, and the earlier hold cost the reviewer nothing.
         startDirty.value = false
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .holding })
         #expect(calls.claudeCount == 1)
-        #expect(sessions.sessions[made.id]?.localReview?.stepRounds["r"] == 1)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 1)
     }
 
     @Test func aRoundsMessageIsOwedInTheSameUpdateAsItsStatus() async {
@@ -1227,19 +1384,17 @@ struct LocalReviewSessionTests {
         sessions.localReviewRunner = fake(calls, replies: [empty])
         sessions.add(made)
         prepare(made.id)
-        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        // Looked at as often as the main actor allows: a quit lands on any of these.
-        var sawStatusWithoutMessage = false
-        var done = false
-        for _ in 0..<2000 where !done {
-            if let run = sessions.sessions[made.id]?.localReview, run.status == .clear {
-                sawStatusWithoutMessage = run.owedMessage == nil
-                done = true
-            }
-            try? await Task.sleep(for: .milliseconds(1))
+        // Every change to the session, as it is made: a quit lands between any two of them, so
+        // the status that says the round is over must never be saved without the message.
+        var finishedWithoutMessage = 0, finished = 0
+        sessions.sessionChanged = { id, session in
+            guard id == made.id, let run = session.localReview, run.status == .clear || run.status == .holding else { return }
+            finished += 1
+            if run.owedMessage == nil { finishedWithoutMessage += 1 }
         }
-        #expect(done)
-        #expect(!sawStatusWithoutMessage)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        #expect(finished > 0 && finishedWithoutMessage == 0)
     }
 
     @Test func stoppingARoundTellsTheAgentUnlessTheCallerSendsItsOwnMessage() async {
@@ -1251,14 +1406,14 @@ struct LocalReviewSessionTests {
         prepare(made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(sessions.cancelLocalReview(made.id) == "aaaaaaa1111")
-        #expect(sessions.pendingPrompts[made.id]?.contains("stopped its local review of aaaaaaa") == true)
+        #expect(owedText(sessions, made.id)?.contains("stopped its local review of aaaaaaa") == true)
         #expect(sessions.sessions[made.id]?.localReview?.owedMessage?.contains("stopped its local review") == true)
 
         sessions.pendingPrompts[made.id] = nil
-        sessions.update(made.id) { $0.localReview?.owedMessage = nil }
+        sessions.update(made.id) { $0.localReview?.owed = [] }
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(sessions.cancelLocalReview(made.id, notify: false) == "bbbbbbb2222")
-        #expect(sessions.pendingPrompts[made.id] == nil)
+        #expect(sessions.pendingPrompts[made.id] == nil && sessions.sessions[made.id]?.localReview?.owed.isEmpty == true)
     }
 
     // MARK: When a reviewer gives no answer
@@ -1277,7 +1432,7 @@ struct LocalReviewSessionTests {
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .holding })
         // Nothing has said the major is dealt with: it isn't let through.
         #expect(cleared(made.id) == nil)
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains("Still open from an earlier round"))
         #expect(told.contains("- [major] a.swift:3: Off by one (Gannin's reviewer)"))
         #expect(told.contains("Reviewers that didn't answer"))
@@ -1286,10 +1441,10 @@ struct LocalReviewSessionTests {
         sessions.localReviewRequestRead(request("tok-3", "ccccccc3333"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-3" && $0?.status == .clear })
         #expect(cleared(made.id) == "ccccccc3333\n")
-        #expect(sessions.pendingPrompts[made.id]?.contains("though a reviewer didn't answer") == true)
+        #expect(owedText(sessions, made.id)?.contains("though a reviewer didn't answer") == true)
         // And the major it never re-confirmed is listed as open, not dropped.
-        #expect(sessions.pendingPrompts[made.id]?.contains("Still open from an earlier round: the reviewer never answered again") == true)
-        #expect(sessions.pendingPrompts[made.id]?.contains("- [major] a.swift:3: Off by one") == true)
+        #expect(owedText(sessions, made.id)?.contains("Still open from an earlier round: the reviewer never answered again") == true)
+        #expect(owedText(sessions, made.id)?.contains("- [major] a.swift:3: Off by one") == true)
     }
 
     @Test func twoStepsThatShareALabelDontBringBackEachOthersFixedMajors() async {
@@ -1303,9 +1458,10 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         // Round 1: step a finds a major and step b finds nothing. Round 2: a is fixed and says so; b gives no answer.
         let replies = [major, empty, empty, "no list"]
+        let head = self.head
         sessions.localReviewRunner = { script in
             calls.add(script)
-            if script.contains("symbolic-ref") { return (0, "origin/main\n", "") }
+            if let state = Self.readState(script, head: head.value) { return state }
             if script.contains("--allowedTools") { return (0, replies[min(calls.nextClaude(), replies.count) - 1], "") }
             return (0, "ok", "")
         }
@@ -1313,11 +1469,11 @@ struct LocalReviewSessionTests {
         prepare(made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
-        #expect(sessions.sessions[made.id]?.localReview?.earlier.map(\.stepID) == ["a"])
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier.map(\.stepID) == ["a"])
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
         // Both steps are labelled "Gannin's reviewer". b's silence must not bring back the major a found and has since confirmed fixed.
-        let told = sessions.pendingPrompts[made.id] ?? ""
+        let told = owedText(sessions, made.id) ?? ""
         #expect(told.contains("though a reviewer didn't answer"))
         #expect(!told.contains("Still open from an earlier round"), "\(told)")
         #expect(cleared(made.id) == "bbbbbbb2222\n")
@@ -1326,7 +1482,9 @@ struct LocalReviewSessionTests {
     @Test func aSpecialistFoundInTheFirstRoundIsKeptForTheRest() async {
         let sessions = store(), calls = Calls()
         var made = session(steps: [AgentStep(id: "r", rounds: 3)])
-        made.localReview = LocalReviewRun(participants: ["r": LocalReviewRunner.Participant(label: "Kept", persona: "Be kind.\n\n", model: nil, provider: .claudeCode)])
+        var kept = LocalReviewRun.RepositoryCheck()
+        kept.participants = ["r": LocalReviewRunner.Participant(label: "Kept", persona: "Be kind.\n\n", model: nil, provider: .claudeCode)]
+        made.localReview = LocalReviewRun(checks: [LocalReviewRun.key(for: worktree): kept])
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, replies: [major])
         sessions.add(made)
@@ -1334,7 +1492,7 @@ struct LocalReviewSessionTests {
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .holding })
         // Who the step was resolved as in an earlier round is who it is now.
-        #expect(sessions.pendingPrompts[made.id]?.contains("(Kept)") == true)
+        #expect(owedText(sessions, made.id)?.contains("(Kept)") == true)
     }
 
     // MARK: Stopping and Push Anyway
@@ -1357,7 +1515,7 @@ struct LocalReviewSessionTests {
         sessions.cancelLocalReview(made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         #expect(cleared(made.id) == "aaaaaaa1111\n")
-        #expect(sessions.pendingPrompts[made.id]?.contains("had cleared aaaaaaa when it was stopped") == true)
+        #expect(owedText(sessions, made.id)?.contains("had cleared aaaaaaa when it was stopped") == true)
     }
 
     @Test func pushAnywayWhileTheAgentPushesTheSameCommitAgainEndsTheRoundThatStarted() async {
@@ -1365,9 +1523,10 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         let major = major, empty = empty
         // The first round holds; the second, on the same commit, is slow.
+        let head = self.head
         sessions.localReviewRunner = { script in
             calls.add(script)
-            if script.contains("symbolic-ref") { return (0, "origin/main\n", "") }
+            if let state = Self.readState(script, head: head.value) { return state }
             if script.contains("--allowedTools") {
                 let n = calls.nextClaude()
                 if n == 2 { try? await Task.sleep(for: .seconds(2)) }
@@ -1402,7 +1561,7 @@ struct LocalReviewSessionTests {
         sessions.add(made)
 
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        let round = try #require(sessions.localRounds[made.id])
+        let round = try #require(await started(sessions, made.id))
         // Let the reviewer start, so there is a late result to ignore.
         #expect(await eventually { calls.claudeCount == 1 })
         sessions.cancelLocalReview(made.id)
@@ -1417,7 +1576,7 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.localReview?.status == .idle)
         #expect(cleared(made.id) == nil)
         // The agent was waiting on the round's message, so it is told the round was stopped, once.
-        #expect(sessions.pendingPrompts[made.id] == "Gannin stopped its local review of aaaaaaa. Push again to have it checked.")
+        #expect(owedText(sessions, made.id) == "Gannin stopped its local review of aaaaaaa. Push again to have it checked.")
     }
 
     @Test func stoppingARoundRemovesTheRequestsItTookAndDropped() async throws {
@@ -1445,6 +1604,7 @@ struct LocalReviewSessionTests {
     @Test func aRequestOfADroppedTokenIsRemovedWhenItsRoundIsOver() async throws {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
+        head.moved = "aaaaaaa1111"
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(200), replies: [empty])
         sessions.add(made)
         let file = prepare(made.id).appending(path: LocalReviewGate.requestFile)
@@ -1489,7 +1649,7 @@ struct LocalReviewSessionTests {
         let run = sessions.sessions[made.id]?.localReview
         #expect(run?.overridden == true)
         #expect(cleared(made.id) == "aaaaaaa1111\n")
-        #expect(sessions.pendingPrompts[made.id]?.contains("letting aaaaaaa through") == true)
+        #expect(owedText(sessions, made.id)?.contains("letting aaaaaaa through") == true)
     }
 
     @Test func aSessionRemovedWhilePushAnywayWritesDoesNotGetItsFolderBack() async {
@@ -1529,6 +1689,379 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.localReview == nil)
     }
 
+    // MARK: Without the Push Anyway panel nothing is gated
+
+    @Test func aBuildWithoutThePushAnywayPanelGatesNoSessionAndInstallsNoHook() {
+        LocalReviewGate.$pushAnywayAvailable.withValue(false) {
+            let sessions = store(), made = session()
+            defer { clean(made.id) }
+            var wants = made
+            wants.gateInstalled = nil
+            sessions.add(wants)
+            #expect(!wants.wantsGate && !sessions.wantsGate(wants) && !sessions.gatesPushes(made))
+            // The settings carry no hook, and the session keeps that it has none.
+            let settings = sessions.localSettings(for: wants, directory: "/tmp/s", rules: SessionRules.current)
+            #expect(!settings.contains(LocalReviewGate.hookCommand(directory: "/tmp/s")))
+            #expect(sessions.sessions[wants.id]?.gateInstalled == false)
+            // Pair review is not given up for a gate that isn't there.
+            #expect(!wants.gateReplacesPairReview)
+            #expect(SessionScript.start(wants, root: "~/Code/acme/api", directory: #""$HOME"/.gannin/sessions/x"#).contains("ready-for-review"))
+            // A request from a hook that is somehow there is ignored.
+            sessions.localReviewRunner = { _ in (0, "", "") }
+            sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+            #expect(sessions.localRounds[made.id] == nil)
+        }
+        // The constant itself is what #619 turns on with the panel.
+        #expect(LocalReviewGate.hasPushAnywayPanel == false)
+    }
+
+    // MARK: Who a step is, looked up where the harness is
+
+    @Test func specialistsAreLookedUpInTheHarnessOnTheBranchItIsConfiguredOn() {
+        let sessions = store()
+        defer { clean() }
+        var made = session()
+        made.harnessRepo = "acme/harness"
+        sessions.harnessSetup = { org, repo in org == "acme" && repo == "acme/harness" ? HarnessConfig(repo: repo, branch: "develop") : nil }
+        #expect(sessions.localReviewSetup(for: made)?.branch == "develop")
+        // A harness that isn't configured is its repository on the default branch; a session with none has none.
+        sessions.harnessSetup = { _, _ in nil }
+        #expect(sessions.localReviewSetup(for: made)?.repo == "acme/harness" && sessions.localReviewSetup(for: made)?.branch == nil)
+        made.harnessRepo = nil
+        #expect(sessions.localReviewSetup(for: made) == nil)
+        // An index read from another branch isn't there to ask: the lookup is by the setup's branch.
+        let store = HarnessStore(auth: AuthStore())
+        #expect(store.index(for: "acme", HarnessConfig(repo: "acme/harness", branch: "develop")) == nil)
+    }
+
+    @Test func aSpecialistThatIsNeverFoundDoesntLoopTheAgentForeverInAReviewersOnlyStage() async {
+        let sessions = store(), calls = Calls()
+        let made = session(steps: [AgentStep(id: "r", specialist: "ghost", rounds: 2)])
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        for n in 1...3 {
+            sessions.localReviewRequestRead(request("tok-\(n)", "aaaaaaa000\(n)"), for: made.id)
+            #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-\(n)" && $0?.status == .holding })
+        }
+        // No reviewer ran, and nothing ever cleared: the person running the session is the way out.
+        #expect(calls.claudeCount == 0 && cleared(made.id) == nil)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("No specialist named ghost was found") && told.contains("Nothing has checked this commit") && told.contains("Push Anyway"))
+        #expect(!told.contains("may not be loaded yet") && !told.contains("Push again in a moment"))
+        // Each round counted for it, as it does for any reviewer that fails.
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 2)
+        // And Push Anyway lets it through.
+        sessions.pushAnyway(made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        #expect(cleared(made.id) == "aaaaaaa0003\n")
+    }
+
+    @Test func aStageWithACommandStillClearsWhenItsSpecialistNeverTurnsUp() async {
+        let sessions = store(), calls = Calls()
+        let made = session(steps: [AgentStep(id: "c", command: "make test"), AgentStep(id: "r", specialist: "ghost", rounds: 1)])
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        #expect(owedText(sessions, made.id)?.contains("a reviewer didn't answer") == true)
+    }
+
+    // MARK: A commit nothing reviewed
+
+    @Test func aReviewerThatCantRunInAReviewersOnlyStageDoesntClearTheCommit() async throws {
+        defer { clean() }
+        let sessions = realStore()
+        var (made, _, issue) = harnessSession()
+        try makeRepository(at: issue)
+        defer { clean(made.id) }
+        made.gateInstalled = true
+        sessions.add(made)
+        prepare(made.id)
+        // The real scripts, with no `claude` on the path: the reviewer can't run.
+        let environment = ["PATH": "/usr/bin:/bin", "TMPDIR": FileManager.default.temporaryDirectory.path, "HOME": folder.path]
+        sessions.localReviewRunner = { script in await Task.detached { Self.bashNow(script, environment: environment) }.value }
+        sessions.localReviewCancel = { _ in }
+        let sha = try gitOutput(["rev-parse", "HEAD"], in: issue)
+        sessions.localReviewRequestRead(request("tok-1", sha, in: issue.path), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        #expect(cleared(made.id) == nil)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("Nothing has checked this commit") && told.contains("Push Anyway"))
+        #expect(sessions.sessions[made.id]?.localReview?.results.first?.status == .failed)
+    }
+
+    // MARK: HEAD must be the commit asked about
+
+    @Test func aRoundWhoseHeadMovedHoldsWithoutCountingAndTheNextPushIsChecked() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        // The worktree has moved on from the commit the request names.
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        head.moved = "bbbbbbb2222"
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        #expect(cleared(made.id) == nil)
+        #expect(calls.claudeCount == 0)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("HEAD is bbbbbbb, not aaaaaaa") && told.contains("Push again"))
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 0)
+        // Pushed again from where HEAD is.
+        head.moved = nil
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
+        #expect(cleared(made.id) == "bbbbbbb2222\n")
+    }
+
+    @Test func aRequestLeftByAQuitIsHeldIfTheWorktreeMovedOnBeforeItRanAgain() async throws {
+        defer { clean() }
+        let sessions = realStore()
+        var (made, _, issue) = harnessSession()
+        try makeRepository(at: issue)
+        defer { clean(made.id) }
+        made.gateInstalled = true
+        sessions.add(made)
+        prepare(made.id)
+        let environment = ["PATH": "/usr/bin:/bin", "TMPDIR": FileManager.default.temporaryDirectory.path, "HOME": folder.path]
+        sessions.localReviewRunner = { script in await Task.detached { Self.bashNow(script, environment: environment) }.value }
+        sessions.localReviewCancel = { _ in }
+        // The request names the commit before the one the user has since made.
+        let first = try gitOutput(["rev-parse", "HEAD"], in: issue)
+        try git(["commit", "--allow-empty", "-q", "-m", "second"], in: issue)
+        let second = try gitOutput(["rev-parse", "HEAD"], in: issue)
+        #expect(first != second)
+        sessions.localReviewRequestRead(request("tok-1", first, in: issue.path), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        #expect(cleared(made.id) == nil)
+        #expect(sessions.sessions[made.id]?.localReview?.results.isEmpty == true)
+        #expect(owedText(sessions, made.id)?.contains("HEAD is \(second.prefix(7))") == true)
+    }
+
+    // MARK: Looking up a request's repository
+
+    @Test func aRequestReadDuringARoundIsDroppedEvenIfItsRepositoryIsLookedUpAfterTheRoundEnded() async {
+        let sessions = store(), calls = Calls(), lookups = Calls(), slow = Switch(false), made = session()
+        defer { clean(made.id) }
+        head.moved = "aaaaaaa1111"
+        sessions.localReviewRunner = fake(calls, delay: .milliseconds(150), replies: [empty])
+        // The second request's lookup is held until the first round is over.
+        sessions.localReviewTop = { directory in
+            if lookups.nextClaude() == 2 { for _ in 0..<400 where !slow.value { try? await Task.sleep(for: .milliseconds(10)) } }
+            return SessionStore.RepositoryTop(path: directory, isRepository: true)
+        }
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        let owedAfterFirst = sessions.sessions[made.id]?.localReview?.owedMessage
+        #expect(owedAfterFirst?.contains("clear for aaaaaaa") == true)
+        // Only now does the second lookup finish.
+        slow.value = true
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(calls.claudeCount == 1 && sessions.localRounds[made.id] == nil)
+        // The first round's message was not taken back by a round that never should have started.
+        #expect(sessions.sessions[made.id]?.localReview?.owedMessage == owedAfterFirst)
+        #expect(sessions.sessions[made.id]?.localReview?.sha == "aaaaaaa1111")
+    }
+
+    @Test func aLateRequestForACommitPushAnywayAlreadyLetThroughRunsNoRound() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        let directory = prepare(made.id)
+        try? "aaaaaaa1111\n".write(to: directory.appending(path: LocalReviewGate.clearFile), atomically: true, encoding: .utf8)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(calls.all.isEmpty && sessions.localRounds[made.id] == nil)
+        #expect(sessions.sessions[made.id]?.localReview == nil)
+    }
+
+    @Test func aDirectoryWhoseRepositoryCantBeNamedFailsClosedAndTheSessionIsToldHowToGetOut() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        // Git gave no answer, or it isn't a repository: the hook's own directory must not be taken for it.
+        sessions.localReviewTop = { SessionStore.RepositoryTop(path: $0, isRepository: false) }
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere != nil && sessions.localRounds[made.id] == nil })
+        #expect(calls.all.isEmpty && cleared(made.id) == nil)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("couldn't tell which repository") && told.contains("Push Anyway") && told.contains("push from inside"))
+    }
+
+    @Test func stoppingWhileTheRepositoryIsBeingLookedUpStopsTheRequestAndTellsTheAgent() async {
+        let sessions = store(), calls = Calls(), open = Switch(false), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.localReviewTop = { directory in
+            for _ in 0..<400 where !open.value { try? await Task.sleep(for: .milliseconds(10)) }
+            return SessionStore.RepositoryTop(path: directory, isRepository: true)
+        }
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        // Registered while git is still being asked, so there is something to stop.
+        #expect(sessions.localRounds[made.id]?.resolving == true)
+        #expect(sessions.cancelLocalReview(made.id) == "aaaaaaa1111")
+        #expect(owedText(sessions, made.id)?.contains("stopped its local review of aaaaaaa. Push again") == true)
+        // The lookup finishing later starts nothing.
+        open.value = true
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(calls.all.isEmpty && sessions.localRounds[made.id] == nil)
+        #expect(sessions.sessions[made.id]?.localReview?.status != .running)
+    }
+
+    @Test func endingASessionWhileTheRepositoryIsBeingLookedUpTellsTheAgentToPushAgain() async {
+        let sessions = store(), open = Switch(false), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewTop = { directory in
+            for _ in 0..<400 where !open.value { try? await Task.sleep(for: .milliseconds(10)) }
+            return SessionStore.RepositoryTop(path: directory, isRepository: true)
+        }
+        sessions.add(made)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        sessions.end(made.id)
+        #expect(owedText(sessions, made.id)?.contains("stopped its local review of aaaaaaa when this session ended. Push again") == true)
+        open.value = true
+    }
+
+    @Test func gitThatHangsIsStoppedAndAnswersAsNotARepository() async throws {
+        defer { clean() }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let hang = folder.appending(path: "hang.sh")
+        try "#!/bin/sh\nsleep 30\n".write(to: hang, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hang.path)
+        let started = Date.now
+        let top = await SessionStore.repositoryTop(of: folder.path, timeout: 0.3, git: [hang.path])
+        #expect(top == SessionStore.RepositoryTop(path: folder.path, isRepository: false))
+        #expect(Date.now.timeIntervalSince(started) < 10)
+    }
+
+    @Test func aRepositoryIsNamedByItsTopLevelAndAFolderOutsideOneIsNotARepository() async throws {
+        defer { clean() }
+        let repository = folder.appending(path: "repo", directoryHint: .isDirectory)
+        try makeRepository(at: repository)
+        let sub = repository.appending(path: "a/b", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let top = await SessionStore.repositoryTop(of: sub.path)
+        #expect(top.isRepository && URL(filePath: top.path).resolvingSymlinksInPath().path == repository.resolvingSymlinksInPath().path)
+        let outside = FileManager.default.temporaryDirectory.appending(path: "LocalReviewNoRepo-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        // A temporary folder isn't inside a repository, unless the machine's temporary folder is in one.
+        let none = await SessionStore.repositoryTop(of: outside.path)
+        if !none.isRepository { #expect(none.path == outside.path) }
+    }
+
+    // MARK: One check per repository
+
+    @Test func eachRepositoryOfAHarnessSessionKeepsItsOwnCheck() async throws {
+        defer { clean() }
+        let sessions = realStore(), calls = Calls()
+        var (made, _, issue) = harnessSession()
+        let api = issue.appending(path: "api", directoryHint: .isDirectory), web = issue.appending(path: "web", directoryHint: .isDirectory)
+        try makeRepository(at: api)
+        try makeRepository(at: web)
+        defer { clean(made.id) }
+        made.gateInstalled = true
+        // The API's round finds a major, the web's finds nothing, then the API's is looked at again.
+        sessions.localReviewRunner = fake(calls, replies: [major, empty, empty])
+        sessions.add(made)
+        prepare(made.id)
+
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: api.path), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-1" && $0?.status == .holding })
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222", in: web.path), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
+        // Web's commit was let through; that neither reset nor counted for the API's check.
+        let run = try #require(sessions.sessions[made.id]?.localReview)
+        let apiCheck = run.check(for: api.path), webCheck = run.check(for: web.path)
+        #expect(apiCheck.round == 1 && !apiCheck.finished && apiCheck.earlier.map(\.finding.comment) == ["Off by one"])
+        #expect(webCheck.round == 1 && webCheck.finished && webCheck.earlier.isEmpty)
+        #expect(Set(run.checks.keys) == [LocalReviewRun.key(for: api.path), LocalReviewRun.key(for: web.path)])
+
+        // The API's next push is its second round, and is asked to check its own finding.
+        sessions.localReviewRequestRead(request("tok-3", "ccccccc3333", in: api.path), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-3" && $0?.status == .clear })
+        let after = try #require(sessions.sessions[made.id]?.localReview)
+        #expect(after.round == 2 && after.check(for: api.path).round == 2 && after.check(for: web.path).round == 1)
+        #expect(cleared(made.id) == "bbbbbbb2222\nccccccc3333\n")
+    }
+
+    @Test func pushAnywayEndsTheCheckOfTheRepositoryItLetThrough() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [major, empty])
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        sessions.pushAnyway(made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).finished == true)
+        // The next push starts a new check, from round one and with nothing earlier.
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
+        #expect(sessions.sessions[made.id]?.localReview?.round == 1)
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier.isEmpty == true)
+    }
+
+    // MARK: A crash during recovery
+
+    @Test func aRoundsTagIsKeptUntilItsRecoveryHasFinishedSoASecondCrashDoesntLoseIt() async throws {
+        defer { clean() }
+        let first = store(), made = session()
+        defer { clean(made.id) }
+        first.add(made)
+        prepare(made.id)
+        first.update(made.id) { $0.localReview = LocalReviewRun(status: .running, round: 1, sha: "aaaaaaa1111", requestToken: "tok-1", roundTag: "tag-old") }
+        first.flushSave()
+
+        // A second launch begins recovering, and is killed before it finishes.
+        let second = store()
+        second.localReviewRecover = { _ in try? await Task.sleep(for: .seconds(30)) }
+        #expect(second.sessions[made.id]?.localReview?.roundTag == nil)
+        #expect(second.sessions[made.id]?.localReview?.pendingRecovery == ["tag-old"])
+        second.update(made.id) { _ in }
+        second.flushSave()
+
+        // A third launch still has it to recover, and forgets it only once the recovery has run.
+        let third = store(), recovered = Calls()
+        #expect(third.sessions[made.id]?.localReview?.pendingRecovery == ["tag-old"])
+        third.localReviewRecover = { script in recovered.add(script) }
+        await third.localRecovery?.value
+        #expect(recovered.all == [LocalReviewRunner.recoveryScript(tagPrefix: "tag-old")])
+        #expect(third.sessions[made.id]?.localReview?.pendingRecovery.isEmpty == true)
+    }
+
+    @Test func aRoundInProgressDuringARecoveryKeepsTheOldTagToo() async throws {
+        defer { clean() }
+        let first = store(), made = session()
+        defer { clean(made.id) }
+        first.add(made)
+        prepare(made.id)
+        first.update(made.id) { $0.localReview = LocalReviewRun(status: .running, round: 1, sha: "aaaaaaa1111", requestToken: "tok-1", roundTag: "tag-old") }
+        first.flushSave()
+        let again = store(), calls = Calls()
+        again.localReviewRecover = { _ in try? await Task.sleep(for: .milliseconds(300)) }
+        again.localReviewRunner = fake(calls, replies: [empty])
+        again.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        // The new round has its own tag, and the old one waits for its recovery.
+        #expect(await eventually { again.sessions[made.id]?.localReview?.roundTag != nil })
+        #expect(again.sessions[made.id]?.localReview?.pendingRecovery == ["tag-old"] || again.sessions[made.id]?.localReview?.pendingRecovery.isEmpty == true)
+        #expect(await wait(again, made.id) { $0?.status == .clear })
+        #expect(again.sessions[made.id]?.localReview?.pendingRecovery.isEmpty == true)
+    }
+
     // MARK: Around it
 
     @Test func aGatedSessionHasNoSeparatePairReview() {
@@ -1536,7 +2069,7 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         sessions.add(made)
         sessions.reviewRequested(made.id, note: "")
-        #expect(sessions.pendingPrompts[made.id]?.contains("no separate pair review") == true)
+        #expect(owedText(sessions, made.id)?.contains("no separate pair review") == true)
         #expect(sessions.sessions[made.id]?.pairing == nil)
     }
 
@@ -1589,7 +2122,11 @@ struct LocalReviewSessionTests {
         let finding = SessionTranscript.Finding(path: "a.swift", line: 3, comment: "Off by one", severity: "major")
         // Round 1 held on a major; the agent fixed it and pushed; round 2 was
         // running when Gannin quit.
-        made.localReview = LocalReviewRun(status: .running, round: 2, sha: "bbbbbbb2222", earlier: [LocalReview.Earlier(stepID: "r", finding: finding)], requestToken: "tok-2", stepRounds: ["r": 1])
+        var check = LocalReviewRun.RepositoryCheck()
+        check.round = 2
+        check.earlier = [LocalReview.Earlier(stepID: "r", finding: finding)]
+        check.stepRounds = ["r": 1]
+        made.localReview = LocalReviewRun(status: .running, round: 2, sha: "bbbbbbb2222", directory: worktree, requestToken: "tok-2", checks: [LocalReviewRun.key(for: worktree): check])
         first.add(made)
         first.flushSave()
 
@@ -1601,12 +2138,12 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         // The request is still in the file, and its round is the second.
         again.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
-        #expect(again.sessions[made.id]?.localReview?.round == 2)
         #expect(await wait(again, made.id) { $0?.status == .holding })
+        #expect(again.sessions[made.id]?.localReview?.round == 2)
         // Counted as the third, no reviewer could hold, and the commit would be let through.
         #expect(cleared(made.id) == nil)
-        #expect(again.pendingPrompts[made.id]?.contains("round 2, on bbbbbbb, holds the push") == true)
-        #expect(again.sessions[made.id]?.localReview?.stepRounds["r"] == 2)
+        #expect(owedText(again, made.id)?.contains("round 2, on bbbbbbb, holds the push") == true)
+        #expect(again.sessions[made.id]?.localReview?.check(for: worktree).stepRounds["r"] == 2)
     }
 
     @Test func aSingleRoundReviewerInterruptedByAQuitStillReviewsOnTheRerun() async throws {
@@ -1629,7 +2166,7 @@ struct LocalReviewSessionTests {
         #expect(calls.claudeCount == 1)
         // And the rerun is the round the interrupted one was, not the next.
         #expect(again.sessions[made.id]?.localReview?.round == 1)
-        #expect(again.pendingPrompts[made.id]?.contains("clear for aaaaaaa (round 1)") == true)
+        #expect(owedText(again, made.id)?.contains("clear for aaaaaaa (round 1)") == true)
     }
 
     @Test func aSessionOfAScheduledRunIsNotGated() {

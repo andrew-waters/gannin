@@ -118,15 +118,59 @@ struct LocalReviewTests {
         #expect(LocalReview.assess([major, failed], steps: other, round: 3, done: ["claude": 0, "r": 2]).isClear)
     }
 
-    @Test func aWorktreeThatCouldntBeCheckedOrASpecialistNotFoundKeepsARoundFromClearingOrCounting() {
+    @Test func aWorktreeThatCouldntBeCheckedKeepsARoundFromClearingOrCounting() {
         let steps = [reviewStep("r", rounds: 1)]
         let unchecked = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], unchecked: "git status failed")
         #expect(!unchecked.isClear && unchecked.charged["r"] == 0)
         #expect(LocalReview.message(round: 1, sha: "abcdef123456", verdict: unchecked).contains("couldn't check whether the worktree has changes"))
-        let missing = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], unresolved: ["Security"], reviewersSkipped: true)
-        #expect(!missing.isClear && missing.charged["r"] == 0)
-        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: missing)
-        #expect(message.contains("these specialists couldn't be found") && message.contains("- Security"))
+    }
+
+    @Test func aHeadThatIsNotTheRequestedCommitKeepsARoundFromClearingOrCounting() {
+        let steps = [reviewStep("r", rounds: 1)]
+        let moved = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], moved: "1234567890abcdef")
+        #expect(!moved.isClear && moved.charged["r"] == 0 && moved.moved == "1234567890abcdef")
+        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: moved)
+        #expect(message.contains("HEAD is 1234567, not abcdef1") && message.contains("Push again"))
+    }
+
+    // MARK: A commit nothing has looked at is never cleared
+
+    @Test func aStageWhoseEveryReviewerFailedAndRanNoCommandHoldsInsteadOfClearing() {
+        let steps = [reviewStep("r", rounds: 3)]
+        let failed = LocalReview.StepResult(stepID: "r", label: "Sec", kind: .reviewer, provider: "Claude Code", status: .failed, summary: "Claude Code isn't installed on this Mac.")
+        let verdict = LocalReview.assess([failed], steps: steps, round: 1, done: ["r": 0], reviewedBefore: false)
+        #expect(!verdict.isClear && verdict.unreviewed && !verdict.reviewed)
+        // It is counted a round, like any reviewer that failed.
+        #expect(verdict.charged["r"] == 1)
+        let message = LocalReview.message(round: 1, sha: "abcdef123456", verdict: verdict)
+        #expect(message.contains("Nothing has checked this commit") && message.contains("Push Anyway"))
+    }
+
+    @Test func runningOutOfRoundsDoesntClearACommitNoReviewerEverAnswered() {
+        let steps = [reviewStep("r", rounds: 3)]
+        let failed = LocalReview.StepResult(stepID: "r", label: "Sec", kind: .reviewer, provider: "Claude Code", status: .failed, summary: "No answer.")
+        // The last round it is owed, and then the rounds after it, when it sits out.
+        #expect(!LocalReview.assess([failed], steps: steps, round: 3, done: ["r": 2], reviewedBefore: false).isClear)
+        let sitting = LocalReview.sittingOut(steps[0], label: "Sec", provider: "Claude Code")
+        let later = LocalReview.assess([sitting], steps: steps, round: 4, done: ["r": 3], reviewedBefore: false)
+        #expect(!later.isClear && later.unreviewed && later.sitOut == ["Sec"])
+        // A reviewer that did answer once, though, is a review that happened.
+        let answered = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], reviewedBefore: false)
+        #expect(answered.isClear && answered.reviewed)
+        #expect(LocalReview.assess([sitting], steps: steps, round: 4, done: ["r": 3], reviewedBefore: answered.reviewed).isClear)
+    }
+
+    @Test func aCommandThatRanIsACheckSoACommandsOnlyStageClearsAsBefore() {
+        let steps = [AgentStep(id: "c", command: "make test")]
+        let verdict = LocalReview.assess([command("make test")], steps: steps, round: 1, reviewedBefore: false)
+        #expect(verdict.isClear && verdict.reviewed && !verdict.unreviewed)
+    }
+
+    @Test func aReviewerLeftUnrunBecauseTheRoundWasHeldDidntAnswer() {
+        let steps = [reviewStep("r", rounds: 3)]
+        // "Not run: the worktree has changes" is done, not failed, but it isn't a review.
+        let skipped = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], dirty: ["M a"], reviewersSkipped: true, reviewedBefore: false)
+        #expect(!skipped.reviewed && !skipped.isClear)
     }
 
     @Test func changesNotCommittedKeepARoundFromClearingOrCounting() {

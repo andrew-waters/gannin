@@ -594,22 +594,14 @@ extension SessionStore {
 
     /// A prompt waiting for claude to start, sent now it's ready.
     func sendPendingPrompt(_ id: UUID) {
-        let owed = sessions[id]?.localReview?.owedMessage
-        guard let prompt = Self.prompt(pendingPrompts.removeValue(forKey: id), owing: owed) else { return }
-        if owed != nil { update(id) { $0.localReview?.owedMessage = nil } }
+        // What the local review owes goes first, each piece taken by its id
+        // once it is sent (`LocalReviewRun.owed`), so other writers to
+        // `pendingPrompts` can neither duplicate it nor keep a stale piece.
+        let owed = sessions[id]?.localReview?.owed ?? []
+        guard let prompt = Self.prompt(pendingPrompts.removeValue(forKey: id), owing: owed.map(\.text)) else { return }
+        if !owed.isEmpty { update(id) { $0.localReview?.owed.removeAll { piece in owed.contains { $0.id == piece.id } } } }
         pendingPromptSent?(id, prompt)
         submit(prompt, to: id)
-    }
-
-    /// The prompt to send: `pending`, with what the local review `owed` the
-    /// agent put first unless `pending` already holds it. Other writers (pair
-    /// review findings, a review's prompt) replace `pendingPrompts[id]`
-    /// outright, so the owed message can be missing from it, and clearing it
-    /// as sent would lose it. Nil when there is nothing to send.
-    static func prompt(_ pending: String?, owing owed: String?) -> String? {
-        guard let owed, !owed.isEmpty else { return pending }
-        guard let pending, !pending.isEmpty else { return owed }
-        return pending.contains(owed) ? pending : owed + "\n\n" + pending
     }
 
     /// Logs something for the catch-up; already seen if you're looking at

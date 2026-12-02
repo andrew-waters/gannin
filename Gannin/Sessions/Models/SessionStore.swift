@@ -540,10 +540,16 @@ final class SessionStore {
     /// Told the text `sendPendingPrompt` is about to submit, which a test
     /// can't read from a terminal it hasn't got.
     @ObservationIgnored var pendingPromptSent: ((UUID, String) -> Void)?
-    /// Answers a request's repository at once instead of asking git off the
-    /// main actor (`SessionStore.repositoryTop`); set by tests that have no
-    /// repositories and read a request's effect straight after.
-    @ObservationIgnored var localReviewTopImmediately: ((String) -> SessionStore.RepositoryTop)?
+    /// Names the repository a request's directory is in (git, off the main
+    /// actor: `SessionStore.repositoryTop`); replaced in tests.
+    @ObservationIgnored var localReviewTop: @Sendable (String) async -> SessionStore.RepositoryTop = { await SessionStore.repositoryTop(of: $0) }
+    /// The harness as the user configured it (with its branch) for an org and
+    /// repo, nil if it isn't configured; set by the app. A harness read from a
+    /// branch other than the default has an index only under that branch.
+    @ObservationIgnored var harnessSetup: (String, String) -> HarnessConfig? = { _, _ in nil }
+    /// Told every session change as `update` makes it, once, with the session
+    /// as it is after; a test's way to see what changed together.
+    @ObservationIgnored var sessionChanged: ((UUID, CodeSession) -> Void)?
     /// How a round's scripts run; a test's own.
     @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
     /// Runs a script that stops what a round started (`LocalReviewRunner.cancelScripts`).
@@ -632,8 +638,9 @@ final class SessionStore {
         files = AsyncFileWriter(directory: directory, fileURL: { _ in directory.appending(path: "Sessions.json") })
         self.saveDelay = saveDelay
         self.defaults = defaults
-        // The tags of rounds that were running when Gannin last stopped.
-        var interruptedRounds: [String] = []
+        // The tags of rounds that were running when Gannin last stopped, or
+        // whose recovery was cut short by another stop, by session.
+        var interruptedRounds: [(id: UUID, tags: [String])] = []
         if let data = try? Data(contentsOf: directory.appending(path: "Sessions.json")),
            let saved = try? JSONDecoder().decode([CodeSession].self, from: data) {
             sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
@@ -644,9 +651,17 @@ final class SessionStore {
                 // message, so forgetting the token lets that request run again,
                 // as the round it never finished.
                 if session.localReview?.status == .running {
-                    if let tag = session.localReview?.roundTag { interruptedRounds.append(tag) }
                     session.localReview?.interrupt()
                     session.localReview?.requestToken = nil
+                }
+                // The scripts of a round that was running may still be. Its tag
+                // moves to `pendingRecovery`, where it stays until they have been
+                // stopped: a second crash before then must not lose it.
+                if var run = session.localReview, run.roundTag != nil || !run.pendingRecovery.isEmpty {
+                    run.pendingRecovery += run.roundTag.map { [$0] } ?? []
+                    run.roundTag = nil
+                    session.localReview = run
+                    interruptedRounds.append((session.id, run.pendingRecovery))
                 }
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
                     session.branch = Self.branchName(session.issue)
@@ -656,17 +671,21 @@ final class SessionStore {
         }
         for session in sessions.values { Self.noteFolder(of: session) }
         // What the local review owed an agent and hadn't sent (a round's
-        // message, or that its round was stopped) when Gannin last stopped.
-        for session in sessions.values {
-            if let owed = session.localReview?.owedMessage { pendingPrompts[session.id] = owed }
-        }
+        // message, or that its round was stopped) when Gannin last stopped
+        // stays in `LocalReviewRun.owed`; a ready claude is told it
+        // (`owesLocalReview`).
         // What those rounds' scripts started may still be running (Gannin
         // crashed or was killed, so nothing stopped them): stop it before a
-        // round runs the same commands again.
+        // round runs the same commands again, and only then forget the tags.
         if !interruptedRounds.isEmpty {
             localRecovery = Task { [interruptedRounds] in
                 let recover = self.localReviewRecover
-                for tag in interruptedRounds { await recover(LocalReviewRunner.recoveryScript(tagPrefix: tag)) }
+                for (id, tags) in interruptedRounds {
+                    for tag in tags {
+                        await recover(LocalReviewRunner.recoveryScript(tagPrefix: tag))
+                        self.update(id) { $0.localReview?.pendingRecovery.removeAll { $0 == tag } }
+                    }
+                }
             }
         }
         SandboxCredentials.removeStoredSubscriptionToken()
@@ -863,6 +882,7 @@ final class SessionStore {
         guard var session = sessions[id] else { return }
         change(&session)
         sessions[id] = session
+        sessionChanged?(id, session)
         save()
     }
 
@@ -1340,7 +1360,7 @@ final class SessionStore {
         case .needsYou:
             let asking = transcripts[id]?.question != nil
             flag(id, title: "Claude needs you", body: asking ? (transcripts[id]?.question?.items.first?.question ?? "") : "It's asking for permission to go on.", replies: true)
-        case .idle where pendingPrompts[id] != nil || pendingFeedback[id] != nil:
+        case .idle where pendingPrompts[id] != nil || pendingFeedback[id] != nil || owesLocalReview(id):
             sendPendingPrompt(id)
             sendPendingFeedback(id)
         case .idle where old == .working:

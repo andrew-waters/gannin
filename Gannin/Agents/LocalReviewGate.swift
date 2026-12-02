@@ -31,6 +31,17 @@ nonisolated enum LocalReviewGate {
     /// `onFailure: "block"` in the setting, the call is blocked.
     static let timeoutSeconds = 60
 
+    /// Whether this build has the panel with Push Anyway, the one way out of a
+    /// held push that no round will decide (a command that can't pass, a
+    /// reviewer that can't run). The hook holds every push until Gannin clears
+    /// it, so no session is gated while this is false (`CodeSession.wantsGate`).
+    static let hasPushAnywayPanel = false
+
+    /// What `CodeSession.wantsGate` reads: `hasPushAnywayPanel`, unless a test
+    /// scopes another value around the code it runs. A task-local, so tests
+    /// running side by side don't change each other's.
+    @TaskLocal static var pushAnywayAvailable = hasPushAnywayPanel
+
     /// A round the hook asked for.
     struct Request: Equatable, Sendable {
         /// New each time the hook holds a push, for Gannin to tell a request

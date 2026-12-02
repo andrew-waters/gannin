@@ -35,6 +35,10 @@ enum LocalReviewRunner {
         var command: TimeInterval = LocalReviewRunner.commandTimeout
         var reviewer: TimeInterval = ClaudeCodeProvider.reviewTimeout
         var grace: TimeInterval = ExtraReviewer.grace
+        /// How long the scripts that read the worktree's state (`prepareScript`,
+        /// `statusScript`) may take before the round gives up on them. A round
+        /// whose check timed out reads as unchecked, so nothing is cleared.
+        var check: TimeInterval = 60
     }
 
     /// Who a reviewer step is: its name in a message (never a personal
@@ -51,10 +55,12 @@ enum LocalReviewRunner {
         /// newer Gannin's). Such a step doesn't run.
         var unknownProvider: String? = nil
         /// The specialist the step names, when none by that name was found:
-        /// the team's harness may not be loaded yet, or the name has changed.
+        /// the name has changed or been removed, or the harness isn't loaded.
         /// Resolved as it is, the step would run without the specialist's
-        /// persona, and as a different provider if the specialist set one,
-        /// so a round with such a step doesn't run its reviewers.
+        /// persona, and as a different provider if the specialist set one, so
+        /// such a step doesn't run: it is a failed reviewer, counted a round
+        /// like any other, so a specialist that never turns up can't hold
+        /// every push for good.
         var missingSpecialist: String? = nil
     }
 
@@ -133,6 +139,13 @@ enum LocalReviewRunner {
     /// steps started (their cancel scripts run), so the round returns soon
     /// after and its steps read "Stopped.".
     ///
+    /// `sha` is the commit the hook asked about. The round judges the
+    /// worktree as it stands, so it is held, counting nothing, if HEAD isn't
+    /// `sha` when the round begins (then nothing is run at all) or when it
+    /// ends (`LocalReview.Verdict.moved`): the agent or the user committed,
+    /// amended or reset meanwhile, or a request left by an earlier launch
+    /// outlived its commit.
+    ///
     /// A worktree with changes that aren't committed when the round began (any
     /// changed file, or an untracked one git doesn't ignore, bar the files the
     /// tools write: `isToolFile`), or tracked files changed by the time it
@@ -140,23 +153,35 @@ enum LocalReviewRunner {
     /// commit asked about is what a push sends. A round that begins that way
     /// doesn't run its reviewers (they can take a long time, on a worktree
     /// that will hold the push whatever they say) and adds no
-    /// findings; its commands still run. So does a round with a step whose
-    /// specialist wasn't found (`Participant.missingSpecialist`), or whose
-    /// worktree couldn't be checked (`Verdict.unchecked`).
+    /// findings; its commands still run. So does a round whose worktree
+    /// couldn't be checked (`Verdict.unchecked`): `git status` failed, the
+    /// script printed no all-clear marker (it never ran, or its shell ended
+    /// early), or it ran past `Limits.check`.
+    ///
+    /// `reviewedBefore` is whether an earlier round of the check ran a command
+    /// or had a reviewer answer (`LocalReview.assess`).
     static func round(
-        worktree: URL, entries: [Entry], round: Int, done: [String: Int]? = nil, earlier: [LocalReview.Earlier], tagPrefix: String,
-        limits: Limits = Limits(), run: @escaping Runner = LocalReviewRunner.onThisMac
+        worktree: URL, sha: String, entries: [Entry], round: Int, done: [String: Int]? = nil, earlier: [LocalReview.Earlier], tagPrefix: String,
+        reviewedBefore: Bool = true, limits: Limits = Limits(), run: @escaping Runner = LocalReviewRunner.onThisMac
     ) async -> LocalReview.Verdict {
-        let prepared = await run(prepareScript(worktree: worktree, tagPrefix: tagPrefix))
-        let base = base(in: prepared.output)
+        let prepared = await ExtraReviewer.run(prepareScript(worktree: worktree, tagPrefix: tagPrefix), limit: limits.check, with: run)
+        let base = base(in: prepared?.output ?? "")
         let stop = stopFile(tagPrefix: tagPrefix)
-        let startChanges = changed(in: prepared.output)
-        let startUnchecked = unchecked(in: prepared.output)
-        let unresolved = entries.compactMap { $0.participant.missingSpecialist == nil ? nil : $0.participant.label }
-        let skipReason: String? = !startChanges.isEmpty ? "the worktree has changes that aren't committed"
-            : startUnchecked != nil ? "the worktree couldn't be checked"
-            : !unresolved.isEmpty ? "a specialist couldn't be found" : nil
+        let startChanges = changed(in: prepared?.output ?? "")
+        var startUnchecked = problem(in: prepared)
+        let startHead = head(in: prepared?.output ?? "")
+        if startUnchecked == nil, startHead == nil { startUnchecked = "HEAD couldn't be read" }
         func doneBefore(_ step: AgentStep) -> Int { done.map { $0[step.id] ?? 0 } ?? round - 1 }
+        if let startHead, !same(startHead, sha) {
+            _ = await run(#"rm -rf \#(roundFolder(tagPrefix: tagPrefix))"# + "\n")
+            return LocalReview.assess(
+                [], steps: entries.map(\.step), round: round, earlier: earlier,
+                done: done ?? Dictionary(uniqueKeysWithValues: entries.map { ($0.step.id, round - 1) }), moved: startHead, reviewersSkipped: true,
+                reviewedBefore: reviewedBefore
+            )
+        }
+        let skipReason: String? = !startChanges.isEmpty ? "the worktree has changes that aren't committed"
+            : startUnchecked != nil ? "the worktree couldn't be checked" : nil
         var results: [Int: LocalReview.StepResult] = [:]
         for stage in Set(entries.map(\.stage)).sorted() {
             let indices = entries.indices.filter { entries[$0].stage == stage }
@@ -184,19 +209,28 @@ enum LocalReviewRunner {
                 for await (index, result) in group { results[index] = result }
             }
         }
-        let finished = await run(statusScript(worktree: worktree))
+        let finished = await ExtraReviewer.run(statusScript(worktree: worktree), limit: limits.check, with: run)
         _ = await run(#"rm -rf \#(roundFolder(tagPrefix: tagPrefix))"# + "\n")
         var dirty = startChanges
         // At the end only tracked files count: a command that rewrote one means
         // the commit isn't what passed. An untracked file it wrote isn't
         // pushed, so this round can clear; the next round's start holds on it
         // until it is committed or excluded (the message says so).
-        for path in changed(in: finished.output) where !path.hasPrefix("??") && !dirty.contains(path) { dirty.append(path) }
+        for path in changed(in: finished?.output ?? "") where !path.hasPrefix("??") && !dirty.contains(path) { dirty.append(path) }
+        var endUnchecked = problem(in: finished)
+        let endHead = head(in: finished?.output ?? "")
+        if endUnchecked == nil, endHead == nil { endUnchecked = "HEAD couldn't be read" }
         return LocalReview.assess(
             entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round, earlier: earlier,
             done: done ?? Dictionary(uniqueKeysWithValues: entries.map { ($0.step.id, round - 1) }), dirty: Array(dirty.prefix(maxChanged)),
-            unchecked: startUnchecked ?? unchecked(in: finished.output), unresolved: unresolved, reviewersSkipped: skipReason != nil
+            unchecked: startUnchecked ?? endUnchecked, moved: endHead.flatMap { same($0, sha) ? nil : $0 }, reviewersSkipped: skipReason != nil,
+            reviewedBefore: reviewedBefore
         )
+    }
+
+    /// Whether two commit ids are the same, whatever the case.
+    private static func same(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespaces).lowercased() == b.trimmingCharacters(in: .whitespaces).lowercased()
     }
 
     /// Scripts that stop the runs `round` started, the commands and the
@@ -234,9 +268,10 @@ enum LocalReviewRunner {
     nonisolated static let baseMarker = "gannin-base: "
 
     /// A bash script that makes the round's folder (where a stop is marked,
-    /// `stopFile`) and prints, after `baseMarker`, what the change is
-    /// measured from: the default branch of `origin`, else `origin/main`,
-    /// else `origin/master`, whichever exists first.
+    /// `stopFile`), prints the commit HEAD is at and the worktree's changes
+    /// (`headLines`, `changedLines`) and then, after `baseMarker`, what the
+    /// change is measured from: the default branch of `origin`, else
+    /// `origin/main`, else `origin/master`, whichever exists first.
     static func prepareScript(worktree: URL, tagPrefix: String) -> String {
         [
             "r=\(roundFolder(tagPrefix: tagPrefix))",
@@ -244,6 +279,7 @@ enum LocalReviewRunner {
             #"rm -rf "$r""#,
             #"mkdir -m 700 "$r""#,
             "cd \(SessionScript.quoted(worktree.path)) || { printf '\\n%s%s\\n' \(SessionScript.quoted(uncheckedMarker)) \"the worktree isn't there\"; exit 0; }",
+            headLines,
             changedLines,
             "head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)",
             "for b in $head origin/main origin/master; do",
@@ -260,38 +296,70 @@ enum LocalReviewRunner {
     /// Marks the line that says the worktree's changes couldn't be read.
     nonisolated static let uncheckedMarker = "gannin-unchecked: "
 
+    /// Marks the line that says `git status` was read and its changes (none, or
+    /// those listed after `changedMarker`) are all of them. Only this line
+    /// says a worktree is clean: a script that printed nothing (it never ran,
+    /// or its shell ended early) must not read as one.
+    nonisolated static let statusMarker = "gannin-status: "
+
+    /// Marks the line that prints the commit HEAD was at when the script ran.
+    nonisolated static let headMarker = "gannin-head: "
+
     /// How many changes are kept, to say which they are.
     nonisolated static let maxChanged = 20
 
-    /// How many `git status` lines the script prints at most, so a worktree
-    /// with a great many untracked files can't flood the round. It is well
-    /// over `maxChanged` because the files the tools write are dropped after.
+    /// How many changes the script lists at most, once the files the tools
+    /// write are left out. More than that and the worktree reads as unchecked:
+    /// a cut-off list could leave out the file that matters.
     private static let maxStatusLines = 500
 
-    /// Shell lines that print the changes `git status` reports, each after
-    /// `changedMarker`, or `uncheckedMarker` and why if it can't tell: a
-    /// status that failed must not read as a clean worktree. Untracked files
-    /// are listed one by one (a folder holding only a file a tool wrote would
-    /// otherwise show as the folder), and a submodule's own uncommitted or
-    /// untracked content is left out (`--ignore-submodules=dirty`): it can't
-    /// be committed from here, so it would hold every push for good, while a
-    /// submodule at a new commit is still shown. `--no-optional-locks` keeps
-    /// it from taking the index lock while the agent runs git.
-    private static var changedLines: String {
+    /// Shell lines that print the commit HEAD is at after `headMarker`, or
+    /// `uncheckedMarker` if it can't be read.
+    private static var headLines: String {
         [
+            #"if h=$(git rev-parse --verify --quiet HEAD 2>/dev/null) && [ -n "$h" ]; then"#,
+            #"  printf '\n%s%s\n' \#(SessionScript.quoted(headMarker)) "$h""#,
+            "else",
+            #"  printf '\n%s%s\n' \#(SessionScript.quoted(uncheckedMarker)) "HEAD couldn't be read""#,
+            "fi",
+        ].joined(separator: "\n")
+    }
+
+    /// Shell lines that print the changes `git status` reports, each after
+    /// `changedMarker`, and then `statusMarker`, or `uncheckedMarker` and why
+    /// if it can't tell: a status that failed must not read as a clean
+    /// worktree. Untracked files are listed one by one (a folder holding only
+    /// a file a tool wrote would otherwise show as the folder), and a
+    /// submodule's own uncommitted or untracked content is left out
+    /// (`--ignore-submodules=dirty`): it can't be committed from here, so it
+    /// would hold every push for good, while a submodule at a new commit is
+    /// still shown. `--no-optional-locks` keeps it from taking the index lock
+    /// while the agent runs git. The untracked files the tools write
+    /// (`isToolFile`) are dropped before the list is counted, so a great many
+    /// `.DS_Store` files can't push a real change past the limit.
+    private static var changedLines: String {
+        let tools = #"^\?\? "?(.*/)?(\.DS_Store|\.claude/settings\.local\.json)"?$"#
+        return [
             #"if out=$(git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=dirty 2>/dev/null); then"#,
-            #"  printf '%s\n' "$out" | head -n \#(maxStatusLines) | while IFS= read -r l; do [ -n "$l" ] && printf '\n%s%s\n' \#(SessionScript.quoted(changedMarker)) "$l"; done"#,
+            #"  out=$(printf '%s\n' "$out" | grep -v -E '\#(tools)')"#,
+            #"  n=$(printf '%s\n' "$out" | grep -c .)"#,
+            #"  if [ "$n" -gt \#(maxStatusLines) ]; then"#,
+            #"    printf '\n%s%s\n' \#(SessionScript.quoted(uncheckedMarker)) "more than \#(maxStatusLines) files have changes""#,
+            "  else",
+            #"    printf '%s\n' "$out" | while IFS= read -r l; do [ -n "$l" ] && printf '\n%s%s\n' \#(SessionScript.quoted(changedMarker)) "$l"; done"#,
+            #"    printf '\n%s%s\n' \#(SessionScript.quoted(statusMarker)) ok"#,
+            "  fi",
             "else",
             #"  printf '\n%s%s\n' \#(SessionScript.quoted(uncheckedMarker)) "git status failed""#,
             "fi",
         ].joined(separator: "\n")
     }
 
-    /// A bash script that prints the worktree's uncommitted changes as
-    /// `prepareScript` does, once the round's steps are over: the steps
-    /// could have changed it.
+    /// A bash script that prints the commit HEAD is at and the worktree's
+    /// uncommitted changes as `prepareScript` does, once the round's steps are
+    /// over: the steps could have changed them.
     static func statusScript(worktree: URL) -> String {
-        "cd \(SessionScript.quoted(worktree.path)) 2>/dev/null || { printf '\\n%s%s\\n' \(SessionScript.quoted(uncheckedMarker)) \"the worktree isn't there\"; exit 0; }\n" + changedLines + "\n"
+        "cd \(SessionScript.quoted(worktree.path)) 2>/dev/null || { printf '\\n%s%s\\n' \(SessionScript.quoted(uncheckedMarker)) \"the worktree isn't there\"; exit 0; }\n" + headLines + "\n" + changedLines + "\n"
     }
 
     /// Whether a change as `git status --porcelain` writes it is a file the
@@ -325,6 +393,26 @@ enum LocalReviewRunner {
             .map { $0.dropFirst(uncheckedMarker.count).trimmingCharacters(in: .whitespaces) }
     }
 
+    /// Why a run of `prepareScript` or `statusScript` didn't read the worktree,
+    /// nil when it did (it printed `statusMarker`): the script's own reason,
+    /// that it timed out (`result` is nil), or that it printed no all-clear
+    /// (the runner couldn't start it, or its shell ended early).
+    static func problem(in result: ExtraReviewer.Result?) -> String? {
+        guard let result else { return "git didn't answer in time" }
+        if let why = unchecked(in: result.output) { return why }
+        if result.output.split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix(statusMarker + "ok") }) { return nil }
+        let error = result.error.trimmingCharacters(in: .whitespacesAndNewlines)
+        return error.isEmpty ? "the check printed nothing" : error
+    }
+
+    /// The commit HEAD was at, in what `prepareScript` or `statusScript`
+    /// printed (its last `headMarker` line), nil if it printed none.
+    static func head(in output: String) -> String? {
+        output.split(whereSeparator: \.isNewline).last { $0.hasPrefix(headMarker) }
+            .map { $0.dropFirst(headMarker.count).trimmingCharacters(in: .whitespaces) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     /// The base branch in what `prepareScript` printed: its last
     /// `baseMarker` line, else `origin/main`.
     static func base(in output: String) -> String {
@@ -353,6 +441,9 @@ enum LocalReviewRunner {
         }
         if let name = participant.unknownProvider {
             return failed(step, participant, "\(name) isn't a provider this Gannin knows, so it didn't run.")
+        }
+        if let name = participant.missingSpecialist {
+            return failed(step, participant, "No specialist named \(name) was found in the team's harness (it may have been renamed or removed, or the harness isn't loaded), so this reviewer didn't run.")
         }
         guard LocalReview.isOwed(step, done: done) else {
             return LocalReview.sittingOut(step, label: participant.label, provider: participant.provider.title)
