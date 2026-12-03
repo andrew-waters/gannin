@@ -248,7 +248,7 @@ pub struct WorkPanel {
     /// waiting for claude's turn to end.
     flow: Option<crate::workflows::Workflow>,
     round_running: bool,
-    handled_request: Option<std::time::SystemTime>,
+    handled_request: Option<String>,
     pending_message: Option<String>,
     pane: Pane,
     /// The workflow stage whose detail shows.
@@ -501,10 +501,14 @@ impl WorkPanel {
     fn step_workflow(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
         let Some(flow) = self.flow.clone() else { return };
         if !self.round_running {
-            if let Some((worktree, sha, at)) = crate::work_flow::pending_request(dir) {
-                if self.handled_request != Some(at) {
-                    self.handled_request = Some(at);
-                    self.start_round(dir.to_path_buf(), worktree, sha, flow.clone(), cx);
+            // Told apart by the request's token, not the file's time: the
+            // copy mirrored from a server is rewritten only when its bytes
+            // change, so a second request for the same commit keeps the
+            // time the first one had.
+            if let Some(request) = crate::work_flow::pending_request(dir) {
+                if self.handled_request.as_deref() != Some(request.token.as_str()) {
+                    self.handled_request = Some(request.token);
+                    self.start_round(dir.to_path_buf(), request.worktree, request.sha, flow.clone(), cx);
                 }
             }
         }

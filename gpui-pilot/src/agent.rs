@@ -976,8 +976,10 @@ def main():
                 if not (sha and sha in cleared):
                     req_tmp = os.path.join(gate_dir, "request.tmp")
                     req_file = os.path.join(gate_dir, "request")
+                    # A token, the worktree and the commit, as
+                    # work_flow::pending_request reads them.
                     with open(req_tmp, "w", encoding="utf-8") as f:
-                        f.write(f"{{cwd}}\n{{sha}}\n")
+                        f.write(f"{{int(time.time())}}-{{os.getpid()}}\n{{cwd}}\n{{sha}}\n")
                     os.replace(req_tmp, req_file)
                     short = sha[:7] if sha else "HEAD"
                     reason = f"Gannin checks each commit on this Mac before it is pushed or a pull request opened, and has started on {{short}}. Its findings will be sent to you here: wait for them without pushing, deal with them, then push again."

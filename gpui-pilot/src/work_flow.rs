@@ -7,7 +7,8 @@
 //! - **Local review**: a PreToolUse hook holds `git push`, `gh pr create`
 //!   and `gh pr ready` until the gate is clear for the commit being pushed
 //!   (`gate/clear` lists cleared commits). A held push asks for a round
-//!   (`gate/request`: the worktree and commit); the app runs the local
+//!   (`gate/request`: a token new each time, the worktree and the commit,
+//!   read by `pending_request`); the app runs the local
 //!   steps on it (reviewers headless and read only, commands in the
 //!   worktree), and sends what they found to the session. Clear when no
 //!   blocker or major is open and every command passes, or once a
@@ -542,8 +543,11 @@ fi
 # Only a push that cannot be placed gets here with a cleared commit: it
 # stays held, and a round on that commit again would find nothing new.
 if ! { [ -n "$sha" ] && grep -qx "$sha" "$gate/clear" 2>/dev/null; }; then
+  # A token new each time, so the app can tell a new request from one it
+  # has taken up, even one for the same commit.
+  token=$(date +%s)-$$
   tmp="$gate/request.$$"
-  if ! { mkdir -p "$gate" && printf '%s\n%s\n' "$wt" "$sha" > "$tmp" && mv -f "$tmp" "$gate/request"; }; then
+  if ! { mkdir -p "$gate" && printf '%s\n%s\n%s\n' "$token" "$wt" "$sha" > "$tmp" && mv -f "$tmp" "$gate/request"; }; then
     echo "Gannin couldn't ask for its local review (it can't write to $gate), so this is held: tell the person running this session." >&2
     exit 2
   fi
@@ -561,13 +565,30 @@ pub fn gate_dir(session_dir: &Path) -> PathBuf {
     session_dir.join("gate")
 }
 
-/// A round asked for: the worktree and the commit, if one's waiting.
-pub fn pending_request(session_dir: &Path) -> Option<(PathBuf, String, std::time::SystemTime)> {
+/// A round the gate hook asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateRequest {
+    /// New each time the hook writes a request, so one for a commit already
+    /// reviewed is told from the request taken up before it.
+    pub token: String,
+    pub worktree: PathBuf,
+    pub sha: String,
+}
+
+/// The round waiting in `gate/request`, if there is one: its first three
+/// lines are the token, the worktree and the commit. A file of two lines,
+/// the worktree and the commit, as a hook from before the token writes it,
+/// has its modification time for a token.
+pub fn pending_request(session_dir: &Path) -> Option<GateRequest> {
     let path = gate_dir(session_dir).join("request");
     let text = std::fs::read_to_string(&path).ok()?;
-    let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    let mut lines = text.lines();
-    Some((PathBuf::from(lines.next()?), lines.next().unwrap_or("").to_string(), at))
+    let lines: Vec<&str> = text.lines().collect();
+    let (token, worktree, sha) = match lines.as_slice() {
+        [token, worktree, sha, ..] => (token.trim().to_string(), *worktree, sha.trim()),
+        [worktree, sha] => (format!("{:?}", std::fs::metadata(&path).and_then(|m| m.modified()).ok()?), *worktree, sha.trim()),
+        _ => return None,
+    };
+    (!token.is_empty() && !worktree.is_empty()).then(|| GateRequest { token, worktree: PathBuf::from(worktree), sha: sha.to_string() })
 }
 
 /// Lets a commit through the gate (a clear round, or Push Anyway): here,
@@ -906,7 +927,7 @@ mod tests {
                     assert!(name == "request" || name == "clear", "{command}: left {name} behind");
                 }
             }
-            (held, pending_request(&self.session).map(|(worktree, sha, _)| (worktree, sha)))
+            (held, pending_request(&self.session).map(|r| (r.worktree, r.sha)))
         }
     }
 
@@ -914,6 +935,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.home);
         }
+    }
+
+    #[test]
+    fn pending_request_reads_a_token_and_the_older_two_lines() {
+        let dir = std::env::temp_dir().join(format!("gannin-gate-test-request-{}", std::process::id()));
+        std::fs::create_dir_all(gate_dir(&dir)).unwrap();
+        let file = gate_dir(&dir).join("request");
+        std::fs::write(&file, "123-4\n/work/tree\nabc123\n").unwrap();
+        assert_eq!(pending_request(&dir), Some(GateRequest { token: "123-4".into(), worktree: "/work/tree".into(), sha: "abc123".into() }));
+        std::fs::write(&file, "/work/tree\nabc123\n").unwrap();
+        let old = pending_request(&dir).unwrap();
+        assert_eq!((old.worktree, old.sha), (PathBuf::from("/work/tree"), "abc123".to_string()));
+        assert!(!old.token.is_empty());
+        std::fs::write(&file, "/work/tree\n").unwrap();
+        assert_eq!(pending_request(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
