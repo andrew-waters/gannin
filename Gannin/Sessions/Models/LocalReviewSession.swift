@@ -270,10 +270,15 @@ extension CodeSession {
 
     /// Whether any of them is a reviewer that can run, rather than a command:
     /// only a reviewer takes the place of the pair review's second agent. A step
-    /// naming a provider this build doesn't know fails every round and no agent
-    /// reviews, so it doesn't count. A specialist's own provider isn't known
-    /// here (the harness isn't), so only the step's is read.
-    var localReviewHasReviewer: Bool { localReviewSteps.contains { !$0.isCommand && $0.namesRunnableProvider } }
+    /// on a provider this build doesn't know fails every round and no agent
+    /// reviews, so it doesn't count. Read from what was decided with the
+    /// harness's specialists when the session started
+    /// (`SessionWorkflow.localHasReviewer`), as the specialist's provider is
+    /// the step's when it names none. A session saved before that was kept
+    /// reads the steps' own providers.
+    var localReviewHasReviewer: Bool {
+        workflow?.localHasReviewer ?? localReviewSteps.contains { !$0.isCommand && $0.namesRunnableProvider }
+    }
 
     /// Whether the session should have its pushes wait for its workflow's local
     /// review: an issue's own session (not a quick change or a scheduled run,
@@ -403,6 +408,7 @@ extension SessionStore {
             localReviewRequestResolved(id, request, top: resolved.0, cleared: resolved.1, placeholder: placeholder)
         }
         localRounds[id] = LocalRoundInProgress(task: task, entries: [], tag: placeholder, sha: request.sha, resolving: true)
+        localResolving.insert(id)
     }
 
     /// Handles the requests that waited for a round that is over, one at a
@@ -480,6 +486,7 @@ extension SessionStore {
     private func localReviewRequestResolved(_ id: UUID, _ request: LocalReviewGate.Request, top: RepositoryTop, cleared: Set<String>, placeholder: String) {
         guard localRounds[id]?.tag == placeholder else { return }
         localRounds[id] = nil
+        localResolving.remove(id)
         guard let session = sessions[id], gatesPushes(session) else { return }
         let directory = Self.directory(for: id)
         // Already let through (Push Anyway came first, or a round's clear was
@@ -746,6 +753,21 @@ extension SessionStore {
         Task.detached { removeRequestsNow(in: directory, tokens: tokens) }
     }
 
+    /// Removes the requests for `sha`, whatever their tokens, without waiting
+    /// for it. Other commits' requests stay: each is another push.
+    nonisolated static func removeRequests(inBackground directory: URL, forCommit sha: String) {
+        Task.detached {
+            let manager = FileManager.default
+            let folder = directory.appending(path: LocalReviewGate.requestsFolder, directoryHint: .isDirectory)
+            let names = ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }
+            for name in names {
+                let file = folder.appending(path: name)
+                guard let text = try? String(contentsOf: file, encoding: .utf8), LocalReviewGate.request(from: text)?.sha == sha else { continue }
+                try? manager.removeItem(at: file)
+            }
+        }
+    }
+
     /// The synchronous part.
     nonisolated static func removeRequestsNow(in directory: URL, tokens: Set<String>? = nil) {
         let manager = FileManager.default
@@ -780,7 +802,7 @@ extension SessionStore {
         guard let session = sessions[id], gatesPushes(session), let held = session.localReview, held.status != .clear, let sha = held.sha,
               shown == sha, localRecording[id] != sha, !(localOverriding[id]?.contains(sha) ?? false) else { return false }
         localOverriding[id, default: []].insert(sha)
-        let stoppedARound = cancelLocalReview(id, notify: false) != nil
+        let stoppedARound = cancelLocalReview(id, notify: false, onlyFor: sha) != nil
         let record = localReviewRecord
         Task {
             let problem = await record(sha, Self.directory(for: id))
@@ -796,11 +818,11 @@ extension SessionStore {
             }
             // A request for this commit still in the file (a quit left it to
             // run again) is moot now.
-            Self.removeRequestFile(inBackground: Self.directory(for: id))
+            Self.removeRequests(inBackground: Self.directory(for: id), forCommit: sha)
             // The agent may have pushed this commit again while it wrote, and
             // a round have started on it: the commit is let through now, so
             // that round has nothing left to decide.
-            cancelLocalReview(id, notify: false)
+            cancelLocalReview(id, notify: false, onlyFor: sha)
             guard var run = sessions[id]?.localReview else { return }
             run.status = .clear
             run.overridden = true
@@ -861,16 +883,35 @@ extension SessionStore {
     /// through, and its message says so, where a stop would send a
     /// contradictory one first. Returns the commit the round was for, nil if
     /// none was stopped.
+    ///
+    /// With `commit`, only a round for that commit is stopped (Push Anyway for
+    /// it): another commit's round is another push, and the requests queued
+    /// for other commits stay queued and are handled once this round is gone.
+    /// Those for `commit` itself are answered by the caller's message.
     @discardableResult
-    func cancelLocalReview(_ id: UUID, notify: Bool = true) -> String? {
+    func cancelLocalReview(_ id: UUID, notify: Bool = true, onlyFor commit: String? = nil) -> String? {
         guard localRecording[id] == nil else { return nil }
+        if let commit, localRounds[id]?.sha != commit { return nil }
         guard let round = localRounds.removeValue(forKey: id) else { return nil }
+        localResolving.remove(id)
         round.task.cancel()
+        defer { if commit != nil { localReviewNext(id) } }
         // Requests waiting behind the round are told by the stop's message, as
         // the round's own request is, and their files go with it.
-        localQueued[id] = nil
+        if let commit {
+            localQueued[id]?.removeAll { $0.sha == commit }
+        } else {
+            localQueued[id] = nil
+        }
+        func removeFiles() {
+            if let commit {
+                Self.removeRequests(inBackground: Self.directory(for: id), forCommit: commit)
+            } else {
+                Self.removeRequests(inBackground: Self.directory(for: id))
+            }
+        }
         if round.resolving {
-            Self.removeRequests(inBackground: Self.directory(for: id))
+            removeFiles()
             if notify, let sha = round.sha { queueLocalReview("Gannin stopped its local review of \(sha.prefix(7)). Push again to have it checked.", for: id) }
             sendOwed(to: id)
             return round.sha
@@ -881,7 +922,7 @@ extension SessionStore {
         var sha: String?
         if var run = sessions[id]?.localReview, run.status == .running {
             sha = run.sha
-            Self.removeRequests(inBackground: Self.directory(for: id))
+            removeFiles()
             run.interrupt()
             // What it started has been told to stop (above).
             run.roundTag = nil

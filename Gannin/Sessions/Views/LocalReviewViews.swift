@@ -90,18 +90,41 @@ struct LocalReviewSection: View {
         }
         // A dialog for a push that has been let through, replaced or whose row
         // is gone would otherwise come back naming the old one.
-        .onChange(of: run?.elsewhere) { _, _ in confirming = nil }
-        .onChange(of: run?.sha) { _, _ in confirming = nil }
+        .onChange(of: run?.elsewhere) { _, _ in confirming = nil; notice = nil }
+        .onChange(of: run?.sha) { _, _ in confirming = nil; notice = nil }
         .onChange(of: run?.status) { _, status in
+            notice = nil
             if status == .clear { confirming = nil }
+        }
+        // Nothing holds the session's pushes any more (it was restarted without
+        // the hook): a dialog left open would let through a push nothing holds.
+        .onChange(of: session.localReviewPane) { _, pane in
+            if pane != .gated { confirming = nil; notice = nil }
         }
     }
 
     private func statusLine(_ run: LocalReviewRun?) -> String {
         switch session.localReviewPane {
-        case .gated, .hidden: run?.summary ?? "Waiting for the session to push"
-        case .notGated: session.gateInstalled == nil ? "Gated once Claude has started" : "Not gated until Claude is restarted"
+        case .gated, .hidden:
+            if letting { return "Letting it through…" }
+            if looking { return "Looking up which repository the push is in…" }
+            return run?.summary ?? "Waiting for the session to push"
+        case .notGated: return session.gateInstalled == nil ? "Gated once Claude has started" : "Not gated until Claude is restarted"
         }
+    }
+
+    /// A Push Anyway is writing the commit to `gate-clear` and telling the session.
+    private var letting: Bool { sessions.localOverriding[session.id]?.isEmpty == false }
+
+    /// A request's repository is being looked up, before any round runs.
+    private var looking: Bool { sessions.localResolving.contains(session.id) }
+
+    /// Whether the session's own rules would refuse the held push, so letting
+    /// it through would not send it: with Push only to the session's branch on,
+    /// a push from the harness (where a plan is pushed) is blocked.
+    private func refusedByRules(_ held: LocalReviewRun.ElsewherePush) -> Bool {
+        guard SessionRules.current.pushOnlyToBranch, let harness = session.harnessPath else { return false }
+        return SessionStore.isWithin(held.directory, SessionStore.expanded(harness))
     }
 
     @ViewBuilder
@@ -121,23 +144,34 @@ struct LocalReviewSection: View {
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.orange)
             }
-            HStack {
-                Spacer()
-                Button("Push Anyway") { notice = nil; confirming = .elsewhere(elsewhere) }
-                    .help("Let the commit that directory is at through without a review")
+            if refusedByRules(elsewhere) {
+                // Letting it through would change nothing: the session's own rule blocks the push.
+                Text("The session rule Push only to the session's branch refuses a push from there, so Push Anyway wouldn't send it.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Spacer()
+                    Button("Push \(elsewhere.sha.prefix(7)) from \(URL(filePath: elsewhere.directory).lastPathComponent) Anyway") { notice = nil; confirming = .elsewhere(elsewhere) }
+                        .help("Let the commit that directory is at through without a review")
+                        .disabled(letting)
+                }
             }
         }
         // A row with no button would be an empty one.
-        if run?.status == .running || (run?.sha != nil && run?.status != .clear) {
+        let running = run?.status == .running
+        let held = run?.sha != nil && run?.status != .clear
+        if running || looking || held {
             HStack {
                 Spacer()
-                if run?.status == .running {
+                // Stop reaches a request whose repository is still being looked up too.
+                if running || looking {
                     Button("Stop") { sessions.stopLocalReview(session.id) }
                         .help("Stop the round and tell the session. The next push is checked again.")
                 }
-                if let sha = run?.sha, run?.status != .clear {
-                    Button("Push Anyway") { notice = nil; confirming = .commit(sha) }
+                if let sha = run?.sha, held {
+                    Button("Push \(sha.prefix(7)) Anyway") { notice = nil; confirming = .commit(sha) }
                         .help("Let the held commit through without waiting for the review")
+                        .disabled(letting)
                 }
             }
         }

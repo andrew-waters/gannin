@@ -551,9 +551,7 @@ enum SessionBrief {
         }
         // A step on a provider Gannin doesn't know (by the step's own name, or
         // its specialist's when the harness is at hand) fails every round.
-        func runs(_ step: AgentStep) -> Bool {
-            step.namesRunnableProvider && LocalReviewRunner.participant(for: step, specialists: specialists).unknownProvider == nil
-        }
+        func runs(_ step: AgentStep) -> Bool { LocalReviewRunner.canRun(step, specialists: specialists) }
         let reviewers = reviewing.filter(runs).map { "- " + name($0, article: "A") }
         let cannotRun = reviewing.filter { !runs($0) }.map { "- " + name($0, article: "A") }
         // What holds the push: a failing command, and a reviewer's blockers and
