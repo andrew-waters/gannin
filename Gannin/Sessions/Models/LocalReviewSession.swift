@@ -42,6 +42,10 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
         /// Whether a command has run or a reviewer has answered in this check
         /// (`LocalReview.Verdict.reviewed`). Without it no round clears.
         var reviewed = false
+        /// The commit `reviewed` is about: a round on another commit starts
+        /// it over, so what an earlier commit's round looked at doesn't let a
+        /// later one clear that nothing has looked at.
+        var reviewedSha: String?
         /// A commit of this check was let through, by the review or by Push
         /// Anyway: the next round starts a new check.
         var finished = false
@@ -58,11 +62,12 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
                 .compactMapValues(\.value) ?? [:]
             stepRounds = (try? container.decodeIfPresent([String: Int].self, forKey: .stepRounds)) ?? [:]
             reviewed = (try? container.decodeIfPresent(Bool.self, forKey: .reviewed)) ?? false
+            reviewedSha = (try? container.decodeIfPresent(String.self, forKey: .reviewedSha)) ?? nil
             finished = (try? container.decodeIfPresent(Bool.self, forKey: .finished)) ?? false
         }
 
         private enum CodingKeys: String, CodingKey {
-            case round, earlier, participants, stepRounds, reviewed, finished
+            case round, earlier, participants, stepRounds, reviewed, reviewedSha, finished
         }
     }
 
@@ -73,6 +78,11 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
     struct Owed: Codable, Hashable, Sendable, Identifiable {
         var id = UUID()
         var text: String
+        /// The token of the request this piece answers, nil for one that
+        /// answers none (a Push Anyway's note). A piece leaves `owed` by being
+        /// sent, or when the round that owns it is stopped or ends in another
+        /// way: never because another request's round started.
+        var owner: String?
     }
 
     var status: Status = .idle
@@ -86,7 +96,7 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
     var results: [LocalReview.StepResult] = []
     /// The last commit was let through by Push Anyway, not by the review.
     var overridden = false
-    /// The token of the `gate-request` the round in hand was started for, so
+    /// The token of the `gate-requests` file the round in hand was started for, so
     /// the same request read again isn't run twice. Cleared when a relaunch
     /// finds the round still running, so the request still on disk runs again.
     var requestToken: String?
@@ -94,8 +104,8 @@ nonisolated struct LocalReviewRun: Codable, Hashable, Sendable {
     /// was waiting for a round's message, or told its round was stopped, and
     /// claude was busy, not running, or the app quit first. Kept here, not
     /// only in memory, so none of that is lost; each piece is removed once it
-    /// is sent, and a new round takes back what is owed, since its message
-    /// replaces it.
+    /// is sent or taken back by its owner's stop (`Owed.owner`), and never by
+    /// another request's round starting: what is owed may answer another push.
     var owed: [Owed] = []
     /// The tag the round in hand runs under, which names its folders in the
     /// temporary folder. Kept so a round whose scripts outlived a crash can
@@ -280,32 +290,39 @@ extension SessionStore {
         gatesPushes(session) && session.localReviewHasReviewer
     }
 
-    /// The hook's `gate-request` file, read with the others: a round on the
-    /// commit it names, unless that request was already taken or a round is
-    /// running. Whether it is taken is decided here, at once, and its token
-    /// remembered: the agent was told to wait for a running round's message,
-    /// so a request seen meanwhile is dropped for good, and one resolved
-    /// after that round ended mustn't start another. The file is rewritten by
-    /// each push and read again on every hook-file change, so one left
-    /// unnoticed would start a round on a commit the agent has since moved
-    /// on from.
+    /// One file of the hook's `gate-requests` folder, read with the other hook
+    /// files. Every request is answered once, by its own round, a message that
+    /// it was held elsewhere, or the message of the round it was queued behind
+    /// (`localReviewNext`). Its token is remembered at once, so the file read
+    /// again (it is read on every hook-file change) isn't handled twice.
     ///
-    /// The request's repository is then looked up off the main actor
-    /// (`localReviewTop`, `repositoryTop`), with a round registered meanwhile
-    /// so a stop can reach it. A request is judged on its repository's top
-    /// level, which is where the round runs: a push from a subdirectory is the
-    /// repository's push, and a folder that isn't a repository is a push held
-    /// for Push Anyway, since nothing says what it would clear. A repository
-    /// that isn't the session's worktree or inside it isn't run: the round
-    /// would review and clear another repository's commit. That holds while a
-    /// round runs too, and the push is recorded and answered like any other
-    /// from elsewhere. A request for a commit already in `gate-clear` is
-    /// stale (Push Anyway came first) and is dropped.
+    /// A request read while a round runs, or while another's repository is
+    /// being looked up, waits its turn: the agent was told a round started for
+    /// it, whatever else is running, so dropping it would leave the agent
+    /// waiting for a message nothing sends. State is kept by repository, but
+    /// the rounds run one at a time per session, so the panel shows one.
     func localReviewRequestRead(_ text: String, for id: UUID) {
         guard let session = sessions[id], gatesPushes(session), let request = LocalReviewGate.request(from: text),
-              session.localReview?.requestToken != request.token, !(localDroppedTokens[id]?.contains(request.token) ?? false) else { return }
-        localDroppedTokens[id, default: []].insert(request.token)
-        let roundWasRunning = localRounds[id] != nil
+              session.localReview?.requestToken != request.token, !(localSeenTokens[id]?.contains(request.token) ?? false) else { return }
+        localSeenTokens[id, default: []].insert(request.token)
+        if localRounds[id] != nil {
+            localQueued[id, default: []].append(request)
+            return
+        }
+        resolveLocalRequest(id, request)
+    }
+
+    /// Looks up the request's repository off the main actor (`localReviewTop`,
+    /// `repositoryTop`), with a round registered meanwhile so a stop can reach
+    /// it and no other request starts beside it. A request is judged on its
+    /// repository's top level, which is where the round runs: a push from a
+    /// subdirectory is the repository's push, and a folder that isn't a
+    /// repository is a push held for Push Anyway, since nothing says what it
+    /// would clear. A repository that isn't the session's worktree or inside it
+    /// isn't run: the round would review and clear another repository's commit.
+    /// A request for a commit already in `gate-clear` is told so (Push Anyway,
+    /// or a round whose save was lost, came first).
+    private func resolveLocalRequest(_ id: UUID, _ request: LocalReviewGate.Request) {
         let placeholder = UUID().uuidString
         let lookup = localReviewTop
         let directory = Self.directory(for: id)
@@ -314,10 +331,25 @@ extension SessionStore {
             async let top = lookup(request.worktree)
             async let cleared = Self.clearedCommits(in: directory)
             let resolved = (await top, await cleared)
-            localReviewRequestResolved(id, request, top: resolved.0, cleared: resolved.1, placeholder: roundWasRunning ? nil : placeholder)
+            localReviewRequestResolved(id, request, top: resolved.0, cleared: resolved.1, placeholder: placeholder)
         }
-        if !roundWasRunning {
-            localRounds[id] = LocalRoundInProgress(task: task, entries: [], tag: placeholder, sha: request.sha, resolving: true)
+        localRounds[id] = LocalRoundInProgress(task: task, entries: [], tag: placeholder, sha: request.sha, resolving: true)
+    }
+
+    /// Handles the requests that waited for a round that is over, one at a
+    /// time, in order. One for the commit of the repository that round just
+    /// decided (`finished`) is answered by its message, so it is dropped (its
+    /// file removed); any other starts its own round, or is answered at once if
+    /// it is held elsewhere, and the rest wait for that.
+    private func localReviewNext(_ id: UUID, finished: (key: String, sha: String)? = nil) {
+        while localRounds[id] == nil, var queue = localQueued[id], !queue.isEmpty {
+            let request = queue.removeFirst()
+            localQueued[id] = queue
+            if let finished, finished.sha == request.sha, finished.key == LocalReviewRun.key(for: request.worktree) {
+                Self.removeRequests(inBackground: Self.directory(for: id), tokens: [request.token])
+                continue
+            }
+            resolveLocalRequest(id, request)
         }
     }
 
@@ -372,46 +404,51 @@ extension SessionStore {
         }.value
     }
 
-    /// Decides a request once its repository is known: a round on it, nothing
-    /// if one was running when it was read (the agent was told to wait for its
-    /// message), or a push held from elsewhere. `placeholder` is the tag the
-    /// request registered itself under, nil if it was read during a round;
-    /// the round is gone if a stop took it meanwhile.
-    private func localReviewRequestResolved(_ id: UUID, _ request: LocalReviewGate.Request, top: RepositoryTop, cleared: Set<String>, placeholder: String?) {
-        if let placeholder {
-            guard localRounds[id]?.tag == placeholder else { return }
-            localRounds[id] = nil
-        }
+    /// Decides a request once its repository is known: a round on it, a note
+    /// that its commit is already clear, or a push held from elsewhere.
+    /// `placeholder` is the tag the request registered itself under; the
+    /// request is gone if a stop took it meanwhile.
+    private func localReviewRequestResolved(_ id: UUID, _ request: LocalReviewGate.Request, top: RepositoryTop, cleared: Set<String>, placeholder: String) {
+        guard localRounds[id]?.tag == placeholder else { return }
+        localRounds[id] = nil
         guard let session = sessions[id], gatesPushes(session) else { return }
-        // Written by a push that Push Anyway has since let through.
-        guard !cleared.contains(request.sha) else { return }
+        let directory = Self.directory(for: id)
+        // Already let through (Push Anyway came first, or a round's clear was
+        // written but its save was lost in a crash): the agent is waiting for a
+        // message about this push, so it is told.
+        guard !cleared.contains(request.sha) else {
+            Self.removeRequests(inBackground: directory, tokens: [request.token])
+            queueLocalReview("Gannin's local review has already cleared \(request.sha.prefix(7)): push when you're ready.", for: id, owner: request.token)
+            sendOwed(to: id)
+            localReviewNext(id)
+            return
+        }
         let path = Self.worktreePath(for: session)
+        defer { if localRounds[id] == nil { localReviewNext(id) } }
         guard top.isRepository else {
             holdElsewhere(
-                id, directory: request.worktree, sha: request.sha,
+                id, directory: request.worktree, sha: request.sha, token: request.token,
                 text: "Gannin couldn't tell which repository \(request.worktree) is in (git didn't answer in time, or it isn't a repository), so nothing was reviewed and the push is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't, wait: the person running the session can let it through with Push Anyway in the session's Local review section. Don't push it again meanwhile."
             )
             return
         }
         guard let root = Self.worktree(for: session), Self.isWithin(top.path, root) else {
             holdElsewhere(
-                id, directory: top.path, sha: request.sha,
+                id, directory: top.path, sha: request.sha, token: request.token,
                 text: "Gannin's local review only covers this session's worktree, \(path). That push ran in \(top.path), so nothing was reviewed and it is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't (a plan pushed from the harness root, say), wait: the person running the session can let it through with Push Anyway in the session's Local review section. Don't push it again meanwhile."
             )
             return
         }
-        // Read during a round: its message is coming, so this one is dropped.
-        guard placeholder != nil else { return }
         startLocalRound(id, LocalReviewGate.Request(token: request.token, worktree: top.path, sha: request.sha))
     }
 
     /// Keeps a push that no round decides with the session, so the panel can
-    /// offer Push Anyway for it, and tells the agent `text`. The request file
-    /// is removed: it asks for nothing more.
-    private func holdElsewhere(_ id: UUID, directory: String, sha: String, text: String) {
-        Self.removeRequestFile(inBackground: Self.directory(for: id))
+    /// offer Push Anyway for it, and tells the agent `text` (owed to the
+    /// request's token). The request's file is removed: it asks for nothing more.
+    private func holdElsewhere(_ id: UUID, directory: String, sha: String, token: String, text: String) {
+        Self.removeRequests(inBackground: Self.directory(for: id), tokens: [token])
         let held = LocalReviewRun.ElsewherePush(directory: directory, sha: sha)
-        let piece = LocalReviewRun.Owed(text: text)
+        let piece = LocalReviewRun.Owed(text: text, owner: token)
         update(id) { session in
             var run = session.localReview ?? LocalReviewRun()
             run.elsewhere = held
@@ -444,8 +481,8 @@ extension SessionStore {
     }
 
     /// Keeps `text` for the agent's next prompt, with the session.
-    func queueLocalReview(_ text: String, for id: UUID) {
-        let piece = LocalReviewRun.Owed(text: text)
+    func queueLocalReview(_ text: String, for id: UUID, owner: String? = nil) {
+        let piece = LocalReviewRun.Owed(text: text, owner: owner)
         update(id) { session in
             var run = session.localReview ?? LocalReviewRun()
             run.owed.append(piece)
@@ -490,6 +527,9 @@ extension SessionStore {
             check = LocalReviewRun.RepositoryCheck()
             run.overridden = false
         }
+        // A different commit than the one `reviewed` is about starts it over.
+        if check.reviewedSha != request.sha { check.reviewed = false }
+        check.reviewedSha = request.sha
         let round = check.round + 1
         let tag = UUID().uuidString
         // Who each reviewer step is is settled the first time its specialist is
@@ -509,8 +549,6 @@ extension SessionStore {
         run.results = []
         run.requestToken = request.token
         run.roundTag = tag
-        // The agent pushed, so it isn't waiting on what was owed it.
-        run.owed = []
         update(id) { $0.localReview = run }
         // Written now, not after the save delay, so the tag a recovery needs is
         // on disk before the round's scripts start (the write is still asynchronous).
@@ -560,9 +598,11 @@ extension SessionStore {
                 stopped.round = round
                 stopped.results = verdict.results
                 stopped.checks[key]?.finished = true
-                // What the stop owed the agent, if it hasn't been sent, said it
-                // was only stopped; this replaces it.
-                stopped.owed = [LocalReviewRun.Owed(text: text)]
+                // What the stop owed the agent for this round, if it hasn't been
+                // sent, said it was only stopped; this replaces it. Pieces owed
+                // for other requests stay.
+                stopped.owed.removeAll { $0.owner == request.token }
+                stopped.owed.append(LocalReviewRun.Owed(text: text, owner: request.token))
                 update(id) { $0.localReview = stopped }
                 sendOwed(to: id)
             }
@@ -570,6 +610,10 @@ extension SessionStore {
         }
         var check = run.checks[key] ?? LocalReviewRun.RepositoryCheck()
         run.results = verdict.results
+        // A step that answered replaces what it raised before with what it
+        // raised now: a finding it left out is dealt with, and must not come
+        // back as unconfirmed if it fails to answer in a later round.
+        check.earlier.removeAll { verdict.answered.contains($0.stepID) }
         check.earlier += verdict.results.flatMap { result in result.findings.map { LocalReview.Earlier(stepID: result.stepID, finding: $0) } }
         check.stepRounds = verdict.charged
         check.reviewed = verdict.reviewed
@@ -588,15 +632,19 @@ extension SessionStore {
         // Owed in the same update as the status: a quit before the message is
         // sent leaves the check saved with both, not a verdict the agent never
         // hears of.
-        run.owed.append(LocalReviewRun.Owed(text: message))
+        run.owed.append(LocalReviewRun.Owed(text: message, owner: request.token))
         update(id) { $0.localReview = run }
-        // Whatever request is in the file now was written while this round ran,
-        // by an agent told to wait for this message: its next push will write
-        // a new one. Removing it before the round is over means a read of it
-        // still under way is dropped, not run.
-        await Self.removeRequestFile(in: directory)
+        // The clear is already in `gate-clear`, where the hook lets the push
+        // through: saved now, not after the debounce, so a crash in between
+        // doesn't leave the session saved as running with the agent waiting for
+        // a verdict that was never sent.
+        saveNow()
+        // This round's request is answered by its message; so is any queued
+        // one for the same commit of the same repository (`localReviewNext`).
+        await Self.removeRequests(in: directory, tokens: [request.token])
         end()
         sendOwed(to: id)
+        localReviewNext(id, finished: (key, request.sha))
     }
 
     /// Lets `sha` through the gate: the hook reads it from `gate-clear` in the
@@ -626,30 +674,30 @@ extension SessionStore {
         }
     }
 
-    /// Removes the `gate-request` file, whatever request it holds, once the
-    /// work it asked for is over (a round finished or was stopped, or the
-    /// request was for somewhere else). The agent has been told what happened
-    /// and its next push writes a new one, so a request still in the file is
-    /// one nobody should run: it would start a round on a commit the agent has
-    /// since moved on from, or that the user just stopped.
-    nonisolated static func removeRequestFile(in directory: URL) async {
-        await Task.detached { removeRequests(in: directory) }.value
+    /// Removes request files from the session's `gate-requests` folder once
+    /// the request is answered: those named by `tokens`, or every one there
+    /// when `tokens` is nil (a stop, which answers every request waiting). A
+    /// request left on disk would be read again after a relaunch and start a
+    /// round nobody asked for. A request the hook writes while this runs has
+    /// a name of its own and is left.
+    nonisolated static func removeRequests(in directory: URL, tokens: Set<String>? = nil) async {
+        await Task.detached { removeRequestsNow(in: directory, tokens: tokens) }.value
     }
 
-    /// `removeRequestFile(in:)` without waiting for it.
-    nonisolated static func removeRequestFile(inBackground directory: URL) {
-        Task.detached { removeRequests(in: directory) }
+    /// `removeRequests(in:tokens:)` without waiting for it.
+    nonisolated static func removeRequests(inBackground directory: URL, tokens: Set<String>? = nil) {
+        Task.detached { removeRequestsNow(in: directory, tokens: tokens) }
     }
 
-    /// The synchronous part. The file is moved aside and then removed, so a
-    /// request the hook writes meanwhile is a new file, not one removed by name
-    /// without being seen.
-    nonisolated static func removeRequests(in directory: URL) {
+    /// The synchronous part.
+    nonisolated static func removeRequestsNow(in directory: URL, tokens: Set<String>? = nil) {
         let manager = FileManager.default
-        let file = directory.appending(path: LocalReviewGate.requestFile)
-        let aside = directory.appending(path: "\(LocalReviewGate.requestFile).taken-\(UUID().uuidString)")
-        guard (try? manager.moveItem(at: file, to: aside)) != nil else { return }
-        try? manager.removeItem(at: aside)
+        let folder = directory.appending(path: LocalReviewGate.requestsFolder, directoryHint: .isDirectory)
+        // A file the hook is still writing (a dot name) is not a request yet.
+        let names = ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }
+        for name in names where tokens?.contains(name) ?? true {
+            try? manager.removeItem(at: folder.appending(path: name))
+        }
     }
 
     /// Lets the commit the review last held through without waiting for it,
@@ -705,8 +753,9 @@ extension SessionStore {
 
     /// Stops a round in progress, and the reviewers it started. The check is
     /// left idle with the round not counted (`LocalReviewRun.interrupt`), and
-    /// the `gate-request` file is removed, so a relaunch can't start a round on
-    /// a request left in it. A request whose repository is still being looked
+    /// the request files are removed, so a relaunch can't start a round on one
+    /// left behind, and the requests queued behind it are answered by the stop's
+    /// message. A request whose repository is still being looked
     /// up is stopped too: nothing has started and nothing is saved for it, but
     /// the agent is waiting on it all the same. The agent was told to wait for
     /// the round's message, so it is told the round was stopped (kept with the
@@ -717,8 +766,11 @@ extension SessionStore {
     func cancelLocalReview(_ id: UUID, notify: Bool = true) -> String? {
         guard let round = localRounds.removeValue(forKey: id) else { return nil }
         round.task.cancel()
+        // Requests waiting behind the round are told by the stop's message, as
+        // the round's own request is, and their files go with it.
+        localQueued[id] = nil
         if round.resolving {
-            Self.removeRequestFile(inBackground: Self.directory(for: id))
+            Self.removeRequests(inBackground: Self.directory(for: id))
             if notify, let sha = round.sha { queueLocalReview("Gannin stopped its local review of \(sha.prefix(7)). Push again to have it checked.", for: id) }
             sendOwed(to: id)
             return round.sha
@@ -729,12 +781,12 @@ extension SessionStore {
         var sha: String?
         if var run = sessions[id]?.localReview, run.status == .running {
             sha = run.sha
-            Self.removeRequestFile(inBackground: Self.directory(for: id))
+            Self.removeRequests(inBackground: Self.directory(for: id))
             run.interrupt()
             // What it started has been told to stop (above).
             run.roundTag = nil
             if notify, let sha {
-                run.owed.append(LocalReviewRun.Owed(text: "Gannin stopped its local review of \(sha.prefix(7)). Push again to have it checked."))
+                run.owed.append(LocalReviewRun.Owed(text: "Gannin stopped its local review of \(sha.prefix(7)). Push again to have it checked.", owner: run.requestToken))
             }
             update(id) { $0.localReview = run }
             if notify { sendOwed(to: id) }
@@ -749,8 +801,8 @@ extension SessionStore {
     /// quitting doesn't end: left alone they would run on until their time
     /// limit, beside the round that runs again at the next launch. The rounds
     /// stay `running`, as saved, so that launch runs them again. A process
-    /// left when Gannin crashed or was killed is not stopped by this, and runs
-    /// to its time limit.
+    /// left when Gannin crashed or was killed is not stopped by this: the next
+    /// launch's recovery (`localRecovery`) stops it.
     func stopLocalRoundsForQuit() {
         let scripts = localRounds.values.flatMap { LocalReviewRunner.cancelScripts(entries: $0.entries, tagPrefix: $0.tag) }
         guard !scripts.isEmpty else { return }

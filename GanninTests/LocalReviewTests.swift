@@ -118,6 +118,33 @@ struct LocalReviewTests {
         #expect(LocalReview.assess([major, failed], steps: other, round: 3, done: ["claude": 0, "r": 2]).isClear)
     }
 
+    @Test func onlyAReviewerThatAnsweredIsMarkedAnswered() {
+        let steps = [reviewStep("a", rounds: 1), reviewStep("b", rounds: 3), reviewStep("c", rounds: 3)]
+        let failed = LocalReview.StepResult(stepID: "c", label: "Sec", kind: .reviewer, provider: "Claude Code", status: .failed, summary: "No answer.")
+        let verdict = LocalReview.assess(
+            [LocalReview.sittingOut(steps[0], label: "Sec", provider: "Claude Code"), reviewer("b"), failed], steps: steps, round: 2, done: ["a": 1, "b": 1, "c": 1]
+        )
+        // Neither the one that sat out nor the one that failed re-checked what it found before.
+        #expect(verdict.answered == ["b"])
+        // Not one that was left unrun either.
+        let skipped = LocalReview.assess([reviewer("b")], steps: steps, round: 2, done: ["b": 1], reviewersSkipped: true)
+        #expect(skipped.answered.isEmpty)
+    }
+
+    @Test func aMajorFromAReviewerThatSatOutIsListedWhenTheRoundClears() {
+        let steps = [reviewStep("a", rounds: 1), reviewStep("b", rounds: 3)]
+        let earlier = [LocalReview.Earlier(stepID: "a", finding: finding("a.swift", 3, "major", "Off by one"))]
+        let results = [LocalReview.sittingOut(steps[0], label: "Sec", provider: "Claude Code"), reviewer("b")]
+        // The other reviewer has rounds left: the round holds on nothing (a can't look again).
+        let clear = LocalReview.assess(results, steps: steps, round: 3, earlier: earlier, done: ["a": 1, "b": 2])
+        #expect(clear.isClear)
+        #expect(clear.unconfirmed.map(\.comment) == ["Off by one"])
+        #expect(LocalReview.message(round: 3, sha: "abcdef123456", verdict: clear).contains("Off by one"))
+        // Held for another reason, it isn't listed yet.
+        let held = LocalReview.assess(results, steps: steps, round: 3, earlier: earlier, done: ["a": 1, "b": 2], dirty: ["a.swift"])
+        #expect(!held.isClear && held.unconfirmed.isEmpty)
+    }
+
     @Test func aWorktreeThatCouldntBeCheckedKeepsARoundFromClearingOrCounting() {
         let steps = [reviewStep("r", rounds: 1)]
         let unchecked = LocalReview.assess([reviewer("r")], steps: steps, round: 1, done: ["r": 0], unchecked: "git status failed")

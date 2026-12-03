@@ -53,7 +53,21 @@ struct LocalReviewSessionTests {
             get { lock.lock(); defer { lock.unlock() }; return other }
             set { lock.lock(); other = newValue; lock.unlock() }
         }
-        var value: String { lock.lock(); defer { lock.unlock() }; return other ?? asked }
+        /// Where HEAD is for each round in turn, for a test whose rounds are for different commits
+        /// and whose requests are all made before the first round runs.
+        var perRound: [String] {
+            get { lock.lock(); defer { lock.unlock() }; return rounds }
+            set { lock.lock(); rounds = newValue; lock.unlock() }
+        }
+        /// Called as a round's first script runs, which moves `perRound` on.
+        func roundBegan() { lock.lock(); began += 1; lock.unlock() }
+        private var rounds: [String] = [], began = 0
+        var value: String {
+            lock.lock(); defer { lock.unlock() }
+            if let other { return other }
+            if !rounds.isEmpty { return rounds[min(max(began, 1), rounds.count) - 1] }
+            return asked
+        }
     }
 
     private let head = Head()
@@ -131,6 +145,8 @@ struct LocalReviewSessionTests {
         let head = self.head
         return { script in
             calls.add(script)
+            // The start script is a round's first.
+            if script.contains("symbolic-ref") { head.roundBegan() }
             // The state of the worktree, read as the scripts print it: HEAD and an all-clear status.
             let state = "\n\(LocalReviewRunner.headMarker)\(head.value)\n\n\(LocalReviewRunner.statusMarker)ok\n"
             // The start script: the base branch and, when asked for, a change that isn't committed.
@@ -186,6 +202,14 @@ struct LocalReviewSessionTests {
         let directory = SessionStore.directory(for: id)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
+    }
+
+    /// The file the hook writes a request to, in the session's `gate-requests`
+    /// folder (made here), named by its token.
+    private func requestFile(_ directory: URL, _ token: String) -> URL {
+        let folder = directory.appending(path: LocalReviewGate.requestsFolder, directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appending(path: token)
     }
 
     private func clean(_ ids: UUID...) {
@@ -594,29 +618,76 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier.isEmpty == true)
     }
 
-    @Test func aRequestWhileARoundRunsIsLeftToItsMessage() async {
+    @Test func aSecondRequestForTheSameCommitWhileARoundRunsIsAnsweredByItsMessage() async throws {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
-        // The worktree stays at the first round's commit, whatever a request read meanwhile names.
-        head.moved = "aaaaaaa1111"
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(300), replies: [empty])
+        sessions.add(made)
+        let directory = prepare(made.id)
+        let second = requestFile(directory, "tok-2")
+        try request("tok-2", "aaaaaaa1111").write(to: second, atomically: true, encoding: .utf8)
+
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        sessions.localReviewRequestRead(request("tok-2", "aaaaaaa1111"), for: made.id)
+        #expect(sessions.localQueued[made.id]?.map(\.token) == ["tok-2"])
+        #expect(await wait(sessions, made.id) { $0?.status == .clear })
+        // Its message is the answer: no round of its own, and its file is gone.
+        #expect(await eventually { sessions.localQueued[made.id]?.isEmpty ?? true && !FileManager.default.fileExists(atPath: second.path) })
+        #expect(calls.claudeCount == 1)
+        #expect(sessions.localRounds[made.id] == nil)
+        #expect(cleared(made.id) == "aaaaaaa1111\n")
+    }
+
+    @Test func aRequestForAnotherCommitWhileARoundRunsGetsItsOwnRoundAfterIt() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, delay: .milliseconds(200), replies: [empty])
         sessions.add(made)
         prepare(made.id)
 
+        head.perRound = ["aaaaaaa1111", "bbbbbbb2222"]
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
-        #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        #expect(calls.claudeCount == 1)
-        #expect(sessions.sessions[made.id]?.localReview?.requestToken == "tok-1")
+        // Each is answered with a message of its own.
+        #expect(await wait(sessions, made.id) { $0?.sha == "bbbbbbb2222" && $0?.status == .clear })
+        #expect(calls.claudeCount == 2)
+        #expect(cleared(made.id) == "aaaaaaa1111\nbbbbbbb2222\n")
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("clear for aaaaaaa") && told.contains("clear for bbbbbbb"), "\(told)")
+    }
 
-        // The file is read again after the round, as the app does on every
-        // hook-file change: the dropped request must not start another. The
-        // round stays registered until the request file is removed.
-        #expect(await eventually { sessions.localRounds[made.id] == nil })
+    @Test func aRequestForAnotherRepositoryWhileARoundRunsGetsItsOwnRound() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, delay: .milliseconds(200), replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        // A harness session's issue folder holds several repositories: `web`
+        // is pushed while `api`'s round runs, and the agent was told a round
+        // started for it.
+        head.perRound = ["aaaaaaa1111", "ccccccc3333"]
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: worktree + "/api"), for: made.id)
+        sessions.localReviewRequestRead(request("tok-2", "ccccccc3333", in: worktree + "/web"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.directory == worktree + "/web" && $0?.status == .clear })
+        #expect(calls.claudeCount == 2)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("clear for aaaaaaa") && told.contains("clear for ccccccc"), "\(told)")
+    }
+
+    @Test func aRequestReadWhileAnotherIsBeingLookedUpIsNotLostWhenThatOneIsHeldElsewhere() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty])
+        sessions.add(made)
+        prepare(made.id)
+        // The first request is from outside the worktree; the second, read while
+        // its repository is still being looked up, is from inside it.
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: "/Users/someone/other-repo"), for: made.id)
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
-        #expect(sessions.localRounds[made.id] == nil)
-        #expect(calls.claudeCount == 1)
-        #expect(cleared(made.id) == "aaaaaaa1111\n")
+        #expect(await wait(sessions, made.id) { $0?.sha == "bbbbbbb2222" && $0?.status == .clear })
+        #expect(sessions.sessions[made.id]?.localReview?.elsewhere?.sha == "aaaaaaa1111")
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("only covers this session's worktree") && told.contains("clear for bbbbbbb"), "\(told)")
     }
 
     @Test func theRequestFileIsRemovedOnceItsRoundIsOver() async throws {
@@ -626,32 +697,32 @@ struct LocalReviewSessionTests {
         sessions.add(made)
         let directory = SessionStore.directory(for: made.id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let file = directory.appending(path: LocalReviewGate.requestFile)
+        let file = requestFile(directory, "tok-1")
         try request("tok-1", "aaaaaaa1111").write(to: file, atomically: true, encoding: .utf8)
 
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { try? await Task.sleep(for: .milliseconds(25)) }
-        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(await eventually { !FileManager.default.fileExists(atPath: file.path) })
     }
 
-    @Test func aRequestNobodyHasSeenIsRemovedTooWhenTheRoundIsOver() async throws {
+    @Test func aRequestNobodyHasSeenIsLeftWhenTheRoundIsOver() async throws {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, replies: [empty])
         sessions.add(made)
         let directory = SessionStore.directory(for: made.id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let file = directory.appending(path: LocalReviewGate.requestFile)
-        // The file holds a token no read has seen. It was written while the
-        // round ran, by an agent told to wait for the round's message: leaving it
-        // would start a round on that push after the message.
-        try request("tok-9", "ddddddd4444").write(to: file, atomically: true, encoding: .utf8)
+        // Another request's file, not yet read, is a request of its own: it
+        // stands when this round ends, and is run when it is read.
+        let other = requestFile(directory, "tok-9")
+        try request("tok-9", "ddddddd4444").write(to: other, atomically: true, encoding: .utf8)
+        let own = requestFile(directory, "tok-1")
+        try request("tok-1", "aaaaaaa1111").write(to: own, atomically: true, encoding: .utf8)
 
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        #expect(await eventually { !FileManager.default.fileExists(atPath: file.path) })
-        // A message sent after the request was removed: nothing the agent wrote before it is left to run.
+        #expect(await eventually { !FileManager.default.fileExists(atPath: own.path) })
+        #expect(FileManager.default.fileExists(atPath: other.path))
         #expect(owedText(sessions, made.id)?.contains("clear for aaaaaaa") == true)
     }
 
@@ -790,19 +861,21 @@ struct LocalReviewSessionTests {
         #expect(sessions.sessions[made.id]?.localReview?.owed.isEmpty == true && sessions.pendingPrompts[made.id] == nil)
     }
 
-    @Test func aNewRoundTakesBackOnlyWhatTheReviewOwedNotWhatPairReviewQueued() async {
+    @Test func aNewRoundKeepsWhatWasOwedAndWhatPairReviewQueued() async {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, replies: [empty])
         sessions.add(made)
         prepare(made.id)
-        sessions.queueLocalReview("a stale verdict", for: made.id)
+        sessions.queueLocalReview("an earlier verdict", for: made.id, owner: "tok-0")
         sessions.deliver("pair review findings", to: made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
         #expect(sessions.pendingPrompts[made.id] == "pair review findings")
-        let owed = sessions.sessions[made.id]?.localReview?.owedMessage ?? ""
-        #expect(owed.contains("clear for aaaaaaa") && !owed.contains("stale"))
+        let owed = sessions.sessions[made.id]?.localReview?.owed ?? []
+        // Pieces leave by being sent, or by their own round's stop: not because another round began.
+        #expect(owed.map(\.owner) == ["tok-0", "tok-1"])
+        #expect(owed.first?.text == "an earlier verdict" && owed.last?.text.contains("clear for aaaaaaa") == true)
     }
 
     @Test func sendingAPromptThatReplacedTheQueuedResultClearsWhatWasOwedOnce() async throws {
@@ -831,7 +904,7 @@ struct LocalReviewSessionTests {
         #expect(!owed.isEmpty)
     }
 
-    @Test func aNewRoundTakesBackWhatTheLastOneStillOwedTheAgent() async throws {
+    @Test func aNewRoundNeverTakesBackWhatTheLastOneStillOwedTheAgent() async throws {
         defer { clean() }
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
@@ -843,17 +916,83 @@ struct LocalReviewSessionTests {
         let held = try #require(sessions.sessions[made.id]?.localReview?.owedMessage)
         #expect(held.contains("holds the push"))
 
-        // The agent pushed again, so it isn't waiting for that: its message is replaced by the next round's.
+        // Another request's round starts: the first's verdict is still owed, as it may be
+        // the answer to a push that is still waiting for it.
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         #expect(await started(sessions, made.id) != nil)
-        #expect(sessions.sessions[made.id]?.localReview?.owedMessage == nil)
-        #expect(sessions.pendingPrompts[made.id] == nil)
+        #expect(sessions.sessions[made.id]?.localReview?.owedMessage == held)
         #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        let owed = try #require(sessions.sessions[made.id]?.localReview?.owedMessage)
-        #expect(owed.contains("clear for bbbbbbb") && !owed.contains("holds the push"))
+        let owed = try #require(sessions.sessions[made.id]?.localReview?.owed)
+        #expect(owed.map(\.owner) == ["tok-1", "tok-2"])
+        #expect(owed[0].text.contains("holds the push") && owed[1].text.contains("clear for bbbbbbb"))
     }
 
-    @Test func aQuitDuringARoundLeavesNothingOwedFromBeforeIt() async throws {
+    @Test func aRepositorysVerdictIsNotLostWhenAnotherRepositorysRequestArrives() async throws {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [major, empty])
+        sessions.add(made)
+        prepare(made.id)
+        // `api`'s verdict (unsent) and an answer owed for a push from elsewhere, then
+        // `web`'s request: neither is taken back by `web`'s round.
+        sessions.localReviewRequestRead(request("tok-0", "ccccccc3333", in: "/Users/someone/other-repo"), for: made.id)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.elsewhere != nil && sessions.localRounds[made.id] == nil })
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111", in: worktree + "/api"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222", in: worktree + "/web"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.directory == worktree + "/web" && $0?.status != .running })
+        let owed = try #require(sessions.sessions[made.id]?.localReview?.owed)
+        #expect(owed.map(\.owner) == ["tok-0", "tok-1", "tok-2"])
+    }
+
+    @Test func aFixedMajorDoesNotComeBackWhenItsReviewerLaterFailsToAnswer() async throws {
+        let sessions = store(), calls = Calls(), made = session(steps: [AgentStep(id: "c", command: "make"), AgentStep(id: "r")])
+        defer { clean(made.id) }
+        let failing = Switch()
+        // Round 1 the reviewer raises a major; round 2 it answers [] (fixed) but the command
+        // fails, so the reviewer isn't charged; round 3 it gives no answer.
+        sessions.localReviewRunner = fake(calls, commandFails: failing, replies: [major, empty, "no list here"])
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.status == .holding })
+        failing.value = true
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.sha == "bbbbbbb2222" && $0?.status == .holding })
+        #expect(sessions.sessions[made.id]?.localReview?.check(for: worktree).earlier.isEmpty == true)
+        failing.value = false
+        sessions.localReviewRequestRead(request("tok-3", "ccccccc3333"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.sha == "ccccccc3333" && $0?.status != .running })
+        #expect(sessions.sessions[made.id]?.localReview?.status == .clear)
+        let told = sessions.sessions[made.id]?.localReview?.owed.last?.text ?? ""
+        #expect(!told.contains("Still open"), "\(told)")
+    }
+
+    @Test func aRequestForACommitACrashedRoundAlreadyClearedIsAnsweredNotDropped() async throws {
+        defer { clean() }
+        let first = store(), made = session()
+        defer { clean(made.id) }
+        var running = made
+        running.localReview = LocalReviewRun(status: .running, round: 1, sha: "aaaaaaa1111", requestToken: "tok-1")
+        first.add(running)
+        // The clear was written, and the save that would have said so was lost.
+        let directory = prepare(made.id)
+        try "aaaaaaa1111\n".write(to: directory.appending(path: LocalReviewGate.clearFile), atomically: true, encoding: .utf8)
+        let file = requestFile(directory, "tok-1")
+        try request("tok-1", "aaaaaaa1111").write(to: file, atomically: true, encoding: .utf8)
+        first.flushSave()
+
+        let again = store()
+        again.localReviewRecover = { _ in }
+        #expect(again.sessions[made.id]?.localReview?.status == .idle)
+        again.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await eventually { again.sessions[made.id]?.localReview?.owed.isEmpty == false })
+        #expect(again.sessions[made.id]?.localReview?.owedMessage?.contains("already cleared aaaaaaa") == true)
+        #expect(again.localRounds[made.id] == nil)
+        #expect(await eventually { !FileManager.default.fileExists(atPath: file.path) })
+    }
+
+    @Test func aQuitDuringARoundKeepsWhatWasOwedFromBeforeIt() async throws {
         defer { clean() }
         let first = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
@@ -867,11 +1006,12 @@ struct LocalReviewSessionTests {
         #expect(await started(first, made.id) != nil)
         first.flushSave()
 
-        // The held round's message was taken back when the next began, so the rerun isn't preceded by it.
+        // The held round's message is still owed: it may answer a push still waiting
+        // for it, and is sent before the rerun's. Kept on the run, not in memory.
         let again = store()
         again.localReviewRecover = { _ in }
         #expect(again.sessions[made.id]?.localReview?.status == .idle)
-        #expect(again.sessions[made.id]?.localReview?.owedMessage == nil)
+        #expect(again.sessions[made.id]?.localReview?.owed.map(\.owner) == ["tok-1"])
         #expect(again.pendingPrompts[made.id] == nil)
     }
 
@@ -924,7 +1064,7 @@ struct LocalReviewSessionTests {
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, replies: [empty])
         sessions.add(made)
-        let file = prepare(made.id).appending(path: LocalReviewGate.requestFile)
+        let file = requestFile(prepare(made.id), "tok-1")
         let elsewhere = request("tok-1", "aaaaaaa1111", in: "/Users/someone/other-repo")
         try elsewhere.write(to: file, atomically: true, encoding: .utf8)
 
@@ -969,7 +1109,7 @@ struct LocalReviewSessionTests {
             sessions.localReviewRunner = fake(calls, replies: [empty])
             sessions.add(made)
             prepare(made.id)
-            sessions.apply(HookFiles(state: state, gateRequest: request("tok-1", "aaaaaaa1111")), to: made)
+            sessions.apply(HookFiles(state: state, gateRequests: [request("tok-1", "aaaaaaa1111")]), to: made)
             #expect(await eventually { sessions.localRounds[made.id] != nil }, "state \(state ?? "none")")
             #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-1" }, "state \(state ?? "none")")
         }
@@ -1419,7 +1559,8 @@ struct LocalReviewSessionTests {
     // MARK: When a reviewer gives no answer
 
     @Test func aReviewerThatGivesNoAnswerInALaterRoundKeepsItsEarlierMajorHolding() async {
-        let sessions = store(), calls = Calls(), made = session()
+        // A command that passes, so each commit counts as looked at whether or not the reviewer answers.
+        let sessions = store(), calls = Calls(), made = session(steps: [AgentStep(id: "c", command: "make"), AgentStep(id: "r")])
         defer { clean(made.id) }
         // Round 1 finds a major; round 2's reviewer answers with no list of findings.
         sessions.localReviewRunner = fake(calls, replies: [major, "I couldn't make up my mind."])
@@ -1579,58 +1720,48 @@ struct LocalReviewSessionTests {
         #expect(owedText(sessions, made.id) == "Gannin stopped its local review of aaaaaaa. Push again to have it checked.")
     }
 
-    @Test func stoppingARoundRemovesTheRequestsItTookAndDropped() async throws {
+    @Test func stoppingARoundRemovesTheRequestsItTookAndTheOnesQueuedBehindIt() async throws {
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, delay: .milliseconds(400), replies: [empty])
         sessions.add(made)
-        let file = prepare(made.id).appending(path: LocalReviewGate.requestFile)
+        let directory = prepare(made.id)
+        let first = requestFile(directory, "tok-1"), second = requestFile(directory, "tok-2")
 
         // The round's own request, then a newer one the agent wrote while it ran.
-        try request("tok-1", "aaaaaaa1111").write(to: file, atomically: true, encoding: .utf8)
+        try request("tok-1", "aaaaaaa1111").write(to: first, atomically: true, encoding: .utf8)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        try request("tok-2", "bbbbbbb2222").write(to: file, atomically: true, encoding: .utf8)
+        try request("tok-2", "bbbbbbb2222").write(to: second, atomically: true, encoding: .utf8)
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
         // Every token seen is remembered, so none is run when its file is read again.
-        #expect(sessions.localDroppedTokens[made.id] == ["tok-1", "tok-2"])
+        #expect(sessions.localSeenTokens[made.id] == ["tok-1", "tok-2"])
+        #expect(sessions.localQueued[made.id]?.map(\.token) == ["tok-2"])
 
         sessions.cancelLocalReview(made.id)
-        for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { try? await Task.sleep(for: .milliseconds(25)) }
-        // After a relaunch, with nothing remembered, reading it can't start a round.
-        #expect(!FileManager.default.fileExists(atPath: file.path))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).filter { $0.contains("taken") }.isEmpty)
+        // The stop's message answers both: the queue is empty and the files are gone,
+        // so a relaunch with nothing remembered can't start a round for either.
+        #expect(sessions.localQueued[made.id] == nil)
+        #expect(await eventually { !FileManager.default.fileExists(atPath: first.path) && !FileManager.default.fileExists(atPath: second.path) })
     }
 
-    @Test func aRequestOfADroppedTokenIsRemovedWhenItsRoundIsOver() async throws {
-        let sessions = store(), calls = Calls(), made = session()
-        defer { clean(made.id) }
-        head.moved = "aaaaaaa1111"
-        sessions.localReviewRunner = fake(calls, delay: .milliseconds(200), replies: [empty])
-        sessions.add(made)
-        let file = prepare(made.id).appending(path: LocalReviewGate.requestFile)
-
-        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        try request("tok-2", "bbbbbbb2222").write(to: file, atomically: true, encoding: .utf8)
-        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
-        #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { try? await Task.sleep(for: .milliseconds(25)) }
-        #expect(!FileManager.default.fileExists(atPath: file.path))
-    }
-
-    @Test func theRequestFileIsRemovedWhateverItHoldsAndNothingIsLeftOver() throws {
+    @Test func requestFilesAreRemovedByTokenOrAllAtOnceAndAFileBeingWrittenIsLeft() throws {
         let made = session()
         defer { clean(made.id) }
         let directory = prepare(made.id)
-        let file = directory.appending(path: LocalReviewGate.requestFile)
-        try request("tok-9", "ddddddd4444").write(to: file, atomically: true, encoding: .utf8)
-        SessionStore.removeRequests(in: directory)
-        #expect(!FileManager.default.fileExists(atPath: file.path))
-        // Moved aside to be removed: nothing left over, and no file is no error.
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-        SessionStore.removeRequests(in: directory)
-        // A request the hook writes after is a new file, and stands.
-        try request("tok-10", "eeeeeee5555").write(to: file, atomically: true, encoding: .utf8)
-        #expect(FileManager.default.fileExists(atPath: file.path))
+        let one = requestFile(directory, "tok-1"), two = requestFile(directory, "tok-2"), writing = requestFile(directory, ".tok-3")
+        for (file, token) in [(one, "tok-1"), (two, "tok-2"), (writing, "tok-3")] {
+            try request(token, "ddddddd4444").write(to: file, atomically: true, encoding: .utf8)
+        }
+        SessionStore.removeRequestsNow(in: directory, tokens: ["tok-1"])
+        #expect(!FileManager.default.fileExists(atPath: one.path))
+        #expect(FileManager.default.fileExists(atPath: two.path))
+        SessionStore.removeRequestsNow(in: directory)
+        #expect(!FileManager.default.fileExists(atPath: two.path))
+        // Not a request yet: the hook moves it to its own name when it is whole.
+        #expect(FileManager.default.fileExists(atPath: writing.path))
+        // No folder, or nothing in it, is no error.
+        SessionStore.removeRequestsNow(in: directory)
+        SessionStore.removeRequestsNow(in: directory.appending(path: "missing"))
     }
 
     @Test func pushAnywayLetsTheHeldCommitThrough() async {
@@ -1844,7 +1975,7 @@ struct LocalReviewSessionTests {
 
     // MARK: Looking up a request's repository
 
-    @Test func aRequestReadDuringARoundIsDroppedEvenIfItsRepositoryIsLookedUpAfterTheRoundEnded() async {
+    @Test func aRequestReadDuringARoundIsAnsweredEvenIfItsRepositoryIsLookedUpSlowlyAfterTheRoundEnded() async {
         let sessions = store(), calls = Calls(), lookups = Calls(), slow = Switch(false), made = session()
         defer { clean(made.id) }
         head.moved = "aaaaaaa1111"
@@ -1858,19 +1989,18 @@ struct LocalReviewSessionTests {
         prepare(made.id)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
         sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
-        #expect(await wait(sessions, made.id) { $0?.status == .clear })
-        let owedAfterFirst = sessions.sessions[made.id]?.localReview?.owedMessage
-        #expect(owedAfterFirst?.contains("clear for aaaaaaa") == true)
-        // Only now does the second lookup finish.
+        // The second request waited for the first round; its lookup is now the round in progress.
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.owedMessage?.contains("clear for aaaaaaa") == true && sessions.localRounds[made.id]?.resolving == true })
+        // Only now does the second lookup finish, and the request gets its own round, which holds: HEAD isn't its commit.
         slow.value = true
-        try? await Task.sleep(for: .milliseconds(300))
-        #expect(calls.claudeCount == 1 && sessions.localRounds[made.id] == nil)
-        // The first round's message was not taken back by a round that never should have started.
-        #expect(sessions.sessions[made.id]?.localReview?.owedMessage == owedAfterFirst)
-        #expect(sessions.sessions[made.id]?.localReview?.sha == "aaaaaaa1111")
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .holding })
+        #expect(calls.claudeCount == 1)
+        let told = owedText(sessions, made.id) ?? ""
+        #expect(told.contains("clear for aaaaaaa") && told.contains("HEAD is aaaaaaa"), "\(told)")
     }
 
     @Test func aLateRequestForACommitPushAnywayAlreadyLetThroughRunsNoRound() async {
+        // The agent is told the commit is already clear, not left waiting.
         let sessions = store(), calls = Calls(), made = session()
         defer { clean(made.id) }
         sessions.localReviewRunner = fake(calls, replies: [empty])
@@ -1878,9 +2008,9 @@ struct LocalReviewSessionTests {
         let directory = prepare(made.id)
         try? "aaaaaaa1111\n".write(to: directory.appending(path: LocalReviewGate.clearFile), atomically: true, encoding: .utf8)
         sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
-        try? await Task.sleep(for: .milliseconds(200))
-        #expect(calls.all.isEmpty && sessions.localRounds[made.id] == nil)
-        #expect(sessions.sessions[made.id]?.localReview == nil)
+        #expect(await eventually { sessions.sessions[made.id]?.localReview?.owedMessage?.contains("already cleared aaaaaaa") == true && sessions.localRounds[made.id] == nil })
+        #expect(calls.all.isEmpty)
+        #expect(sessions.sessions[made.id]?.localReview?.status == .idle && sessions.sessions[made.id]?.localReview?.sha == nil)
     }
 
     @Test func aDirectoryWhoseRepositoryCantBeNamedFailsClosedAndTheSessionIsToldHowToGetOut() async {
@@ -2190,13 +2320,17 @@ struct LocalReviewSessionTests {
         #expect(try JSONDecoder().decode(CodeSession.self, from: JSONEncoder().encode(held)).localReview == held.localReview)
     }
 
-    @Test func theGateRequestIsReadWithTheHookFiles() throws {
+    @Test func everyGateRequestIsReadWithTheHookFilesAndOneBeingWrittenIsNot() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "HookFiles-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        #expect(HookFiles.read(in: directory).gateRequest == nil)
-        try "tok-1\n/tmp/wt\nabc\n".write(to: directory.appending(path: LocalReviewGate.requestFile), atomically: true, encoding: .utf8)
-        #expect(LocalReviewGate.request(from: try #require(HookFiles.read(in: directory).gateRequest)) == LocalReviewGate.Request(token: "tok-1", worktree: "/tmp/wt", sha: "abc"))
-        #expect(HookFiles.names.contains(LocalReviewGate.requestFile))
+        #expect(HookFiles.read(in: directory).gateRequests.isEmpty)
+        let folder = directory.appending(path: LocalReviewGate.requestsFolder, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "tok-2\n/tmp/wt2\ndef\n".write(to: folder.appending(path: "tok-2"), atomically: true, encoding: .utf8)
+        try "tok-1\n/tmp/wt\nabc\n".write(to: folder.appending(path: "tok-1"), atomically: true, encoding: .utf8)
+        try "tok-3\n/tmp/wt3\nghi\n".write(to: folder.appending(path: ".tok-3"), atomically: true, encoding: .utf8)
+        let read = HookFiles.read(in: directory).gateRequests.compactMap(LocalReviewGate.request(from:))
+        #expect(read == [LocalReviewGate.Request(token: "tok-1", worktree: "/tmp/wt", sha: "abc"), LocalReviewGate.Request(token: "tok-2", worktree: "/tmp/wt2", sha: "def")])
     }
 }

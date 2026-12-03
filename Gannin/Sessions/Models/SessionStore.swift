@@ -534,9 +534,13 @@ final class SessionStore {
     /// Rounds of a workflow's local review in progress, by session
     /// (`LocalReviewSession.swift`).
     @ObservationIgnored var localRounds: [UUID: LocalRoundInProgress] = [:]
-    /// The `gate-request` tokens seen while a round ran and dropped, by
-    /// session, so none is run when the file is read again.
-    @ObservationIgnored var localDroppedTokens: [UUID: Set<String>] = [:]
+    /// Every `gate-requests` token read, by session, so a request is handled
+    /// once however often its file is read again.
+    @ObservationIgnored var localSeenTokens: [UUID: Set<String>] = [:]
+    /// The requests read while a round was running or being looked up, by
+    /// session, in the order they came. Each is handled when that round ends
+    /// (`localReviewNext`): none is dropped unanswered.
+    @ObservationIgnored var localQueued: [UUID: [LocalReviewGate.Request]] = [:]
     /// Told the text `sendPendingPrompt` is about to submit, which a test
     /// can't read from a terminal it hasn't got.
     @ObservationIgnored var pendingPromptSent: ((UUID, String) -> Void)?
@@ -1092,7 +1096,8 @@ final class SessionStore {
         }
         changesPanes[id] = nil
         filesPanes[id] = nil
-        localDroppedTokens[id] = nil
+        localSeenTokens[id] = nil
+        localQueued[id] = nil
         unflag(id)
         sessions[id] = nil
         // After the session is gone, so ending the terminal doesn't stop the
@@ -1588,7 +1593,7 @@ final class SessionStore {
     // MARK: Hook state
 
     /// What a session's hooks last wrote, as read from its folder.
-    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, gateRequest: String? = nil, for id: UUID) {
+    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, gateRequests: [String] = [], for id: UUID) {
         if let state = state.flatMap(SessionState.init(rawValue:)) {
             setState(state, for: id)
         }
@@ -1605,8 +1610,8 @@ final class SessionStore {
         if let reviewRequest, !reviewRequest.isEmpty {
             reviewRequestRead(reviewRequest, for: id)
         }
-        if let gateRequest, !gateRequest.isEmpty {
-            localReviewRequestRead(gateRequest, for: id)
+        for text in gateRequests where !text.isEmpty {
+            localReviewRequestRead(text, for: id)
         }
         if let contextWindow, let limit = SessionTranscript.contextLimit(from: contextWindow) {
             contextWindows[id] = limit
@@ -1854,12 +1859,12 @@ final class SessionStore {
             // What it's asking is in the transcript: read it first, so
             // the notification can offer the answers.
             readLocalTranscript(id) { [weak self] in
-                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequest: files.gateRequest, for: id)
+                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequests: files.gateRequests, for: id)
             }
             return
         }
         readLocalTranscript(id)
-        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequest: files.gateRequest, for: id)
+        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequests: files.gateRequests, for: id)
     }
 
     /// The session's screen changed: look at it once a second at most, so a

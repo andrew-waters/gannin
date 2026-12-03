@@ -126,6 +126,10 @@ nonisolated enum LocalReview {
         /// them would run a reviewer's rounds out on code that was then
         /// changed, so the new code goes unreviewed.
         var charged: [String: Int] = [:]
+        /// The reviewer steps that gave an answer this round (not one that
+        /// failed, sat out or was left unrun), by step id. What each raised in
+        /// earlier rounds is replaced by what it raised now.
+        var answered: Set<String> = []
     }
 
     // MARK: Steps
@@ -269,10 +273,10 @@ nonisolated enum LocalReview {
     ) -> Verdict {
         func doneBefore(_ step: AgentStep) -> Int { done.map { $0[step.id] ?? 0 } ?? round - 1 }
         let commandsPass = results.filter { $0.kind == .command }.allSatisfy { $0.status == .done }
-        let unconfirmed = results.filter { $0.kind == .reviewer && $0.status == .failed }.flatMap { result in
+        let failedOpen = results.filter { $0.kind == .reviewer && $0.status == .failed }.flatMap { result in
             earlier.filter { $0.stepID == result.stepID && holds($0.finding, holdsAll: result.holdsAll) }.map(\.finding)
         }
-        let anyHolding = !unconfirmed.isEmpty || results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
+        let anyHolding = !failedOpen.isEmpty || results.contains { result in result.findings.contains { holds($0, holdsAll: result.holdsAll) } }
         let roundsLeft = steps.contains { !$0.isCommand && doneBefore($0) + 1 < rounds(of: $0) }
         let checked = dirty.isEmpty && unchecked == nil && moved == nil
         // A reviewer that answered this round: not one that failed, sat out its
@@ -283,9 +287,23 @@ nonisolated enum LocalReview {
         }
         let reviewed = reviewedBefore || answered || results.contains { $0.kind == .command }
         let isClear = commandsPass && checked && reviewed && (!anyHolding || !roundsLeft)
-        let sitOut = results.filter { result in
+        let sitOutResults = results.filter { result in
             result.kind == .reviewer && steps.first { $0.id == result.stepID }.map { !isOwed($0, done: doneBefore($0)) } == true
-        }.map(\.label)
+        }
+        let sitOut = sitOutResults.map(\.label)
+        // A reviewer that sat out can't look again, so its earlier findings stay
+        // as they were. They don't hold the push, but a round that clears with
+        // them still open lists them, as for a reviewer that didn't answer.
+        var unconfirmed = failedOpen
+        if isClear {
+            unconfirmed += sitOutResults.flatMap { result in
+                earlier.filter { $0.stepID == result.stepID && holds($0.finding, holdsAll: result.holdsAll) }.map(\.finding)
+            }
+        }
+        let answeredSteps = Set(results.filter { result in
+            !reviewersSkipped && result.kind == .reviewer && result.status != .failed
+                && steps.first { $0.id == result.stepID }.map { isOwed($0, done: doneBefore($0)) } == true
+        }.map(\.stepID))
         var results = results
         if !isClear && roundsLeft {
             for index in results.indices where results[index].kind == .reviewer
@@ -304,7 +322,7 @@ nonisolated enum LocalReview {
         }
         return Verdict(
             results: results, isClear: isClear, unconfirmed: unconfirmed, sitOut: sitOut, dirty: dirty, unchecked: unchecked,
-            moved: moved, unreviewed: commandsPass && checked && !reviewed, reviewersSkipped: reviewersSkipped, reviewed: reviewed, charged: charged
+            moved: moved, unreviewed: commandsPass && checked && !reviewed, reviewersSkipped: reviewersSkipped, reviewed: reviewed, charged: charged, answered: answeredSteps
         )
     }
 
