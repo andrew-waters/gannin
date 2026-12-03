@@ -12,6 +12,15 @@ nonisolated enum GroupedRun {
     /// stop or at its time limit, before its group is killed (KILL).
     static let killGrace = 10
 
+    /// The shell's own view of how a process's start time is written, for the
+    /// writer and the reader of a run's `started` file: the same locale and
+    /// zone on both sides, or one start time reads as two (the format follows
+    /// them) and a group left by a crash is never stopped.
+    static let startEnvironment = "LC_ALL=C TZ=UTC0"
+
+    /// A line that writes the start time of `$pid` into the run's `started` file.
+    static let recordStart = "\(startEnvironment) ps -o lstart= -p $pid > \"$d/started\" 2>/dev/null"
+
     /// A run folder for `tag` in the temporary folder, as a shell word.
     static func folder(_ name: String, tag: String) -> String {
         #""${TMPDIR:-/tmp}/gannin-\#(name).\#(WorktreeCopy.safeName(tag))""#
@@ -55,6 +64,9 @@ nonisolated enum GroupedRun {
             command + " &",
             "pid=$!",
             #"echo $pid > "$d/pid""#,
+            // When that process started, so `recoveryScript` can tell it from
+            // an unrelated one that was given the same pid since.
+            recordStart,
             // Stopped in the moment before the pid was written.
             "stopped && kill -TERM -$pid 2>/dev/null",
             // Its output goes nowhere, so it can't hold the script's open.
@@ -68,6 +80,48 @@ nonisolated enum GroupedRun {
             "kill -TERM -$watchdog 2>/dev/null",
             "kill -TERM -$pid 2>/dev/null",
         ]
+    }
+
+    /// A bash script that stops every run of a round `tagPrefix` named that
+    /// is still going, and removes their folders and the round's. It is for
+    /// a round whose script died with the app (a crash, a kill): the scripts
+    /// were children of Gannin, and what they started runs on in a process
+    /// group of its own, to its time limit.
+    ///
+    /// A group is stopped only if the process leading it started when the
+    /// run's `started` file says it did, so a pid the system has since given
+    /// to something else is left alone. The run's own script, if it is still
+    /// there, sees `cancel` and ends. A group asked to end (TERM) is given
+    /// `killGrace` seconds, then killed. A run's folder is removed only when
+    /// its group is gone, so a group that survived the kill still sees the
+    /// `cancel` mark.
+    static func recoveryScript(tagPrefix: String) -> String {
+        let name = WorktreeCopy.safeName(tagPrefix)
+        return [
+            #"t="${TMPDIR:-/tmp}""#,
+            "for d in \"$t\"/gannin-*.\(name)-*; do",
+            #"  [ -d "$d" ] || continue"#,
+            #"  touch "$d/cancel" 2>/dev/null"#,
+            // The folder goes only once nothing it names is left running: its
+            // `cancel` mark is what a watchdog or the run's own script that
+            // outlived the app acts on.
+            "  alive=0",
+            #"  if read -r pid < "$d/pid" 2>/dev/null && [ -n "$pid" ]; then"#,
+            // The same locale and zone as the run wrote `started` in, or the
+            // same start time could read as two.
+            #"    now=$(\#(startEnvironment) ps -o lstart= -p "$pid" 2>/dev/null); was=$(cat "$d/started" 2>/dev/null)"#,
+            #"    if [ -n "$now" ] && [ "$now" = "$was" ]; then"#,
+            #"      kill -TERM -- "-$pid" 2>/dev/null"#,
+            #"      n=0; while [ $n -lt \#(killGrace) ] && kill -0 -- "-$pid" 2>/dev/null; do sleep 1; n=$((n + 1)); done"#,
+            #"      kill -KILL -- "-$pid" 2>/dev/null"#,
+            #"      sleep 1; kill -0 -- "-$pid" 2>/dev/null && alive=1"#,
+            "    fi",
+            "  fi",
+            #"  [ $alive = 0 ] && rm -rf "$d""#,
+            "done",
+            "rm -rf \"$t\"/gannin-local-review.\(name)",
+            "exit 0",
+        ].joined(separator: "\n") + "\n"
     }
 
     /// A bash script that stops the run in `folder`: the program and

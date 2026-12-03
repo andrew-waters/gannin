@@ -112,9 +112,15 @@ enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
                 #"  junie --project "$d/project" --output-format json --json-output-file "$out" --timeout $((secs * 1000)) --skip-update-check "$@" </dev/null >"$d/stdout" 2>"$d/stderr" &"#,
                 "  pid=$!",
                 #"  echo $pid > "$d/pid""#,
+                // When it started, so `GroupedRun.recoveryScript` can tell it from
+                // an unrelated process given the same pid since: written as it reads it.
+                "  \(GroupedRun.recordStart)",
                 // Stopped in the moment before the pid was written.
                 #"  [ -e "$d/cancel" ] && kill -TERM -$pid 2>/dev/null"#,
-                "  ( sleep $((secs + \(slack))); kill -TERM -$pid 2>/dev/null ) &",
+                // Asks it to end at its limit or once `cancel` appears, so a run
+                // whose script died with the app is stopped by recovery's mark
+                // too.
+                #"  ( s=0; while [ $s -lt $((secs + \#(slack))) ] && [ ! -e "$d/cancel" ]; do sleep 1; s=$((s + 1)); done; kill -TERM -$pid 2>/dev/null ) >/dev/null 2>&1 &"#,
                 "  watchdog=$!",
                 // Disowned, so bash doesn't print a job notice for it into the error text.
                 "  disown $watchdog",

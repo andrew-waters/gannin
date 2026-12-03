@@ -200,9 +200,12 @@ enum SessionScript {
 
     /// The start script's line writing `ready-for-review` into the folder's
     /// `.gannin` (`folder`, a shell expression), for an issue's own session
-    /// only. Ends with a newline, as it's laid in before the next line.
+    /// only, and not one whose local review's reviewers take the place of the
+    /// second agent (`CodeSession.gateReplacesPairReview`, known before the
+    /// session starts): it has nothing to ask. Ends with a newline, as it's
+    /// laid in before the next line.
     private static func readyForReviewStep(_ session: CodeSession, directory: String, into folder: String) -> String {
-        guard session.canPairReview else { return "" }
+        guard session.canPairReview, !session.gateReplacesPairReview else { return "" }
         let script = Data(readyForReview(session, directory: directory).utf8).base64EncodedString()
         return "printf %s \(script) | base64 -d > \(folder)/ready-for-review && chmod +x \(folder)/ready-for-review\n"
     }
@@ -424,7 +427,7 @@ enum SessionBrief {
 
         var working = ["## Working here", ""]
         // The PR step repeats the review request above so it isn't skipped. A draft is fine before the review.
-        let reviewFirst = session.canPairReview ? " Before opening it as ready for review, and before CI is run on it, run `\(session.readyForReviewScript) \"<what changed and where to look>\"` and wait for its outcome (opening it as a draft first is fine)." : ""
+        let reviewFirst = session.canPairReview && !session.gateReplacesPairReview ? " Before opening it as ready for review, and before CI is run on it, run `\(session.readyForReviewScript) \"<what changed and where to look>\"` and wait for its outcome (opening it as a draft first is fine)." : ""
         if session.isInHarness, let harnessPath = session.harnessPath, let harnessRepo = session.harnessRepo {
             let folder = ".worktrees/\(session.branch)"
             // Where linked PRs were opened: likely where the code is.
@@ -448,7 +451,7 @@ enum SessionBrief {
                     : "  If the branch already exists, leave out `-b` and `origin/HEAD`. If a repo isn't under `projects/` yet, clone it there first with `gh repo clone <owner>/<name> projects/<name>`.",
                 "- If the harness has no `projects/` folder, it's the code repo too: the code is \(harnessRepo) itself. Don't work in its checkout; give it one worktree in the issue's folder the same way, with `git -C . fetch origin` and `git -C . worktree add \"$PWD/\(folder)/\(harnessRepo.split(separator: "/").last ?? "")\" -b \(session.branch) origin/HEAD`, and do everything there, the plan included.",
             ]
-            if session.canPairReview {
+            if session.canPairReview && !session.gateReplacesPairReview {
                 working.append(readyForReviewNote(session))
             }
             if !linkedRepos.isEmpty {
@@ -488,7 +491,7 @@ enum SessionBrief {
             if session.repo != reference.repo {
                 working.append("- The issue lives in \(reference.repo), which holds issues rather than code.")
             }
-            if session.canPairReview {
+            if session.canPairReview && !session.gateReplacesPairReview {
                 working.append(readyForReviewNote(session))
             }
             working.append("- When the change is ready, open a pull request with `gh pr create` and put \"Closes \(session.closingReference)\" in its body so it links to the issue.\(reviewFirst)")
