@@ -14,8 +14,12 @@ that any workflow can set up.
    - Reviewers (Claude Code specialists, or a one-shot CLI such as Junie), read only. Their findings go
      to the session; it fixes what it agrees with and answers the rest, then the reviewers look again.
    - Commands (`npm test`, `cargo clippy -- -D warnings`), which must pass.
-   - A hook holds `git push` and `gh pr create` until the gate is clear for the current commit. Push
-     Anyway overrides it, from the session's panel.
+   - A hook holds `git push`, `gh pr create` and `gh pr ready` until the gate is clear for the commit
+     being pushed, and starts a round on that repository's checkout. A push it can't place (a
+     directory from a variable, a branch that isn't checked out, a commit made earlier in the same
+     command) is held and the session told how to push so it can. If the hook can't do its job (no
+     git, no awk, a call too large to read, or, on Claude Code 2.1.295 and later, a timeout), the
+     push is blocked. Push Anyway overrides it, from the session's panel.
    - What holds the gate: blockers and majors must be fixed or answered; minors and nits go to the
      session once, as suggestions, without another round. The rounds have a cap (and time and cost caps).
 4. **On the PR.** Steps on the pull request once it's open: reviewers (as Gannin's steps after the session
