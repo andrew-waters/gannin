@@ -8,20 +8,22 @@ import Foundation
 /// round it. It keeps a session to the review; never describe it as a
 /// security boundary.
 ///
-/// The hook and Gannin talk through two files in the session's folder:
-/// - `gate-request`, written by the hook when it holds a push: a token that
-///   is new each time, the worktree and the commit, on lines of their own.
-///   Gannin runs a round on it.
+/// The hook and Gannin talk through files in the session's folder:
+/// - `gate-requests/<token>`, written by the hook when it holds a push, one
+///   file for each: a token that is new each time, the worktree and the
+///   commit, on lines of their own. Gannin runs a round on it. A file for each
+///   keeps calls held at the same moment from replacing each other's.
 /// - `gate-clear`, written by Gannin: the commits let through, one per line.
 ///   The hook lets a push of a commit listed there go.
 ///
-/// It is the hook alone: nothing reads the request yet, so it is not put in
+/// It is the hook alone: nothing reads the requests yet, so it is not put in
 /// any session's settings.
 nonisolated enum LocalReviewGate {
     /// The hook's tool: every push and pull request command is a Bash call.
     static let matcher = "Bash"
-    /// Written by the hook, read by Gannin.
-    static let requestFile = "gate-request"
+    /// The folder the hook writes its requests to, a file for each, named by
+    /// its token; read by Gannin.
+    static let requestsFolder = "gate-requests"
     /// Written by Gannin, read by the hook.
     static let clearFile = "gate-clear"
     /// Seconds Claude Code lets the hook run, well over what reading even a
@@ -95,12 +97,23 @@ nonisolated enum LocalReviewGate {
     /// shell, `git subtree push` or `gh api` gets round it, as does
     /// `gh pr create --head <other branch>`, and so does a plain `git push`
     /// that the repository's configuration makes push more than the checked
-    /// out branch (`push.default=matching`, `remote.<name>.push`). A push
+    /// out branch (`push.default=matching`, `remote.<name>.push`), and so do
+    /// `gh pr ready <number or branch>`, which is reviewed as the checked out
+    /// commit like `gh pr ready`, though it names another pull request. A push
     /// with `--recurse-submodules=on-demand` (or `only`) sends submodule
-    /// commits no round has seen. A call too large to read in the time the
-    /// hook has (more than 40 pushes, more than 1000 command substitutions, or
-    /// a size times their number past a limit) is held, whatever it holds,
-    /// with a message saying so. The hook follows the shell's quoting only as far as it needs to: a `case`
+    /// commits no round has seen.
+    ///
+    /// A call too large to read in the time the hook has is held, whatever it
+    /// holds, with a message saying which limit it is past: more than 400,000
+    /// bytes of JSON; more than 3000 commands, 10 pushes, 20 refspecs in all or
+    /// 1000 command substitutions; a command of more than 4000 words; a word of
+    /// more than 5000 quotes and escapes. Each is checked before the work it
+    /// bounds, and what is under them is read in time that grows with the size
+    /// of the call (git runs are the largest cost, and the pushes and refspecs
+    /// bound them). A Claude Code before 2.1.295, without `onFailure: "block"`,
+    /// lets a call through when the hook is cancelled at its timeout.
+    ///
+    /// The hook follows the shell's quoting only as far as it needs to: a `case`
     /// pattern's `)` inside a `$( )` ends it early, and a `cd` in one
     /// element of a pipeline carries on past it. It also takes a `cd` to
     /// happen when it may not: after `false && cd /tmp; git push` the push
@@ -139,15 +152,10 @@ nonisolated enum LocalReviewGate {
     ///   clear, isn't held for HEAD.
     /// - A request whose worktree has a line break in its name is not written
     ///   (the file has a line a field): the call is held and Claude is told.
-    /// - Every call writes the same request file, so of calls held at about
-    ///   the same time only the last write is there for Gannin to read. After
-    ///   writing, the hook reads the file back: a call whose request has been
-    ///   replaced is told to push again, and one that finds its own request, or
-    ///   no file (Gannin has taken it already), is told a round has started.
-    ///   The read-back narrows that window and doesn't close it: a request
-    ///   replaced after the read-back is lost with its call told a round has
-    ///   started. That call's findings reach the session through the round
-    ///   that did start, and a push after them asks again.
+    /// - Each call writes a request file of its own (under a dot name, then
+    ///   moved to the token's name), so calls held at the same time leave one
+    ///   request each for Gannin to read. A call whose request can't be
+    ///   written is told so.
     /// - A push after a `git commit` (or a checkout of a branch or commit, a
     ///   pull, `gh pr checkout`, `git update-ref`, `git branch -f` or anything
     ///   else that moves HEAD) in the same call, in the same repository, is
@@ -178,7 +186,10 @@ nonisolated enum LocalReviewGate {
     ///   the review couldn't start, not that it has.
     static func hookCommand(directory: String) -> String {
         let script = Data(("dir=\(directory)\n" + check).utf8).base64EncodedString()
-        return #"s=$(printf %s \#(script) | base64 -d) && [ -n "$s" ] && bash -c "$s" || { echo "Gannin's local review couldn't run here, so this is blocked to be safe." >&2; exit 2; }"#
+        // The script exits 0 (let through or a JSON denial) or 2 (blocked, with
+        // its own message on stderr); anything else means it didn't run as
+        // written, and only then does the wrapper say so.
+        return #"s=$(printf %s \#(script) | base64 -d); if [ -n "$s" ]; then bash -c "$s"; r=$?; case $r in 0|2) exit $r ;; esac; fi; echo "Gannin's local review couldn't run here, so this is blocked to be safe." >&2; exit 2"#
     }
 
     /// The hook's script, run with the tool call's JSON on standard input.
@@ -190,11 +201,17 @@ nonisolated enum LocalReviewGate {
     # such text in it would go unread.
     export LC_ALL=C
     IFS= read -r -d '' input
+    # Held before anything reads it: every step of reading is linear in the size
+    # of the call, and this is what keeps that well inside the hook's time.
+    if [ ${#input} -gt 400000 ]; then
+      printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"This call is larger than Gannin'"'"'s local review reads (400,000 bytes), so it is blocked to be safe. Split it into smaller calls."}}'
+      exit 0
+    fi
     # Never decide from the raw JSON that a call has no push in it: quotes and
     # backslashes can split a word (`git pu''sh`) so that it reads as no word
     # at all until the command is split into words below.
     need() {
-      command -v "$1" >/dev/null 2>&1 || { echo "Gannin's local review needs $1, which isn't on this box." >&2; exit 1; }
+      command -v "$1" >/dev/null 2>&1 || { echo "Gannin's local review needs $1, which isn't on this box, so this is blocked to be safe." >&2; exit 2; }
     }
     need sed; need awk
     gitok=0
@@ -202,7 +219,7 @@ nonisolated enum LocalReviewGate {
     needgit() {
       [ "$gitok" = 1 ] && return
       need git
-      git --version >/dev/null 2>&1 || { echo "Gannin's local review couldn't run git here." >&2; exit 1; }
+      git --version >/dev/null 2>&1 || { echo "Gannin's local review couldn't run git here, so this is blocked to be safe." >&2; exit 2; }
       gitok=1
     }
     set -f
@@ -213,7 +230,8 @@ nonisolated enum LocalReviewGate {
     # and all. It reads the JSON's strings and brackets, so a key of the same
     # name in a string or deeper in the call isn't taken for one of these.
     jsonpick='
-    { s = s " " $0 }
+    BEGIN { RS = "\034" }
+    { s = s (NR > 1 ? "\034" : "") $0 }
     END {
       n = length(s); depth = 0; key = ""; haskey = 0
       for (i = 1; i <= n; i++) {
@@ -234,7 +252,7 @@ nonisolated enum LocalReviewGate {
           }
           v = substr(s, vs, i - vs)
           k = i + 1
-          while (k <= n && index(" \t\r", substr(s, k, 1)) > 0) k++
+          while (k <= n && index(" \t\r\n", substr(s, k, 1)) > 0) k++
           if (substr(s, k, 1) == ":") { key = v; haskey = 1; i = k }
           else if (haskey) {
             haskey = 0
@@ -318,17 +336,50 @@ nonisolated enum LocalReviewGate {
     # in the body of a here-document that expands, its newlines written as \005.
     # A line of \001 means its quotes or brackets don't pair up.
     split='
+    # A newline inside a quoted word is written as \005 (the reader turns it
+    # back before it reads the word as a script), so the word stays one word.
+    # A segment with more than `maxwords` words, or a word with more than
+    # `maxpieces` quotes and escapes in it, sets `big`: appending to a string
+    # copies it, so both grow as the square of their size.
     function word() {
       if (inw) {
-        gsub(/\n/, " ", w)
+        gsub(/\n/, "\005", w)
         if (drop) { if (hd) { delim = w; dq = wq; hd = 0 }; drop = 0 }
-        else seg = seg (seg == "" ? "" : "\037") w
+        else { seg = seg (seg == "" ? "" : "\037") w; if (++nw > maxwords) big = 1 }
       }
-      w = ""; inw = 0; wq = 0
+      w = ""; inw = 0; wq = 0; npieces = 0
     }
-    function flush() { word(); if (seg != "") print seg; seg = ""; drop = 0; hd = 0 }
+    function flush() { word(); if (seg != "") print seg; seg = ""; nw = 0; drop = 0; hd = 0 }
     function enter() { flush(); print "\002"; pd++ }
     function leave() { flush(); if (pd > 0) { print "\003"; pd-- } }
+    # A `$(` or backtick opened where the word read so far, the quote it is in
+    # and a pending redirection are saved, to be taken up again by subpop when
+    # it ends: the command around it is one command, whatever is in it. The
+    # \007 that marks the substitution in the word is added by the caller.
+    function subpush(k) {
+      sp++; sseg[sp] = seg; sw[sp] = w; sqt[sp] = q; sdrop[sp] = drop; shd[sp] = hd; swq[sp] = wq; dep[sp] = 0; kind[sp] = k
+      seg = ""; w = ""; inw = 0; q = ""; drop = 0; hd = 0; wq = 0
+      print "\002"; pd++
+    }
+    function subpop() {
+      leave()
+      seg = sseg[sp]; w = sw[sp]; inw = 1; q = sqt[sp]; drop = sdrop[sp]; hd = shd[sp]; wq = swq[sp]; sp--
+    }
+    # A `$` or backtick that is text, not a substitution (in single quotes or
+    # escaped), is written as \016 or \017 so that it is not read as one later.
+    function lit(t) { gsub(/\$/, "\016", t); gsub(/`/, "\017", t); return t }
+    # Where each ( in text t is closed by a ), in out: found once for the whole
+    # text, so that no ( has to search the rest of it.
+    function pairs(t, out,   m, k, chunk, ps, stk) {
+      split("", out); m = length(t); ps = 0
+      for (k = 1; k <= m; k++) {
+        chunk = substr(t, k, 4096)
+        if (!match(chunk, /[()]/)) { k += length(chunk) - 1; continue }
+        k += RSTART - 1
+        if (substr(t, k, 1) == "(") stk[++ps] = k
+        else if (ps > 0) { out[stk[ps]] = k; ps-- }
+      }
+    }
     # How many characters, up to and with the closing one (a regular expression
     # in `endre`), the command at p is when it is `git branch --show-current` or
     # `git rev-parse --abbrev-ref HEAD`, which print the checked out branch;
@@ -340,14 +391,10 @@ nonisolated enum LocalReviewGate {
     }
     # Where the `((` at p ends, when what is there reads as arithmetic (it ends
     # in `))`), else 0. Its `<<` is a shift, not a here-document.
-    function arithend(p,   d, e, ch) {
-      d = 0
-      for (e = p; e <= n; e++) {
-        ch = substr(s, e, 1)
-        if (ch == "(") d++
-        else if (ch == ")") { d--; if (d == 0) break }
-      }
-      if (e > n || substr(s, e - 1, 1) != ")") return 0
+    function arithend(p,   e) {
+      if (!(p in mclose)) return 0
+      e = mclose[p]
+      if (substr(s, e - 1, 1) != ")") return 0
       return e
     }
     # The commands in the arithmetic that the `((` at p begins and e ends: the
@@ -361,8 +408,9 @@ nonisolated enum LocalReviewGate {
     # Newlines in a command are written as \005 to keep it on its line. Only
     # those of a command found are changed: a gsub over the whole body is
     # quadratic in its size.
-    function hdbody(b,   m, k, e, ch, d, t, chunk) {
+    function hdbody(b,   m, k, e, ch, d, t, chunk, bclose) {
       m = length(b)
+      pairs(b, bclose)
       for (k = 1; k <= m; k++) {
         # Jump to the next character that matters: stepping over a long body a
         # character at a time is quadratic in its length.
@@ -372,12 +420,7 @@ nonisolated enum LocalReviewGate {
         ch = substr(b, k, 1)
         if (ch == "\\") { k++; continue }
         if (ch == "$" && substr(b, k + 1, 1) == "(") {
-          d = 0
-          for (e = k + 1; e <= m; e++) {
-            ch = substr(b, e, 1)
-            if (ch == "(") d++
-            else if (ch == ")") { d--; if (d == 0) break }
-          }
+          e = ((k + 1) in bclose) ? bclose[k + 1] : m + 1
           t = substr(b, k + 2, e - k - 2); gsub(/\n/, "\005", t)
           print "\004" t
           k = e
@@ -393,14 +436,19 @@ nonisolated enum LocalReviewGate {
     BEGIN { RS = "\034" }
     { s = s (NR > 1 ? "\034" : "") $0 }
     END {
+      gsub("\005", "\n", s); gsub("\016", "$", s); gsub("\017", "`", s)
       n = length(s); q = ""
+      maxwords = 4000; maxpieces = 5000
+      special = "[ \t\n\\\\\047\"$`;&|()<>#]"
+      pairs(s, mclose)
       for (i = 1; i <= n; i++) {
+        if (big) break
         # Inside quotes, text up to the next character that matters is taken in
         # chunks: appending a character at a time is quadratic in its length.
         if (q == "\047") {
           chunk = substr(s, i, 4096); k = index(chunk, "\047")
-          if (k == 0) { w = w chunk; i += length(chunk) - 1 }
-          else { w = w substr(chunk, 1, k - 1); i += k - 1; q = "" }
+          if (k == 0) { w = w lit(chunk); i += length(chunk) - 1 }
+          else { w = w lit(substr(chunk, 1, k - 1)); i += k - 1; q = "" }
           continue
         }
         if (q == "\"") {
@@ -411,26 +459,20 @@ nonisolated enum LocalReviewGate {
         c = substr(s, i, 1)
         if (q == "\"") {
           if (c == "\"") q = ""
-          else if (c == "\\" && i < n && index("\"\\$`\n", substr(s, i + 1, 1))) { i++; if (substr(s, i, 1) != "\n") w = w substr(s, i, 1) }
+          else if (c == "\\" && i < n && index("\"\\$`\n", substr(s, i + 1, 1))) { i++; if (++npieces > maxpieces) big = 1; if (substr(s, i, 1) != "\n") w = w lit(substr(s, i, 1)) }
           else if (c == "$" && substr(s, i + 1, 2) == "((" && (e = arithend(i + 1)) > 0) { arith(i + 1, e); w = w "0"; i = e }
           else if (c == "$" && substr(s, i + 1, 1) == "(" && (hm = headsub(i + 2, "\\)")) > 0) { w = w "\010"; i += 1 + hm }
           else if (c == "`" && (hm = headsub(i + 1, "`")) > 0) { w = w "\010"; i += hm }
-          else if (c == "$" && i < n && substr(s, i + 1, 1) == "(") {
-            i++; w = w "\007"; sp++; sseg[sp] = seg; sw[sp] = w; dep[sp] = 0; kind[sp] = "p"
-            seg = ""; w = ""; inw = 0; q = ""; print "\002"; pd++
-          }
-          else if (c == "`") {
-            w = w "\007"; sp++; sseg[sp] = seg; sw[sp] = w; dep[sp] = 0; kind[sp] = "b"
-            seg = ""; w = ""; inw = 0; q = ""; print "\002"; pd++
-          }
+          else if (c == "$" && i < n && substr(s, i + 1, 1) == "(") { i++; w = w "\007"; subpush("p") }
+          else if (c == "`") { w = w "\007"; subpush("b") }
           else w = w c
           continue
         }
-        if (c == "\\") { wq = 1; i++; if (i <= n && substr(s, i, 1) != "\n") { w = w substr(s, i, 1); inw = 1 }; continue }
+        if (c == "\\") { wq = 1; i++; if (++npieces > maxpieces) big = 1; if (i <= n && substr(s, i, 1) != "\n") { w = w lit(substr(s, i, 1)); inw = 1 }; continue }
         # A dollar sign before a quote is dropped: the quote is read as a plain
         # one, and the escapes a `$` and single quote allow are not followed.
         if (c == "$" && i < n && index("\047\"", substr(s, i + 1, 1))) continue
-        if (c == "\047" || c == "\"") { q = c; inw = 1; wq = 1; continue }
+        if (c == "\047" || c == "\"") { q = c; inw = 1; wq = 1; if (++npieces > maxpieces) big = 1; continue }
         if (c == " " || c == "\t") { word(); continue }
         if (c == "\n") {
           flush()
@@ -442,30 +484,35 @@ nonisolated enum LocalReviewGate {
             if (k == 0) { body = substr(rest, 2, length(rest) - 2); i = n }
             else { body = substr(rest, 2, k - 1); i += k + length(delim); if (i > n) i = n }
             if (dq) body = ""
-          } else while (delim != "" && i < n) {
-            rest = substr(s, i + 1); j = index(rest, "\n")
-            line = j ? substr(rest, 1, j - 1) : rest
-            i = j ? i + j : n
-            if (strip) sub(/^\t+/, "", line)
-            if (line == delim) break
-            if (!dq) body = body line "\005"
+          } else if (delim != "" && i < n) {
+            # A `<<-` body, whose delimiter line may start with tabs: the body
+            # is the text up to that line, taken at the end in one piece. Each
+            # line is found in a chunk of the text, not by copying the rest of
+            # it.
+            bs = i + 1; be = n
+            while (i < n) {
+              chunk = substr(s, i + 1, 4096); j = index(chunk, "\n")
+              if (j == 0 && i + 4096 < n) { chunk = substr(s, i + 1); j = index(chunk, "\n") }
+              line = j ? substr(chunk, 1, j - 1) : chunk
+              prev = i
+              i = j ? i + j : n
+              sub(/^\t+/, "", line)
+              if (line == delim) { be = prev; break }
+            }
+            if (!dq && be >= bs) body = substr(s, bs, be - bs + 1)
           }
           if (body != "") hdbody(body)
           delim = ""; strip = 0; dq = 0
           continue
         }
-        # The end of a `$(` or backtick opened inside double quotes takes up the
-        # quoted word it was in again.
+        # The end of a `$(` or backtick takes up the word (and quote) it was in
+        # again, so the words after it are part of the same command.
         if (c == ")" && sp > 0 && kind[sp] == "p") {
-          leave()
-          if (dep[sp] > 0) dep[sp]--
-          else { seg = sseg[sp]; w = sw[sp]; inw = 1; q = "\""; sp-- }
+          if (dep[sp] > 0) { dep[sp]--; leave() }
+          else subpop()
           continue
         }
-        if (c == "`" && sp > 0 && kind[sp] == "b") {
-          leave(); seg = sseg[sp]; w = sw[sp]; inw = 1; q = "\""; sp--
-          continue
-        }
+        if (c == "`" && sp > 0 && kind[sp] == "b") { subpop(); continue }
         if (c == "(") {
           if (substr(s, i + 1, 1) == "(" && seg == "" && !inw && (e = arithend(i)) > 0) { arith(i, e); i = e; continue }
           if (sp > 0) dep[sp]++
@@ -474,13 +521,9 @@ nonisolated enum LocalReviewGate {
         if (c == ")") { leave(); continue }
         if (c == "$" && substr(s, i + 1, 2) == "((" && (e = arithend(i + 1)) > 0) { arith(i + 1, e); w = w "0"; inw = 1; i = e; continue }
         if (c == "$" && substr(s, i + 1, 1) == "(" && (hm = headsub(i + 2, "\\)")) > 0) { w = w "\010"; inw = 1; i += 1 + hm; continue }
-        if (c == "`" && !bt && (hm = headsub(i + 1, "`")) > 0) { w = w "\010"; inw = 1; i += hm; continue }
-        if (c == "$" && i < n && substr(s, i + 1, 1) == "(") { if (sp > 0) dep[sp]++; w = w "\007"; inw = 1; enter(); i++; continue }
-        if (c == "`") {
-          if (bt) { leave(); bt = 0 }
-          else { w = w "\007"; inw = 1; enter(); bt = 1 }
-          continue
-        }
+        if (c == "`" && (hm = headsub(i + 1, "`")) > 0) { w = w "\010"; inw = 1; i += hm; continue }
+        if (c == "$" && i < n && substr(s, i + 1, 1) == "(") { i++; w = w "\007"; subpush("p"); continue }
+        if (c == "`") { w = w "\007"; subpush("b"); continue }
         if (index(";&|", c)) { flush(); continue }
         if (c == "#" && !inw) { while (i < n && substr(s, i + 1, 1) != "\n") i++; continue }
         if (c == "<" || c == ">") {
@@ -494,10 +537,15 @@ nonisolated enum LocalReviewGate {
           drop = 1
           continue
         }
-        w = w c; inw = 1
+        # The rest of a plain run, up to the next character that matters, is
+        # taken at once.
+        run = 0
+        if (i < n) { chunk = substr(s, i + 1, 4096); run = match(chunk, special) ? RSTART - 1 : length(chunk) }
+        w = w c (run > 0 ? substr(s, i + 1, run) : ""); inw = 1; i += run
       }
+      if (big) { print "\006"; exit }
       flush()
-      if (q != "" || sp > 0 || bt) print "\001"
+      if (q != "" || sp > 0) print "\001"
     }'
     # A call whose tool, or whose command when it is a Bash call, can't be read
     # (no JSON, no such field) is held: there is no telling what it runs.
@@ -524,6 +572,9 @@ nonisolated enum LocalReviewGate {
           '${HOME}'|'${HOME}/'*) [ -n "$HOME" ] || return 1; p=$HOME${p#'${HOME}'} ;;
         esac
         case "$p" in *'$'*|*'`'*|*$'\007'*|*$'\010'*|"~"*) return 1 ;; esac
+        # A `$` or backtick that was in single quotes, or escaped, is part of
+        # the name.
+        p=${p//$'\016'/'$'}; p=${p//$'\017'/'`'}
       fi
       [ -n "$p" ] || return 1
       case "$p" in /*) ;; *) [ -n "$1" ] || return 1; p=$1/$p ;; esac
@@ -554,13 +605,28 @@ nonisolated enum LocalReviewGate {
     held=""; heldsha=""; unsure=0; early=0; elsewhere=0
     # A refspec that can't be evaluated (`undet`), and how many pushes were
     # read, which is capped (`toomany`) because each costs several git runs.
-    undet=0; toomany=0; npush=0
+    undet=0; npush=0
+    # How many commands were read, which is capped for the same reason, and
+    # whether an earlier command set `GIT_DIR` or `GIT_WORK_TREE` for the shell,
+    # which moves every git command after it to a repository it doesn't name.
+    nseg=0; nrefs=0; gitenv=0
+    # Where a `$(git branch --show-current)` in the push being read runs.
+    bsub=""
     # The directories an earlier command of the call moved HEAD in (`git commit`,
     # a checkout, `gh pr checkout` and the like), or all of them (`movedall`)
-    # when the directory of one couldn't be worked out. A push after one in the
-    # same repository would push a commit that isn't made yet.
+    # when the directory of one couldn't be worked out or there are too many to
+    # compare with each push. A push after one in the same repository would push
+    # a commit that isn't made yet.
     movedin=(); movedall=0
-    mark() { if [ -n "$1" ]; then movedin[${#movedin[@]}]=$1; else movedall=1; fi; }
+    mark() {
+      local m
+      [ -n "$1" ] || { movedall=1; return; }
+      for m in "${movedin[@]}"; do [ "$m" = "$1" ] && return; done
+      if [ ${#movedin[@]} -ge 5 ]; then movedall=1; else movedin[${#movedin[@]}]=$1; fi
+    }
+    # Reads a push from directory $1; the substitutions in it run where the shell
+    # is, which `env -C` doesn't change for them.
+    pushin() { bsub=$here; [ "$chg" = 1 ] && bsub=$outer; push "$1"; }
     # Whether the `git checkout` or `git reset` whose words are w (n of them),
     # with its subcommand at index $2, moves HEAD. Paths (after `--`, or `.`, or
     # more than one word for `reset`) restore files and leave it where it is. Any
@@ -658,6 +724,9 @@ nonisolated enum LocalReviewGate {
     # in it (marked \007) is read as a push of other branches too.
     push() {
       local sha r src dst t top phys m up cur alld=1 named=0 other=0
+      # Counted before any git runs: each push costs several of them.
+      npush=$((npush + 1))
+      [ $npush -gt 10 ] && deny "This call has more than 10 pushes in it, more than Gannin's local review reads in the time it has, so it is blocked to be safe. Push in smaller calls."
       if [ "$movedall" = 1 ]; then early=1; return; fi
       if [ ${#movedin[@]} -gt 0 ]; then
         [ -n "$1" ] || { early=1; return; }
@@ -671,10 +740,8 @@ nonisolated enum LocalReviewGate {
       [ -n "$1" ] || { unsure=1; return; }
       needgit
       git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 0
-      # Inside a repository's `.git` folder there is no worktree to review.
-      [ "$(git -C "$1" rev-parse --is-inside-git-dir 2>/dev/null)" = true ] && { unsure=1; return; }
-      npush=$((npush + 1))
-      [ $npush -gt 40 ] && { toomany=1; return; }
+      # Inside a repository's `.git` folder (or in a bare repository) git has
+      # no top level to name, which is held as a push of an unknown repository.
       phys=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || phys=""
       [ -n "$phys" ] || { unsure=1; return; }
       # The top level spelt as the directory was reached (`--show-cdup` up from
@@ -693,6 +760,8 @@ nonisolated enum LocalReviewGate {
           case "${r#+}" in :?*) ;; *) alld=0 ;; esac
         done
         [ $alld = 1 ] && return 0
+        nrefs=$((nrefs + ${#prefs[@]}))
+        [ $nrefs -gt 20 ] && deny "This call names more than 20 branches or refspecs to push in all, more than Gannin's local review reads in the time it has (each is looked up with git), so it is blocked to be safe. Push fewer at a time."
         cur=""
         for r in "${prefs[@]}"; do
           r=${r#+}
@@ -702,10 +771,14 @@ nonisolated enum LocalReviewGate {
             :?*) continue ;;
           esac
           # `$(git branch --show-current)` was read as the checked out branch.
+          # It is read where the substitution runs (`bsub`), which is not where
+          # `git -C` makes the push run.
           if [[ $r == *$'\010'* ]]; then
-            if [ -z "$cur" ]; then cur=$(git -C "$top" branch --show-current 2>/dev/null); [ -n "$cur" ] || cur=HEAD; fi
+            [ -n "$bsub" ] || { unsure=1; return; }
+            if [ -z "$cur" ]; then cur=$(git -C "$bsub" branch --show-current 2>/dev/null); [ -n "$cur" ] || cur=HEAD; fi
             r=${r//$'\010'/$cur}
           fi
+          r=${r//$'\016'/'$'}; r=${r//$'\017'/'`'}
           src=${r%%:*}; dst=""
           case "$r" in *:*) dst=${r#*:} ;; esac
           case "$src" in ""|HEAD|@) other=1; continue ;; esac
@@ -729,8 +802,14 @@ nonisolated enum LocalReviewGate {
     # a subshell or a command substitution lasts to its end, as in the shell.
     scan() {
       local segs seg w n i j a b cmd sub d f wrap wname dur saved pgd pwt k skip nth t chg outer pre sv sn cmdline qw IFS=$'\n'
-      local stk; stk=(); chg=0
-      segs=$(printf '%s' "$1" | awk "$split") || { unsure=1; return; }
+      local stk text; stk=(); chg=0
+      # Text that is a script (what `bash -c`, `eval` and `env -S` are given)
+      # comes with its newlines as \005 and its `$` and backticks that were
+      # quoted as \016 and \017; the split writes them as they are in the
+      # script. (A bash 3.2 substitution of them is quadratic in the text.)
+      text=$1
+      segs=$(printf '%s' "$text" | awk "$split") || { unsure=1; return; }
+      case "$segs" in *$'\006'*) deny "This call is too large or too tangled (a command of more than 4000 words, or a word of more than 5000 quotes and escapes) for Gannin's local review to read in the time it has, so it is blocked to be safe. Split it into smaller calls." ;; esac
       for seg in $segs; do
         # The directory an `env -C` gave the last command was for it alone.
         if [ "$chg" = 1 ]; then here=$outer; chg=0; fi
@@ -740,11 +819,13 @@ nonisolated enum LocalReviewGate {
             k=${#stk[@]}
             if [ $k -gt 0 ]; then here=${stk[$((k-1))]}; unset "stk[$((k-1))]"; fi
             continue ;;
-          $'\004'*) t=${seg#$'\004'}; t=${t//$'\005'/$'\n'}; saved=$here; scan "$t"; here=$saved; continue ;;
+          $'\004'*) t=${seg#$'\004'}; saved=$here; scan "$t"; here=$saved; continue ;;
         esac
+        nseg=$((nseg + 1))
+        [ $nseg -gt 3000 ] && deny "This call has more than 3000 commands in it, more than Gannin's local review reads in the time it has, so it is blocked to be safe. Split it into smaller calls."
         # Words split wrongly could hide a push, so one that may be in there is
         # held as one it can't place.
-        if [ "$seg" = $'\001' ]; then case "$1" in *git*push*|*gh*pr*) unsure=1 ;; esac; continue; fi
+        if [ "$seg" = $'\001' ]; then case "$text" in *git*push*|*gh*pr*) unsure=1 ;; esac; continue; fi
         IFS=$us; w=($seg); IFS=$'\n'
         n=${#w[@]}; i=0; wrap=0; wname=""; dur=0; pgd=""; pwt=""
         prefs=(); pall=0; pdel=0
@@ -755,7 +836,9 @@ nonisolated enum LocalReviewGate {
         # or `sudo -D` names is the one the command runs in, for it alone.
         while [ $i -lt $n ]; do
           a=${w[$i]}
-          b=$a; case "$a" in -*) ;; *) b=${a##*/} ;; esac
+          # Stripping a path off a word is quadratic in its length in bash 3.2,
+          # and no command's name is longer than this.
+          b=$a; case "$a" in -*) ;; *) [ ${#a} -gt 1000 ] || b=${a##*/} ;; esac
           if [[ $a =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
             case "$a" in GIT_DIR=*) pgd=${a#GIT_DIR=} ;; GIT_WORK_TREE=*) pwt=${a#GIT_WORK_TREE=} ;; esac
             i=$((i+1)); continue
@@ -803,17 +886,30 @@ nonisolated enum LocalReviewGate {
                 env:-C?*|sudo:-D?*)
                   [ $chg = 1 ] || outer=$here; chg=1
                   here=$(resolvec "$here" "${a#-?}") || here="" ;;
-                env:-[uPa]|env:--unset|env:--argv0|sudo:-[ugChprtURT]|sudo:--user|sudo:--group|nice:-n|exec:-a|timeout:-s|timeout:-k|xargs:-[nILPdEsJRS]|time:-[fo]|caffeinate:-[tw]|stdbuf:-[ioe]|stdbuf:--input|stdbuf:--output|stdbuf:--error|arch:-[de]|arch:-arch|arch:-family|xcrun:-sdk|xcrun:--sdk|xcrun:-toolchain|xcrun:--toolchain) i=$((i+1)) ;;
+                env:-[uPa]|env:--unset|env:--argv0|sudo:-[ugChprtURT]|sudo:--user|sudo:--group|nice:-n|exec:-a|timeout:-s|timeout:-k|xargs:-[nILPdEsJRS]|time:-[fo]|caffeinate:-[tw]|timeout:--signal|timeout:--kill-after|nice:--adjustment|stdbuf:-[ioe]|stdbuf:--input|stdbuf:--output|stdbuf:--error|arch:-[de]|arch:-arch|arch:-family|xcrun:-sdk|xcrun:--sdk|xcrun:-toolchain|xcrun:--toolchain) i=$((i+1)) ;;
               esac ;;
             *) if [ $wrap = 1 ] && [ $dur = 1 ]; then dur=0; else break; fi ;;
           esac
           i=$((i+1))
         done
-        [ $i -lt $n ] || continue
-        cmd=${w[$i]##*/}
+        # Only assignments: a `GIT_DIR=` or `GIT_WORK_TREE=` among them stays set
+        # for the commands after it.
+        if [ $i -ge $n ]; then [ -z "$pgd$pwt" ] || gitenv=1; continue; fi
+        cmd=${w[$i]}
+        [ ${#cmd} -gt 1000 ] || cmd=${cmd##*/}
         # The filesystem here doesn't tell GIT from git, so the shell runs both.
         case "$cmd" in [Gg][Ii][Tt]) cmd=git ;; [Gg][Hh]) cmd=gh ;; esac
+        # A command word that is a substitution (`$(which git) push`) can be
+        # anything: held when a word that a push or pull request command has
+        # follows it.
         case "$cmd" in
+          *$'\007'*)
+            for ((k = i + 1; k < n; k++)); do case "${w[$k]}" in push|pr|ready|create|new) unsure=1 ;; esac; done
+            continue ;;
+        esac
+        case "$cmd" in
+          export|declare|typeset|readonly)
+            for ((k = i + 1; k < n; k++)); do case "${w[$k]}" in GIT_DIR|GIT_DIR=*|GIT_WORK_TREE|GIT_WORK_TREE=*) gitenv=1 ;; esac; done ;;
           cd|pushd)
             d="~"; j=$((i+1))
             while [ $j -lt $n ]; do
@@ -845,8 +941,10 @@ nonisolated enum LocalReviewGate {
                 */.git) d=$(resolve "$d" "${pgd%/.git}") || d="" ;;
                 *) d="" ;;
               esac
+            elif [ "$gitenv" = 1 ]; then d=""
             fi
             case "$sub" in
+              *$'\007'*) unsure=1 ;;
               push)
                 prefs=(); pall=0; pdel=0; skip=0; nth=0; k=$((j+1))
                 # Indexed, not `"${w[@]:$k}"`: with a newline for IFS, the Mac's
@@ -876,7 +974,7 @@ nonisolated enum LocalReviewGate {
                     *) nth=$((nth+1)); [ $nth -gt 1 ] && prefs+=("$a") ;;
                   esac
                 done
-                push "$d" ;;
+                pushin "$d" ;;
               update-ref|symbolic-ref) mark "$d" ;;
               branch)
                 for ((k = j + 1; k < n; k++)); do
@@ -888,18 +986,19 @@ nonisolated enum LocalReviewGate {
           gh)
             j=$((i+1))
             while [ $j -lt $n ]; do case "${w[$j]}" in -R|--repo|--hostname) j=$((j+2)) ;; -*) j=$((j+1)) ;; *) break ;; esac; done
-            [ "${w[$j]}" = pr ] || continue
+            case "${w[$j]}" in pr) ;; *$'\007'*) unsure=1; continue ;; *) continue ;; esac
             j=$((j+1))
             while [ $j -lt $n ]; do case "${w[$j]}" in -R|--repo) j=$((j+2)) ;; -*) j=$((j+1)) ;; *) break ;; esac; done
             case "${w[$j]}" in
               checkout|co) mark "$here" ;;
               create|new)
                 ghhelp "$j" && continue
-                push "$here" ;;
+                pushin "$here" ;;
               ready)
                 ghhelp "$j" && continue
                 for ((k = j + 1; k < n; k++)); do [ "${w[$k]}" = --undo ] && continue 2; done
-                push "$here" ;;
+                pushin "$here" ;;
+              *$'\007'*) unsure=1 ;;
             esac ;;
           bash|sh|zsh|dash|ksh)
             j=$((i+1))
@@ -924,16 +1023,16 @@ nonisolated enum LocalReviewGate {
       printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
       exit 0
     }
-    # Reading a call costs time that grows with its size times the number of
-    # command substitutions and `((` in it (each `((` may be searched for its
-    # end across the rest of the call), and about 3 ms for each substitution in
-    # a here-document. A call past these limits is held rather than read, so
-    # the hook can't run past its timeout, where a blocked call would depend on
-    # the setting's `onFailure`.
+    # Reading a call is linear in its size, with a cost for each command
+    # (a few ms for a `cd`), push (several git runs) and each substitution in a
+    # here-document (an awk run). Each has a limit that is checked before the
+    # work it bounds (the call's size at the start, the commands and pushes as
+    # they are met, the substitutions here), and a call past one is held, with
+    # a message saying which, rather than read.
     subs=$(printf '%s' "$cmd" | awk 'BEGIN { RS = "\034" } { s = s $0 } END { print gsub(/\$\(|`|\(\(/, "&", s) }')
     case "$subs" in ""|*[!0-9]*) subs=0 ;; esac
-    if [ "$subs" -gt 1000 ] || [ $(( (subs + 1) * ${#cmd} )) -gt 50000000 ]; then
-      deny "This call is too large, or has too many command substitutions, for Gannin's local review to read in the time it has, so it is blocked to be safe. Split it into smaller calls."
+    if [ "$subs" -gt 1000 ]; then
+      deny "This call has more than 1000 command substitutions in it, more than Gannin's local review reads in the time it has, so it is blocked to be safe. Split it into smaller calls."
     fi
     here=$(resolve "" "$cwd" literal) || here=""
     start=$here
@@ -941,22 +1040,21 @@ nonisolated enum LocalReviewGate {
     # Writes a request for a round on commit $2 in directory $1, or holds the
     # call saying why it couldn't.
     ask() {
-      local tmp="$dir/gate-request.$$.$RANDOM" token="$(date +%s)-$$-$RANDOM" first
+      local tmp token
       # The request is a line a field, so a folder name with a line break in it
       # can't be written.
       case "$1" in
         *$'\n'*|*$'\r'*) deny "This is held, but Gannin's local review can't take a folder whose name has a line break in it. Push from a checkout whose path has none." ;;
       esac
       need mkdir; need mv; need date; need rm
-      if mkdir -p "$dir" 2>/dev/null && printf '%s\n%s\n%s\n' "$token" "$1" "$2" 2>/dev/null > "$tmp" && mv -f "$tmp" "$dir/gate-request" 2>/dev/null; then
-        # Every call writes the same file, so a push asked for at the same
-        # moment by another call may have replaced this request: Gannin only
-        # reviews the one it reads. A file that is gone has been taken by
-        # Gannin already.
-        first=""
-        [ -e "$dir/gate-request" ] && IFS= read -r first < "$dir/gate-request" 2>/dev/null
-        { [ "$first" = "$token" ] || [ ! -e "$dir/gate-request" ]; } && return 0
-        deny "This is held, but another push was held at the same moment and Gannin's local review takes one at a time, so it hasn't started on this one. Push again once its findings arrive, in a call of its own."
+      token="$(date +%s)-$$-$RANDOM"
+      # One file for each request, in a folder of their own: calls held at the
+      # same moment can't replace each other's. It is written under a name
+      # starting with a dot and moved to its own name, so Gannin never reads one
+      # that is half written.
+      tmp="$dir/gate-requests/.$token"
+      if mkdir -p "$dir/gate-requests" 2>/dev/null && printf '%s\n%s\n%s\n' "$token" "$1" "$2" 2>/dev/null > "$tmp" && mv -f "$tmp" "$dir/gate-requests/$token" 2>/dev/null; then
+        return 0
       fi
       rm -f "$tmp" 2>/dev/null
       deny "This is held, but Gannin's local review couldn't start: it can't write to this session's folder. Tell the person running the session."
@@ -965,7 +1063,6 @@ nonisolated enum LocalReviewGate {
     # The commit isn't made yet, so there is nothing to review: what is checked
     # out now may already be clear, and a request for it would let the new one go.
     [ "$early" = 1 ] && deny "This call commits (or checks out, pulls or the like) before it pushes, and Gannin's local review has to see the commit that is pushed. Do that first, then push in a call of its own."
-    [ "$toomany" = 1 ] && deny "This call has more than 40 pushes in it, more than Gannin's local review reads in the time it has. Push in smaller calls."
     [ "$undet" = 1 ] && deny "This push names what it pushes with a command substitution that Gannin's local review can't evaluate, so it can't tell what is pushed. Push with an explicit branch name (git push origin <branch>) instead."
     # Gannin reviews what is checked out, so it can't clear a branch that isn't.
     [ "$elsewhere" = 1 ] && deny "This pushes a branch that isn't the one checked out (or every branch), and Gannin's local review only covers the checked out commit. Check the branch out in its worktree, and push it from there with a plain git push."

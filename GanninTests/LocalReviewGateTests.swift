@@ -82,27 +82,39 @@ struct LocalReviewGateTests {
     /// Runs the hook on a tool call. `session` is the folder the hook writes
     /// to, the box's by default; `escapingSlashes` sends `/` as `\/`, as some
     /// JSON writers do.
-    private func decide(_ command: String, tool: String = "Bash", cwd: URL, box: Box, session: URL? = nil, escapingSlashes: Bool = false, pretty: Bool = false, environment: [String: String]? = nil) throws -> Outcome {
+    private func decide(_ command: String, tool: String = "Bash", cwd: URL, box: Box, session: URL? = nil, escapingSlashes: Bool = false, pretty: Bool = false, environment: [String: String]? = nil, runningIn: URL? = nil) throws -> Outcome {
         let input: [String: Any] = ["session_id": "s", "cwd": cwd.path, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ["command": command, "description": "d"]]
         var options: JSONSerialization.WritingOptions = escapingSlashes ? [] : [.withoutEscapingSlashes]
         if pretty { options.insert(.prettyPrinted) }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: input, options: options), as: UTF8.self)
-        return try decide(json: Data(json.utf8), box: box, session: session, environment: environment)
+        return try decide(json: Data(json.utf8), box: box, session: session, environment: environment, runningIn: runningIn)
     }
 
-    /// Runs the hook on JSON as it is, bytes and all.
-    private func decide(json: Data, box: Box, session: URL? = nil, environment: [String: String]? = nil) throws -> Outcome {
+    /// Runs the hook on JSON as it is, bytes and all. `runningIn` is the
+    /// hook process's own working directory (not the call's `cwd`).
+    private func decide(json: Data, box: Box, session: URL? = nil, environment: [String: String]? = nil, runningIn: URL? = nil) throws -> Outcome {
         let hook = LocalReviewGate.hookCommand(directory: SessionScript.quoted((session ?? box.session).path))
-        let result = try run("/bin/bash", ["-c", hook], inputData: json, environment: environment ?? self.environment(home: box.root))
+        let result = try run("/bin/bash", ["-c", hook], inputData: json, in: runningIn, environment: environment ?? self.environment(home: box.root))
         return Outcome(status: result.status, output: result.output, error: result.error)
     }
 
+    /// The requests on file, oldest name first. Dotfiles are requests still
+    /// being written.
+    private func requests(_ box: Box) -> [LocalReviewGate.Request] {
+        let folder = box.session.appending(path: LocalReviewGate.requestsFolder)
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        return names.compactMap { name in
+            (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)).flatMap(LocalReviewGate.request(from:))
+        }
+    }
+
+    /// The last request on file.
     private func request(_ box: Box) -> LocalReviewGate.Request? {
-        (try? String(contentsOf: box.session.appending(path: LocalReviewGate.requestFile), encoding: .utf8)).flatMap(LocalReviewGate.request(from:))
+        requests(box).last
     }
 
     private func forgetRequest(_ box: Box) {
-        try? FileManager.default.removeItem(at: box.session.appending(path: LocalReviewGate.requestFile))
+        try? FileManager.default.removeItem(at: box.session.appending(path: LocalReviewGate.requestsFolder))
     }
 
     private func clear(_ sha: String, box: Box, lineEnding: String = "\n") throws {
@@ -219,7 +231,8 @@ struct LocalReviewGateTests {
         #expect(asked.sha == box.sha)
         #expect(!asked.token.isEmpty)
         // Written whole, then moved into place: nothing else is left behind.
-        #expect(try FileManager.default.contentsOfDirectory(atPath: box.session.path) == [LocalReviewGate.requestFile])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: box.session.path) == [LocalReviewGate.requestsFolder])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: box.session.appending(path: LocalReviewGate.requestsFolder).path) == [asked.token])
     }
 
     @Test(arguments: [
@@ -833,39 +846,53 @@ struct LocalReviewGateTests {
         #expect(request(box) == nil)
     }
 
-    @Test func aRequestReplacedByAnotherCallIsNotReportedAsStarted() throws {
+    @Test func everyCallHeldAtTheSameMomentLeavesItsOwnRequest() throws {
         let box = try box()
         defer { try? FileManager.default.removeItem(at: box.root) }
-        // An `mv` that, once it has moved the request into place, has another
-        // call's request replace it, as a second hook writing at the same time would.
-        let bin = box.root.appending(path: "bin")
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        let stub = bin.appending(path: "mv")
-        try "#!/bin/sh\n/bin/mv \"$@\" || exit 1\nprintf 'other\\n/elsewhere\\nabc\\n' > '\(box.session.path)/gate-request'\n".write(to: stub, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
-        let racing = environment(home: box.root).merging(["PATH": bin.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")]) { $1 }
-        let result = try decide("git push", cwd: box.repo, box: box, environment: racing)
-        #expect(result.held, "\(result.output) \(result.error)")
-        #expect(result.reason.contains("same moment"))
-        #expect(!result.reason.contains("has started"))
-        // The one that is on file is the other call's, not this one's.
-        #expect(request(box)?.token == "other")
+        let env = environment(home: box.root)
+        let hook = LocalReviewGate.hookCommand(directory: SessionScript.quoted(box.session.path))
+        // Twenty hooks running at once, each told it has started a round: each
+        // must have a request of its own for Gannin to read.
+        var running: [(Process, Pipe)] = []
+        for _ in 0..<20 {
+            let json = try JSONSerialization.data(withJSONObject: ["tool_name": "Bash", "cwd": box.repo.path, "tool_input": ["command": "git push"]])
+            let process = Process(), stdin = Pipe(), stdout = Pipe()
+            process.executableURL = URL(filePath: "/bin/bash")
+            process.arguments = ["-c", hook]
+            process.environment = env
+            process.standardInput = stdin
+            process.standardOutput = stdout
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            stdin.fileHandleForWriting.write(json)
+            try stdin.fileHandleForWriting.close()
+            running.append((process, stdout))
+        }
+        var started = 0
+        for (process, stdout) in running {
+            let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            if output.contains("has started") { started += 1 }
+        }
+        #expect(started == 20)
+        let found = requests(box)
+        #expect(found.count == 20)
+        #expect(Set(found.map(\.token)).count == 20)
+        #expect(found.allSatisfy { $0.sha == box.sha && $0.worktree == box.repo.path })
     }
 
-    @Test func aRequestGanninTakesAtOnceIsReportedAsStarted() throws {
+    @Test func aRequestIsNotReadUntilItIsWhole() throws {
         let box = try box()
         defer { try? FileManager.default.removeItem(at: box.root) }
-        // Gannin reads and deletes the request the moment it is moved into place.
-        let bin = box.root.appending(path: "bin")
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        let stub = bin.appending(path: "mv")
-        try "#!/bin/sh\n/bin/mv \"$@\" || exit 1\n/bin/rm -f '\(box.session.path)/gate-request'\n".write(to: stub, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
-        let quick = environment(home: box.root).merging(["PATH": bin.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")]) { $1 }
-        let result = try decide("git push", cwd: box.repo, box: box, environment: quick)
-        #expect(result.held, "\(result.output) \(result.error)")
-        #expect(result.reason.contains("has started"), "\(result.reason)")
-        #expect(!result.reason.contains("same moment"))
+        #expect(try decide("git push", cwd: box.repo, box: box).held)
+        // The hook writes under a name starting with a dot and moves the file
+        // to its own name: none of the first is left behind, and the second is
+        // named by the token on its first line.
+        let folder = box.session.appending(path: LocalReviewGate.requestsFolder)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(names.count == 1)
+        #expect(!(names.first ?? ".").hasPrefix("."))
+        #expect(names.first == request(box)?.token)
     }
 
     @Test func everyPushInACallNeedsItsCommitClear() throws {
@@ -1030,14 +1057,32 @@ struct LocalReviewGateTests {
         #expect(result.letThrough, "\(result.output) \(result.error)")
     }
 
-    @Test func aPushAfterABigCallOrOneWithTooManyPushesIsHeldQuickly() throws {
+    @Test func aCallPastALimitIsHeldQuicklyAndSaysWhich() throws {
         let box = try box()
         defer { try? FileManager.default.removeItem(at: box.root) }
-        let pushes = String(repeating: "git push;", count: 200)
-        let arithmetic = "echo " + String(repeating: "(( ", count: 20_000) + "\ngit push"
+        let bs = "\\"
+        // The pushes are counted before git runs for any of them, so a call of
+        // thousands is held at once.
+        let manyPushes = String(repeating: "git push;", count: 2_000)
+        let arithmetic = "echo " + String(repeating: "((", count: 900) + String(repeating: "0123456789", count: 5_000) + "; git push"
         let unclosed = "echo " + String(repeating: "$(( ", count: 8_000) + "\ngit push"
-        let substitutions = "cat <<EOF\n" + String(repeating: "$(echo a) `echo b`\n", count: 2_000) + "EOF\ngit push"
-        for (name, command, reason) in [("pushes", pushes, "more than 40 pushes"), ("((", arithmetic, "too large"), ("$((", unclosed, "too large"), ("heredoc", substitutions, "too large")] {
+        let manySubstitutions = "echo " + String(repeating: "$(:)", count: 1_001) + "; git push"
+        let manyCommands = String(repeating: "echo x; ", count: 3_001) + "git push"
+        let manyWords = "echo " + String(repeating: "A ", count: 4_100) + "; git push"
+        let manyRefs = "git push origin " + (0..<21).map { "b\($0)" }.joined(separator: " ")
+        let manyEscapes = "echo " + String(repeating: bs + "a", count: 6_000) + "; git push"
+        #expect(manyEscapes.contains(bs + "a"))
+        let tooBig = "echo " + String(repeating: "a", count: 410_000)
+        for (name, command, reason) in [
+            ("pushes", manyPushes, "more than 10 pushes"),
+            ("$((", unclosed, "more than 1000 command substitutions"),
+            ("1001 substitutions", manySubstitutions, "more than 1000 command substitutions"),
+            ("commands", manyCommands, "more than 3000 commands"),
+            ("words", manyWords, "too large or too tangled"),
+            ("escapes", manyEscapes, "too large or too tangled"),
+            ("refspecs", manyRefs, "more than 20 branches"),
+            ("bytes", tooBig, "larger than"),
+        ] {
             let start = Date()
             let result = try decide(command, cwd: box.repo, box: box)
             #expect(result.held, "\(name): \(result.output) \(result.error)")
@@ -1046,8 +1091,276 @@ struct LocalReviewGateTests {
             // The hook has 60 seconds; the limits keep a call well inside them.
             #expect(Date().timeIntervalSince(start) < 20, "\(name) took \(Date().timeIntervalSince(start)) seconds")
         }
-        // Forty pushes are read.
-        #expect(try decide(String(repeating: "git push;", count: 40), cwd: box.repo, box: box).reason.contains("has started"))
+        // Just inside the limits, a call is read, whatever its shape.
+        let big = "echo " + String(repeating: "a", count: 380_000) + "; git push"
+        let moreEscapes = "echo " + String(repeating: bs + "a", count: 4_900) + "; git push"
+        let thousand = "echo " + String(repeating: "$(:)", count: 1_000) + "; git push"
+        let tenPushes = String(repeating: "git push;", count: 10)
+        let manyRefsOk = "git push origin " + (0..<20).map { "b\($0)" }.joined(separator: " ")
+        // `é` as 60,000 JSON escapes: its bytes in the command are read as a word.
+        let accents = rawCall(command: "echo " + String(repeating: bs + "u00e9", count: 60_000) + "; git push", cwd: box.repo.path)
+        #expect(accents.count > 360_000)
+        for (name, result) in [
+            ("word", try decide(big, cwd: box.repo, box: box)),
+            ("escapes", try decide(moreEscapes, cwd: box.repo, box: box)),
+            ("1000 substitutions", try decide(thousand, cwd: box.repo, box: box)),
+            ("ten pushes", try decide(tenPushes, cwd: box.repo, box: box)),
+            ("20 refspecs", try decide(manyRefsOk, cwd: box.repo, box: box)),
+            ("accents", try decide(json: accents, box: box)),
+            ("arithmetic", try decide(arithmetic, cwd: box.repo, box: box)),
+        ] {
+            #expect(result.held && result.reason.contains("has started"), "\(name): \(result.output) \(result.error)")
+        }
+    }
+
+    /// The `time` the hook takes on a call, for the shapes that cost the most.
+    @Test func theCostliestCallsThatAreReadStayFarInsideTheHooksTimeout() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let big = "echo " + String(repeating: "a", count: 390_000) + "; git push"
+        let words = "echo " + String(repeating: "A ", count: 3_900) + "; git push"
+        let heredoc = "cat <<-EOF\n" + String(repeating: "\tline $x\n", count: 20_000) + "\tEOF\ngit push"
+        let heredocSubs = "cat <<EOF\n" + (0..<999).map { "$(echo \($0))" }.joined(separator: "\n") + "\nEOF\ngit push"
+        let commits = (0..<2_990).map { "git -C /tmp/d\($0) commit -qm x;" }.joined(separator: " ") + " git push"
+        for (name, command) in [("word", big), ("words", words), ("<<- heredoc", heredoc), ("heredoc substitutions", heredocSubs), ("commits", commits)] {
+            let start = Date()
+            let result = try decide(command, cwd: box.repo, box: box)
+            #expect(result.held, "\(name): \(result.output) \(result.error)")
+            #expect(Date().timeIntervalSince(start) < 30, "\(name) took \(Date().timeIntervalSince(start)) seconds")
+        }
+    }
+
+    // MARK: Substitutions in the middle of a command
+
+    @Test(arguments: [
+        "git -C $(git rev-parse --show-toplevel) push",
+        "git -C `git rev-parse --show-toplevel` push",
+        "git -C $(pwd) push origin main",
+        "git -C $(git rev-parse --show-toplevel)/../other push",
+        "git -C \"$(pwd)\" push",
+        "git -C \"`pwd`\" push",
+        "git -C \"$(pwd)/../other\" push",
+        "git -C $(dirname $(pwd)) push",
+        "git -C \"$(dirname \"$(pwd)\")\" push",
+        "git -C $(cd .. && pwd) push",
+        "env -C $(pwd)/../other git push",
+        "env -C `pwd`/../other git push",
+        // The command word or git's subcommand is a substitution.
+        "$(which git) push",
+        "\"$(which git)\" push",
+        "`which git` push",
+        "git $(echo push)",
+        "git `echo push` origin",
+    ])
+    func aDirectoryOrCommandMadeByASubstitutionHoldsThePush(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("couldn't tell which repository"), "\(command): \(result.reason)")
+    }
+
+    @Test(arguments: [
+        "git -c x=$(echo y) push",
+        "git -c x=`echo y` push",
+        "git -c x=\"$(echo y)\" push",
+        "gh -R $(gh repo view --json nameWithOwner -q .nameWithOwner) pr create --fill",
+        "gh -R \"$(gh repo view --json nameWithOwner -q .nameWithOwner)\" pr create --fill",
+        "git push --push-option=$(whoami)",
+        "git push -o $(whoami)",
+    ])
+    func aSubstitutionInTheMiddleOfAPushKeepsTheCommandWhole(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha, "\(command): \(result.reason)")
+    }
+
+    @Test(arguments: [
+        "git push $(git commit -qm x) origin",
+        "git push `git commit -qm x` origin",
+        "git push \"$(git commit -qm x)\" origin",
+        "git push origin $(git commit -qm x)",
+    ])
+    func aCommitInASubstitutionBeforeThePushIsSeen(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("commits"), "\(command): \(result.reason)")
+        #expect(request(box) == nil)
+    }
+
+    @Test(arguments: [
+        "git push $(git remote) side",
+        "git push `git remote` side",
+        "git push \"$(git remote)\" side",
+        "git push \"`git remote`\" side",
+        "git push $(git remote)  side",
+    ])
+    func aBranchNamedAfterASubstitutionIsJudgedLikeAnyOther(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        _ = try sideBranch(box)
+        try clear(box.sha, box: box)
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("isn't the one checked out"), "\(command): \(result.reason)")
+    }
+
+    @Test func aSubstitutionAfterARedirectIsPartOfItsTarget() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        // The substitution is the redirect's file, not a word of the command:
+        // `git push` is still the push it is, and clear.
+        #expect(try decide("git push > $(echo out) origin 2>&1", cwd: box.repo, box: box).letThrough)
+        #expect(try decide("echo hi > $(echo out) && ls", cwd: box.repo, box: box).letThrough)
+    }
+
+    // MARK: Scripts of several lines
+
+    @Test(arguments: [
+        "bash -c 'echo hi\ngit push'",
+        "bash -c '\n  set -e\n  git push\n'",
+        "sh -c \"npm test\ngit push origin main\"",
+        "eval 'echo start\ngit push'",
+        "env -S 'echo x\ngit push'",
+        "bash -c 'cat <<EOF\nhello\nEOF\ngit push'",
+        "bash -c 'cat <<EOF\n$(echo hi)\nEOF\ngit push'",
+        "bash -c 'if true; then\n  git push\nfi'",
+        "zsh -c \"echo a\necho b\ngit push\"",
+    ])
+    func aPushOnALaterLineOfAQuotedScriptIsHeld(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha, "\(command): \(result.reason)")
+    }
+
+    @Test func aCommitOrACdOnAnEarlierLineOfAQuotedScriptIsSeenBeforeThePush() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        for command in ["bash -c 'git commit -qm x\ngit push'", "eval 'git commit -qm x\ngit push'", "sh -c \"git commit -qm x\ngit push\""] {
+            let result = try decide(command, cwd: box.repo, box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(result.reason.contains("commits"), "\(command): \(result.reason)")
+        }
+        // A `cd` on an earlier line moves the push to the other repository.
+        for command in ["eval 'cd {harness}\ngit push'", "bash -c 'cd {harness}\ngit push'", "env -S 'cd {harness}\ngit push'"] {
+            forgetRequest(box)
+            let result = try decide(filled(command, box), cwd: box.repo, box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(request(box)?.worktree == box.harness.path, "\(command): \(result.reason)")
+        }
+        // A script of several lines with no push in it is let through.
+        #expect(try decide("bash -c 'echo a\necho b\n'", cwd: box.repo, box: box).letThrough)
+        #expect(try decide("eval 'echo a\ngit status'", cwd: box.repo, box: box).letThrough)
+    }
+
+    // MARK: Smaller shapes
+
+    @Test(arguments: [
+        "timeout --signal KILL 60 git push",
+        "timeout --kill-after 5 60 git push",
+        "timeout --signal=KILL 60 git push",
+        "nice --adjustment 5 git push",
+        "nice --adjustment=5 git push",
+        "gh pr ready 123",
+    ])
+    func aWrapperOptionWithItsValueInAnotherWordIsSkipped(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let result = try decide(command, cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(request(box)?.sha == box.sha, "\(command): \(result.reason)")
+    }
+
+    @Test(arguments: [
+        "export GIT_DIR={harness}/.git; git push",
+        "export GIT_WORK_TREE={harness}; git push",
+        "GIT_DIR={harness}/.git; git push",
+        "declare -x GIT_DIR={harness}/.git; git push",
+        "export GIT_DIR={harness}/.git && git push origin main",
+    ])
+    func aGitDirectoryExportedEarlierMovesThePushToAnUnknownRepository(command: String) throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        let result = try decide(filled(command, box), cwd: box.repo, box: box)
+        #expect(result.held, "\(command): \(result.output) \(result.error)")
+        #expect(result.reason.contains("couldn't tell which repository"), "\(command): \(result.reason)")
+    }
+
+    @Test func aDollarSignInSingleQuotesOrEscapedIsPartOfTheFolderName() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let folder = box.root.appending(path: "dollar$x", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = try git(["init", "-q"], in: folder, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "x"], in: folder, home: box.root)
+        let sha = try git(["rev-parse", "HEAD"], in: folder, home: box.root)
+        for command in ["cd 'dollar$x' && git push", "cd \"dollar\\$x\" && git push", "cd dollar\\$x && git push", "git -C 'dollar$x' push", "bash -c \"cd 'dollar\\$x' && git push\""] {
+            forgetRequest(box)
+            let result = try decide(command, cwd: box.root, box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(result.reason.contains("has started"), "\(command): \(result.reason)")
+            #expect(request(box)?.worktree == folder.path, "\(command)")
+            #expect(request(box)?.sha == sha, "\(command)")
+        }
+        // An unquoted `$x` is a variable, whose value isn't known.
+        let unquoted = try decide("cd dollar$x && git push", cwd: box.root, box: box)
+        #expect(unquoted.reason.contains("couldn't tell which repository"), "\(unquoted.reason)")
+    }
+
+    @Test func aBranchSubstitutionIsReadWhereItRunsNotWhereThePushDoes() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        // The harness is on a branch of its own with a commit, and clear.
+        _ = try git(["checkout", "-q", "-b", "other"], in: box.harness, home: box.root)
+        _ = try git(["commit", "--allow-empty", "-q", "-m", "other"], in: box.harness, home: box.root)
+        let harnessHead = try git(["rev-parse", "HEAD"], in: box.harness, home: box.root)
+        try clear(harnessHead, box: box)
+        // `$(git branch --show-current)` runs in the repo (the call's directory),
+        // so it names the repo's branch, which isn't the harness's checked out one.
+        let held = try decide(filled("git -C {harness} push origin $(git branch --show-current)", box), cwd: box.repo, box: box)
+        #expect(held.held, "\(held.output) \(held.error)")
+        #expect(held.reason.contains("isn't the one checked out"), "\(held.reason)")
+        // Run in the harness, it names the harness's own branch, which is clear.
+        #expect(try decide("git push origin $(git branch --show-current)", cwd: box.harness, box: box).letThrough)
+    }
+
+    @Test func aGlobInThePushIsNotExpandedAgainstTheHooksFolder() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        try clear(box.sha, box: box)
+        // `'*'` names every branch. If the hook expanded it against the files
+        // in its own working directory it would be a file's name.
+        let files = box.root.appending(path: "files", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        try "x".write(to: files.appending(path: "a.txt"), atomically: true, encoding: .utf8)
+        let result = try decide("git push origin '*'", cwd: box.repo, box: box, runningIn: files)
+        #expect(result.held, "\(result.output) \(result.error)")
+        #expect(result.reason.contains("isn't the one checked out"), "\(result.reason)")
+    }
+
+    @Test func aPushFromInsideTheGitFolderIsHeldAsOneItCantPlace() throws {
+        let box = try box()
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        for command in ["git push", "cd .git && git push", "git -C .git push"] {
+            let result = try decide(command, cwd: command == "git push" ? box.repo.appending(path: ".git") : box.repo, box: box)
+            #expect(result.held, "\(command): \(result.output) \(result.error)")
+            #expect(result.reason.contains("couldn't tell which repository"), "\(command): \(result.reason)")
+        }
+        // A bare repository has no worktree either.
+        let bare = box.root.appending(path: "bare.git", directoryHint: .isDirectory)
+        _ = try git(["init", "-q", "--bare", bare.path], in: box.root, home: box.root)
+        let result = try decide("git push", cwd: bare, box: box)
+        #expect(result.held && result.reason.contains("couldn't tell which repository"), "\(result.reason)")
     }
 
     // MARK: Failing closed
@@ -1075,6 +1388,8 @@ struct LocalReviewGateTests {
         let missing = try decide("git push", cwd: box.repo, box: box, environment: noGit)
         #expect(missing.status == 2)
         #expect(missing.error.contains("needs git"))
+        // Only the script's own message, not the wrapper's as well.
+        #expect(!missing.error.contains("couldn't run here"))
         // A call that can't push doesn't need git.
         #expect(try decide("ls", cwd: box.repo, box: box, environment: noGit).letThrough)
 
@@ -1084,6 +1399,7 @@ struct LocalReviewGateTests {
         let failing = try decide("git push", cwd: box.repo, box: box, environment: noGit)
         #expect(failing.status == 2)
         #expect(failing.error.contains("couldn't run git"))
+        #expect(!failing.error.contains("couldn't run here"))
     }
 
     @Test func aRequestItCantWriteHoldsThePushAndSaysWhy() throws {
@@ -1221,8 +1537,8 @@ struct LocalReviewGateTests {
         let line = "line of text number with some padding to make it longer\n"
         let heredoc = "cat > f <<EOF\n" + String(repeating: line, count: 6000) + "EOF\ngit push"
         let quoted = "echo '" + String(repeating: "line of text with some padding  ", count: 10_000) + "'; git push"
-        let escapes = "echo " + String(repeating: "word ", count: 30_000) + "\ngit push"
-        for command in [heredoc, quoted, escapes] {
+        let words = "echo " + String(repeating: "word ", count: 3_900) + "\ngit push"
+        for command in [heredoc, quoted, words] {
             forgetRequest(box)
             let start = Date()
             let result = try decide(command, cwd: box.repo, box: box)
