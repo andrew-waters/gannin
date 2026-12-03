@@ -424,10 +424,11 @@ nonisolated enum LocalReview {
 }
 
 extension LocalReview.StepResult {
-    /// A result is saved with its session, so a field a build leaves out, or a
-    /// kind or status this build doesn't know, is read as its default (a
-    /// reviewer's result that is done, with no findings) and does not lose the
-    /// whole saved check, which decoding it strictly would.
+    /// A result is saved with its session, so a field a build leaves out is read
+    /// as its default (done, with no findings), and a kind or status this build
+    /// doesn't know as the cautious one (`Kind` and `Status` read an unknown
+    /// value as a reviewer and as failed), and neither loses the whole saved
+    /// check, which decoding it strictly would.
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         stepID = try container.decode(String.self, forKey: .stepID)

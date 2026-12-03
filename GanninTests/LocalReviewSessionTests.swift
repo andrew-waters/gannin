@@ -1197,8 +1197,9 @@ struct LocalReviewSessionTests {
         let run = try JSONDecoder().decode(LocalReviewRun.self, from: Data(json.utf8))
         #expect(run.owedMessage == "Fix it." && run.roundTag == "tag-9" && run.pendingRecovery == ["t"])
         #expect(run.status == .holding && run.sha == "aaaaaaa1111")
-        // The result whose shape changed is dropped alone; the others are kept.
-        #expect(run.results.map(\.stepID) == ["ok", "also-ok"])
+        // A result whose findings changed shape is kept without them; the others are read whole.
+        #expect(run.results.map(\.stepID) == ["ok", "newer", "also-ok"])
+        #expect(run.results[1].findings.isEmpty)
         #expect(run.results.last?.findings.count == 1)
         #expect(run.checks["/r"]?.stepRounds == ["r": 1] && run.checks["/r"]?.earlier.isEmpty == true && run.checks["/r"]?.participants.isEmpty == true)
     }

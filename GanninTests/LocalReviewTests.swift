@@ -303,9 +303,11 @@ struct LocalReviewTests {
             findings: [finding("a.swift", 3, "major", "Off by one")], holdsAll: true
         )
         #expect(try JSONDecoder().decode(LocalReview.StepResult.self, from: JSONEncoder().encode(result)) == result)
-        let sparse = #"{"stepID": "t", "label": "npm test", "kind": "command", "status": "future-status"}"#
+        let sparse = #"{"stepID": "t", "label": "npm test", "kind": "command"}"#
         let read = try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(sparse.utf8))
         #expect(read.kind == .command && read.status == .done && read.findings.isEmpty && !read.holdsAll && read.summary.isEmpty)
+        let futureStatus = #"{"stepID": "t", "label": "npm test", "kind": "command", "status": "future-status"}"#
+        #expect(try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(futureStatus.utf8)).status == .failed)
         let unknownKind = #"{"stepID": "t", "label": "x", "kind": "something-new", "status": "failed", "findings": "not a list"}"#
         let other = try JSONDecoder().decode(LocalReview.StepResult.self, from: Data(unknownKind.utf8))
         #expect(other.kind == .reviewer && other.status == .failed && other.findings.isEmpty)
