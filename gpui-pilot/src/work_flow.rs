@@ -247,12 +247,12 @@ pub fn brief_section(workflow: &Workflow, specialists: &[Specialist]) -> String 
 
 /// The PreToolUse hook that holds a push until the local review is clear
 /// for the commit (see the module's notes). Self-contained POSIX sh: awk,
-/// grep, cut, mkdir, mv and git.
+/// grep, cut, date, mkdir, mv and git. The session's folder is named from `$HOME`
+/// where it is under it, as the other hooks name it, so the hook finds it
+/// on a server whose home is elsewhere.
 pub fn gate_hook(session_dir: &Path) -> String {
-    let gate = session_dir.join("gate");
-    let gate = gate.to_string_lossy().replace('\'', "'\\''");
     // GATE_SCRIPT starts with a newline, which ends the `gate=` line.
-    format!("gate='{gate}'{GATE_SCRIPT}")
+    format!("gate={}{GATE_SCRIPT}", crate::launch::quote_path(&gate_dir(session_dir)))
 }
 
 /// `gate_hook`'s script after its `gate=` line. A plain constant rather
@@ -951,6 +951,16 @@ mod tests {
         std::fs::write(&file, "/work/tree\n").unwrap();
         assert_eq!(pending_request(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_hook_names_a_session_folder_under_home_from_home() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        if home.as_os_str().is_empty() {
+            return;
+        }
+        let hook = gate_hook(&home.join("gannin's sessions/one"));
+        assert!(hook.starts_with("gate=\"$HOME\"/'gannin'\\''s sessions/one/gate'\n"), "{hook}");
     }
 
     #[test]
