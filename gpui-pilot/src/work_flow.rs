@@ -1707,6 +1707,12 @@ mod tests {
             "cat <<-EOF\n\tgit push\n\tEOF\nls",
             // A shift is not a here-document, and nothing in it runs.
             "echo $((1 << 2)); ls",
+            // `env -S` with a script that doesn't push.
+            "env -S 'git push --dry-run'",
+            "env -S git push --dry-run",
+            "env -S git status",
+            "env -S 'echo git push'",
+            "env -uS ls",
         ] {
             let out = s.decide(&s.repo, command);
             assert!(out.let_through(), "{command}: {out:?}");
@@ -1728,6 +1734,11 @@ mod tests {
         s.unclear();
         s.clear_line(&format!("{}\r\n{} \r\n", s.harness_sha, s.sha));
         assert!(s.decide(&s.repo, "git push").let_through());
+        // Each commit needs its own clearance: the next one is held.
+        git(&s.repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let second = git(&s.repo, &["rev-parse", "HEAD"]);
+        assert!(s.decide(&s.repo, "git push").held());
+        assert_eq!(s.request(), Some((s.repo.clone(), second)));
     }
 
     // What it holds
@@ -2261,6 +2272,19 @@ mod tests {
         let side = s.side_branch();
         git(&s.repo, &["update-ref", "refs/remotes/origin/HEAD", &side]);
         assert!(s.decide(&s.repo, "git push -uo ci.skip origin HEAD").let_through());
+    }
+
+    #[test]
+    fn gate_does_not_expand_a_glob_against_its_own_folder() {
+        let s = Scratch::new("glob");
+        s.clear(&s.sha);
+        // `'*'` names every branch. Expanded against the files in the folder the
+        // hook runs in, it would be a file's name.
+        let files = s.home.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.txt"), "x").unwrap();
+        let out = s.hook_with(&s.session, call(&s.repo, "git push origin '*'").as_bytes(), &[], &files);
+        assert!(out.held() && out.reason().contains("isn't the one checked out"), "{out:?}");
     }
 
     // A push it can't place
