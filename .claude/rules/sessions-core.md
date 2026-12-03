@@ -10,6 +10,7 @@ paths:
 
 ## Providers (`Gannin/Agents/`)
 - Never run claude from a feature directly: start a session through `CodeSession.agent` (`InteractiveProvider`) and ask one-off questions through `AgentProviders.asking`, so another provider can take its place.
+- The one exception is a reviewer of a worktree (a local review's Claude Code step), which runs through `ClaudeCodeProvider.reviewScript`: `ask` runs in a folder of its own, so it can't see the worktree, and neither it nor `oneShotCommand` has a copy, time limit or cancel. Never run that reviewer in the worktree itself. Its git allow rules let `git diff --output=` write files, so "can't edit" rests on the throwaway copy (`WorktreeCopy`), as it does for pair review's extras.
 - The Claude provider's start scripts, settings and sandbox scripts are pinned byte for byte by `ProviderSnapshotTests` (`GanninTests/Snapshots/`). Change one only on purpose: delete its snapshot, run the test once to write it, and read the diff before committing.
 - `CodeSession.provider` nil means Claude Code. Decode it with `try?`, so a provider a newer build knows doesn't lose the session.
 

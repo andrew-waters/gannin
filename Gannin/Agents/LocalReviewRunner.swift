@@ -1,25 +1,40 @@
 import Foundation
 
 /// Runs one round of a workflow's local review (`LocalReview`) on this Mac,
-/// in the session's worktree: every step still owed a round at once, then the
-/// round's verdict.
+/// on the session's worktree, and decides it. The round's stages run one
+/// after another and the steps of a stage side by side, as `AgentStage`
+/// says; a reviewer with no round left sits it out.
 ///
-/// - A command runs in the worktree and passes on exit status 0.
-/// - A Claude Code reviewer is `claude -p` run in the worktree itself with
-///   read-only tools and the editing tools disallowed, given the review prompt
-///   on standard input. Its reply ends with the findings as a fenced JSON list.
-/// - A Junie reviewer is run by `ExtraReviewer.junie`, in a throwaway copy of
-///   the worktree as pair review's extra reviewers are.
+/// - A command runs in the worktree and passes on exit status 0. It runs as
+///   a process group, stopped whole when it runs past `Limits.command` or
+///   the round is stopped.
+/// - A Claude Code reviewer is `claude -p` run in a throwaway copy of the
+///   worktree (`ClaudeCodeProvider.reviewScript`), so whatever it changes is
+///   discarded. Its reply ends with the findings as a fenced JSON list.
+/// - A Junie reviewer is run by `ExtraReviewer.junie`, in a throwaway copy
+///   too, as pair review's extra reviewers are.
 ///
 /// Nothing here knows about sessions: the worktree, the steps and the way a
-/// script is run are passed in, so a test can answer for them. A round is
-/// asked for by whatever holds the push (a later change).
+/// script is run are passed in, so a test can answer for them.
 enum LocalReviewRunner {
     typealias Runner = ExtraReviewer.Runner
 
     /// Runs a script on this Mac, as pair review's extra reviewers do.
     static let onThisMac: Runner = { script in
         await Task.detached { ScriptRunner.run(script, place: .local) }.value
+    }
+
+    /// How long a command step may run before it is stopped.
+    static let commandTimeout: TimeInterval = 15 * 60
+
+    /// How long each kind of step may run. A step's script stops its own
+    /// run at its limit; `grace` is how much longer the round waits for the
+    /// script after that before giving up on it, so a hung one can't hold
+    /// the round. Junie keeps its own (`ExtraReviewer.review`).
+    struct Limits: Sendable {
+        var command: TimeInterval = LocalReviewRunner.commandTimeout
+        var reviewer: TimeInterval = ClaudeCodeProvider.reviewTimeout
+        var grace: TimeInterval = ExtraReviewer.grace
     }
 
     /// Who a reviewer step is: its name in a message, what it is told about
@@ -31,21 +46,38 @@ enum LocalReviewRunner {
         var persona: String
         var model: String?
         var provider: ProviderID
+        /// The provider the step names, when this build doesn't know it (a
+        /// newer Gannin's). Such a step doesn't run.
+        var unknownProvider: String? = nil
     }
 
     /// A step with who runs it.
     struct Entry: Sendable {
         var step: AgentStep
         var participant: Participant
+        /// Which of the workflow's local stages it is in, counted from 0.
+        var stage: Int
+    }
+
+    /// The steps of `stages` (a workflow's local stages, in order) with who
+    /// runs each, as `round` takes them.
+    static func entries(stages: [AgentStage], specialists: [String: HarnessSpecialist], settingsModel: String? = SessionStore.model) -> [Entry] {
+        stages.enumerated().flatMap { index, stage in
+            stage.steps.map { Entry(step: $0, participant: participant(for: $0, specialists: specialists, settingsModel: settingsModel), stage: index) }
+        }
     }
 
     /// The step as a reviewer: its specialist (the team's or the person's)
     /// from `specialists`, by lower-cased name, else just what the step says.
     /// A step names its own provider, model and focus before its
-    /// specialist's.
-    static func participant(for step: AgentStep, specialists: [String: HarnessSpecialist]) -> Participant {
+    /// specialist's; an empty model is no model. A Claude Code reviewer
+    /// with no model from either takes `settingsModel`, the one picked in
+    /// Settings › General.
+    static func participant(for step: AgentStep, specialists: [String: HarnessSpecialist], settingsModel: String? = SessionStore.model) -> Participant {
         let specialist = step.specialist.flatMap { specialists[$0.lowercased()] }
-        let provider = ProviderID(name: step.provider ?? specialist?.provider) ?? .claudeCode
+        let named = (step.provider ?? specialist?.provider).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        let known = ProviderID(name: named)
+        let provider = known ?? .claudeCode
         let persona: String
         if let specialist {
             persona = specialist.instructions(focus: step.focus) + "\n\n"
@@ -54,60 +86,121 @@ enum LocalReviewRunner {
         } else {
             persona = ""
         }
+        let model = [step.model, specialist?.model].lazy.compactMap { $0?.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
         return Participant(
-            label: specialist?.title ?? step.specialist ?? (provider == .junie ? provider.title : "Gannin's reviewer"),
+            label: specialist?.title ?? step.specialist ?? (known == nil ? named : nil) ?? (provider == .junie ? provider.title : "Gannin's reviewer"),
             persona: persona,
-            model: (step.model ?? specialist?.model).flatMap { $0.isEmpty ? nil : $0 },
-            provider: provider
+            model: model ?? (provider == .claudeCode ? settingsModel : nil),
+            provider: provider,
+            unknownProvider: known == nil ? named : nil
         )
     }
 
     // MARK: A round
 
-    /// Runs round `round` (counted from 1) of the entries' steps on `worktree`
-    /// and decides it. `earlier` are the findings of the rounds before, which
-    /// each reviewer is asked to check rather than raise again. `tagPrefix`
-    /// names the runs so `cancelScripts` can stop them.
-    static func round(worktree: URL, entries: [Entry], round: Int, earlier: [SessionTranscript.Finding], tagPrefix: String, run: @escaping Runner = LocalReviewRunner.onThisMac) async -> LocalReview.Verdict {
-        let base = await baseBranch(of: worktree, run: run)
+    /// Runs round `round` (counted from 1) of the entries' steps on
+    /// `worktree` and decides it. `earlier` are the findings of the rounds
+    /// before, which each reviewer is asked to check rather than raise
+    /// again. `tagPrefix` names the runs so `cancelScripts` can stop them.
+    ///
+    /// The stages run in order. A stage still runs after a command in an
+    /// earlier one failed: the round reports every step, and the failed
+    /// command holds the push whatever comes after it. Once the task is
+    /// cancelled, steps not yet started are reported as stopped, not run.
+    static func round(
+        worktree: URL, entries: [Entry], round: Int, earlier: [SessionTranscript.Finding], tagPrefix: String,
+        limits: Limits = Limits(), run: @escaping Runner = LocalReviewRunner.onThisMac
+    ) async -> LocalReview.Verdict {
+        let prepared = await run(prepareScript(worktree: worktree, tagPrefix: tagPrefix))
+        let base = base(in: prepared.output)
+        let stop = stopFile(tagPrefix: tagPrefix)
         var results: [Int: LocalReview.StepResult] = [:]
-        await withTaskGroup(of: (Int, LocalReview.StepResult).self) { group in
-            for (index, entry) in entries.enumerated() {
-                group.addTask {
-                    let result = await runStep(entry, worktree: worktree, base: base, round: round, earlier: earlier, tag: "\(tagPrefix)-\(index)", run: run)
-                    return (index, result)
-                }
+        for stage in Set(entries.map(\.stage)).sorted() {
+            let indices = entries.indices.filter { entries[$0].stage == stage }
+            if Task.isCancelled {
+                for index in indices { results[index] = stopped(entries[index]) }
+                continue
             }
-            for await (index, result) in group { results[index] = result }
+            await withTaskGroup(of: (Int, LocalReview.StepResult).self) { group in
+                for index in indices {
+                    let entry = entries[index]
+                    group.addTask {
+                        if Task.isCancelled { return (index, await stopped(entry)) }
+                        let result = await runStep(entry, worktree: worktree, base: base, round: round, earlier: earlier, tag: "\(tagPrefix)-\(index)", stopFile: stop, limits: limits, run: run)
+                        return (index, result)
+                    }
+                }
+                for await (index, result) in group { results[index] = result }
+            }
         }
+        _ = await run(#"rm -rf \#(roundFolder(tagPrefix: tagPrefix))"# + "\n")
         return LocalReview.assess(entries.indices.compactMap { results[$0] }, steps: entries.map(\.step), round: round)
     }
 
-    /// Scripts that stop the runs `round` started, the reviewers and
-    /// everything they started. A command is left to finish.
+    /// Scripts that stop the runs `round` started, the commands and the
+    /// reviewers and everything they started, and keep any step that
+    /// hasn't started yet from starting.
     static func cancelScripts(entries: [Entry], tagPrefix: String) -> [String] {
-        entries.enumerated().compactMap { index, entry in
-            guard !entry.step.isCommand else { return nil }
+        // Each script marks the round stopped, so the order they run in
+        // doesn't matter. Only while the round runs, so a stop that comes
+        // after it leaves nothing behind.
+        let mark = "[ -d \(roundFolder(tagPrefix: tagPrefix)) ] && touch \(stopFile(tagPrefix: tagPrefix))\n"
+        return entries.enumerated().compactMap { index, entry in
             let tag = "\(tagPrefix)-\(index)"
+            if entry.step.isCommand { return mark + commandCancelScript(tag: tag) }
+            guard entry.participant.unknownProvider == nil else { return nil }
             switch entry.participant.provider {
-            case .junie: return ExtraReviewer.junie.cancelScript(tag: tag)
-            case .claudeCode: return ClaudeCodeProvider.reviewCancelScript(tag: tag)
+            case .junie: return mark + ExtraReviewer.junie.cancelScript(tag: tag)
+            case .claudeCode: return mark + ClaudeCodeProvider.reviewCancelScript(tag: tag)
             }
         }
     }
 
-    /// What the change is measured from: the default branch of `origin`, else
-    /// `origin/main`.
-    static func baseBranch(of worktree: URL, run: Runner) async -> String {
-        let result = await run("git -C \(SessionScript.quoted(worktree.path)) symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null\n")
-        let name = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return result.status == 0 && !name.isEmpty ? name : "origin/main"
+    // MARK: The base branch
+
+    /// Marks the line `prepareScript` prints the base branch on, so nothing
+    /// else the login shell prints can be taken for it.
+    nonisolated static let baseMarker = "gannin-base: "
+
+    /// A bash script that makes the round's folder (where a stop is marked,
+    /// `stopFile`) and prints, after `baseMarker`, what the change is
+    /// measured from: the default branch of `origin`, else `origin/main`,
+    /// else `origin/master`, whichever exists first.
+    static func prepareScript(worktree: URL, tagPrefix: String) -> String {
+        [
+            "r=\(roundFolder(tagPrefix: tagPrefix))",
+            // A stop left by a round that died with the app.
+            #"rm -rf "$r""#,
+            #"mkdir -m 700 "$r""#,
+            "cd \(SessionScript.quoted(worktree.path)) || exit 1",
+            "head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)",
+            "for b in $head origin/main origin/master; do",
+            #"  if git rev-parse --verify --quiet "$b^{commit}" >/dev/null 2>&1; then printf '\n%s%s\n' \#(SessionScript.quoted(baseMarker)) "$b"; exit 0; fi"#,
+            "done",
+        ].joined(separator: "\n") + "\n"
     }
 
-    private static func runStep(_ entry: Entry, worktree: URL, base: String, round: Int, earlier: [SessionTranscript.Finding], tag: String, run: @escaping Runner) async -> LocalReview.StepResult {
+    /// The base branch in what `prepareScript` printed: its last
+    /// `baseMarker` line, else `origin/main`.
+    static func base(in output: String) -> String {
+        let named = output.split(whereSeparator: \.isNewline).last { $0.hasPrefix(baseMarker) }
+            .map { $0.dropFirst(baseMarker.count).trimmingCharacters(in: .whitespaces) }
+        guard let named, !named.isEmpty, !named.contains(where: \.isWhitespace) else { return "origin/main" }
+        return named
+    }
+
+    // MARK: A step
+
+    private static func runStep(
+        _ entry: Entry, worktree: URL, base: String, round: Int, earlier: [SessionTranscript.Finding], tag: String, stopFile: String,
+        limits: Limits, run: @escaping Runner
+    ) async -> LocalReview.StepResult {
         let step = entry.step, participant = entry.participant
         if let command = step.command, step.isCommand {
-            return await runCommand(step, command: command, worktree: worktree, run: run)
+            return await runCommand(step, command: command, worktree: worktree, tag: tag, stopFile: stopFile, limits: limits, run: run)
+        }
+        if let name = participant.unknownProvider {
+            return failed(step, participant, "\(name) isn't a provider this Gannin knows, so it didn't run.")
         }
         guard LocalReview.isOwedRound(step, round: round) else {
             return LocalReview.sittingOut(step, label: participant.label, provider: participant.provider.title)
@@ -115,7 +208,9 @@ enum LocalReviewRunner {
         let prompt = LocalReview.reviewPrompt(persona: participant.persona, base: base, earlier: earlier)
         switch participant.provider {
         case .junie:
-            switch await ExtraReviewer.junie.review(folder: worktree, prompt: prompt, tag: tag, run: run) {
+            // Junie's script can't see the round's stop, so it's checked first.
+            let guarded: Runner = { script in await run("[ -e \(stopFile) ] && exit \(GroupedRun.stoppedStatus)\n" + script) }
+            switch await ExtraReviewer.junie.review(folder: worktree, prompt: prompt, tag: tag, run: guarded) {
             case .findings(let findings):
                 return reviewed(step, participant, findings: findings.map { finding in
                     var credited = finding
@@ -123,10 +218,16 @@ enum LocalReviewRunner {
                     return credited
                 })
             case .failed(let why, _):
-                return failed(step, participant, why)
+                return failed(step, participant, Task.isCancelled ? "Stopped." : why)
             }
         case .claudeCode:
-            let result = await run(ClaudeCodeProvider.reviewScript(folder: worktree, prompt: prompt, model: participant.model, tag: tag))
+            let script = ClaudeCodeProvider.reviewScript(folder: worktree, prompt: prompt, model: participant.model, tag: tag, timeout: limits.reviewer, stopFile: stopFile)
+            let limit = limits.reviewer + TimeInterval(GroupedRun.killGrace) + limits.grace
+            guard let result = await ExtraReviewer.run(script, limit: limit, with: run) else {
+                // The script didn't stop it: stop it from outside.
+                Task { _ = await run(ClaudeCodeProvider.reviewCancelScript(tag: tag)) }
+                return failed(step, participant, "Took too long, so it was stopped.")
+            }
             switch result.status {
             case 0:
                 guard let findings = LocalReview.findings(in: result.output, reviewer: participant.label) else {
@@ -146,19 +247,40 @@ enum LocalReviewRunner {
         }
     }
 
-    private static func runCommand(_ step: AgentStep, command: String, worktree: URL, run: Runner) async -> LocalReview.StepResult {
+    private static func runCommand(_ step: AgentStep, command: String, worktree: URL, tag: String, stopFile: String, limits: Limits, run: @escaping Runner) async -> LocalReview.StepResult {
         let started = Date.now
-        let result = await run(commandScript(command, in: worktree))
+        let script = commandScript(command, in: worktree, tag: tag, timeout: limits.command, stopFile: stopFile)
+        let result = await ExtraReviewer.run(script, limit: limits.command + TimeInterval(GroupedRun.killGrace) + limits.grace, with: run)
         let seconds = Int(Date.now.timeIntervalSince(started))
-        let passed = result.status == 0
+        func outcome(_ status: LocalReview.StepResult.Status, _ summary: String) -> LocalReview.StepResult {
+            LocalReview.StepResult(stepID: step.id, label: command, kind: .command, provider: "Command", status: status, summary: summary)
+        }
+        guard let result else {
+            // The script didn't stop it: stop it from outside.
+            Task { _ = await run(commandCancelScript(tag: tag)) }
+            return outcome(.failed, "Timed out after \(duration(limits.command)).")
+        }
         let tail = (result.output.isEmpty ? result.error : result.output)
             .split(separator: "\n", omittingEmptySubsequences: false)
             .suffix(25).joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return LocalReview.StepResult(
-            stepID: step.id, label: command, kind: .command, provider: "Command", status: passed ? .done : .failed,
-            summary: passed ? "Passed in \(seconds)s." : (tail.isEmpty ? "Failed after \(seconds)s." : "Failed after \(seconds)s:\n\(tail)")
-        )
+        // The command's own error output is in its output, so what the
+        // script wrote to standard error is the script's.
+        if result.status == ExtraReviewer.timedOut && result.error.contains("timed out") {
+            return outcome(.failed, "Timed out after \(duration(limits.command))" + (tail.isEmpty ? "." : ":\n\(tail)"))
+        }
+        if result.status == GroupedRun.stoppedStatus && result.error.contains("stopped") {
+            return outcome(.failed, "Stopped.")
+        }
+        if result.status == 0 { return outcome(.done, "Passed in \(seconds)s.") }
+        return outcome(.failed, tail.isEmpty ? "Failed after \(seconds)s." : "Failed after \(seconds)s:\n\(tail)")
+    }
+
+    private static func stopped(_ entry: Entry) -> LocalReview.StepResult {
+        if let command = entry.step.command, entry.step.isCommand {
+            return LocalReview.StepResult(stepID: entry.step.id, label: command, kind: .command, provider: "Command", status: .failed, summary: "Stopped.")
+        }
+        return failed(entry.step, entry.participant, "Stopped.")
     }
 
     private static func reviewed(_ step: AgentStep, _ participant: Participant, findings: [SessionTranscript.Finding]) -> LocalReview.StepResult {
@@ -171,23 +293,60 @@ enum LocalReviewRunner {
 
     private static func failed(_ step: AgentStep, _ participant: Participant, _ why: String) -> LocalReview.StepResult {
         LocalReview.StepResult(
-            stepID: step.id, label: participant.label, kind: .reviewer, provider: participant.provider.title, status: .failed,
+            stepID: step.id, label: participant.label, kind: .reviewer, provider: participant.unknownProvider ?? participant.provider.title, status: .failed,
             summary: why, holdsAll: step.holds == "all"
         )
     }
 
-    // MARK: Scripts
-
-    /// A bash script that runs `command` in `folder`, its error output joined
-    /// to its output, and ends with the command's exit status. The command
-    /// is on lines of its own, so a comment in it can't swallow the rest.
-    static func commandScript(_ command: String, in folder: URL) -> String {
-        [
-            "cd \(SessionScript.quoted(folder.path)) || { echo \"The worktree isn't there\" >&2; exit 1; }",
-            "(",
-            command,
-            ") 2>&1",
-        ].joined(separator: "\n") + "\n"
+    /// "15 minutes", or "1 second" for a limit that isn't whole minutes.
+    static func duration(_ seconds: TimeInterval) -> String {
+        let whole = Int(seconds)
+        if whole >= 60, whole % 60 == 0 { return "\(whole / 60) minute\(whole == 60 ? "" : "s")" }
+        return "\(whole) second\(whole == 1 ? "" : "s")"
     }
 
+    // MARK: Scripts
+
+    /// A bash script that runs `command` with bash in `folder`, its error
+    /// output joined to its output, and ends with the command's exit status
+    /// and the last lines of its output. The command runs as a process
+    /// group (`GroupedRun`), stopped after `timeout` seconds (exit
+    /// `ExtraReviewer.timedOut`, "timed out" on standard error) or by
+    /// `commandCancelScript` or `stopFile` (exit `GroupedRun.stoppedStatus`,
+    /// "stopped"). Its output goes to a file, so a child it leaves running
+    /// can't hold the script's output open.
+    static func commandScript(_ command: String, in folder: URL, tag: String, timeout: TimeInterval = LocalReviewRunner.commandTimeout, stopFile: String? = nil) -> String {
+        let lines: [String] = GroupedRun.opening(folder: commandFolder(tag: tag), stopFile: stopFile) + [
+            "cd \(SessionScript.quoted(folder.path)) || { echo \"The worktree isn't there\" >&2; exit 1; }",
+            // In a file, so nothing in it can change the rest of the script.
+            "printf %s \(Data(command.utf8).base64EncodedString()) | base64 -d > \"$d/command\"",
+        ] + GroupedRun.running(#"bash "$d/command" </dev/null >"$d/out" 2>&1"#, timeout: timeout) + [
+            #"tail -n 25 "$d/out""#,
+            "stopped && { echo stopped >&2; exit \(GroupedRun.stoppedStatus); }",
+            #"[ -e "$d/timedout" ] && { echo 'timed out' >&2; exit \#(ExtraReviewer.timedOut); }"#,
+            "exit $status",
+        ]
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// A bash script that stops the command `commandScript(tag:)` runs, and
+    /// everything it started. It does nothing once the command has ended.
+    static func commandCancelScript(tag: String) -> String {
+        GroupedRun.cancelScript(folder: commandFolder(tag: tag))
+    }
+
+    private static func commandFolder(tag: String) -> String {
+        GroupedRun.folder("command", tag: tag)
+    }
+
+    /// The round's folder, which holds only the mark that it was stopped,
+    /// as a shell word.
+    private static func roundFolder(tagPrefix: String) -> String {
+        GroupedRun.folder("local-review", tag: tagPrefix)
+    }
+
+    /// The file whose presence says the round was stopped, as a shell word.
+    static func stopFile(tagPrefix: String) -> String {
+        #""${TMPDIR:-/tmp}/gannin-local-review.\#(WorktreeCopy.safeName(tagPrefix))/stop""#
+    }
 }
