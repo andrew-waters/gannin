@@ -3025,6 +3025,192 @@ struct LocalReviewSessionTests {
         #expect(SessionBrief.withoutLocalReview(plain) == plain)
     }
 
+    // MARK: The brief, the start script, the settings and the pane, start by start
+
+    /// What a session's claude was given when it last started, and what the
+    /// Activity pane shows now. The brief is written once, when the session is
+    /// made; the settings and start script are written again on every start
+    /// (`SessionStore.launch`).
+    private struct GateState: Equatable {
+        /// The brief has its "Before you push" section.
+        var briefHasCheck: Bool
+        /// The brief tells the agent to run `ready-for-review`.
+        var briefAsksForPairReview: Bool
+        /// The settings claude last started with carry the gate's hook.
+        var hookInstalled: Bool
+        /// The start script claude last started with writes `ready-for-review`.
+        var scriptWritesReadyForReview: Bool
+        /// Those settings allow `ready-for-review` to run.
+        var settingsAllowReadyForReview: Bool
+        var pane: CodeSession.LocalReviewPane
+        var showsPairReviewSection: Bool
+        /// A request for pair review is answered with "no separate pair review" (`replacesPairReview`).
+        var pairReviewReplaced: Bool
+    }
+
+    /// Pushes held, the check briefed, and pair review given up: everything agrees.
+    private static let gatedThroughout = GateState(
+        briefHasCheck: true, briefAsksForPairReview: false, hookInstalled: true, scriptWritesReadyForReview: false,
+        settingsAllowReadyForReview: false, pane: .gated, showsPairReviewSection: false, pairReviewReplaced: true
+    )
+
+    /// What `SessionStore.launch` writes for a session on this Mac, in its
+    /// order: the settings (which record `gateInstalled`), then the start script.
+    private func start(_ sessions: SessionStore, _ id: UUID) throws -> (settings: String, script: String) {
+        let made = try #require(sessions.sessions[id])
+        let settings = sessions.localSettings(for: made, directory: "/tmp/s", rules: SessionRules.current)
+        return (settings, SessionScript.start(made, root: "~/Code/acme/api", directory: #""$HOME"/.gannin/sessions/x"#))
+    }
+
+    /// The brief as it is written when a session is made: before its settings, so with no hook recorded yet.
+    private func writtenBrief(_ sessions: SessionStore, _ id: UUID) throws -> String {
+        try SessionBrief.make(session: #require(sessions.sessions[id]), record: nil, detail: nil, parent: nil, harness: nil, goals: [], rules: SessionRules())
+    }
+
+    private func gateState(_ sessions: SessionStore, _ id: UUID, brief: String, started: (settings: String, script: String)) throws -> GateState {
+        let made = try #require(sessions.sessions[id])
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(started.settings.utf8)) as? [String: Any])
+        let allowed = ((object["permissions"] as? [String: Any])?["allow"] as? [String]) ?? []
+        let groups = ((object["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]]) ?? []
+        let gate = groups.filter { $0["matcher"] as? String == LocalReviewGate.matcher }.flatMap { ($0["hooks"] as? [[String: Any]]) ?? [] }
+        return GateState(
+            briefHasCheck: brief.contains("## Before you push"),
+            briefAsksForPairReview: brief.contains("ready-for-review"),
+            hookInstalled: gate.contains { $0["command"] as? String == LocalReviewGate.hookCommand(directory: "/tmp/s") },
+            scriptWritesReadyForReview: started.script.contains("ready-for-review"),
+            settingsAllowReadyForReview: allowed.contains { $0.contains("ready-for-review") },
+            pane: made.localReviewPane,
+            showsPairReviewSection: made.showsPairReviewSection,
+            pairReviewReplaced: made.replacesPairReview
+        )
+    }
+
+    private func scheduledRun(resumed: Bool) -> RoutineRunInfo {
+        var routine = Routine.new(org: "acme", harnessRepo: "acme/harness", kind: .code, name: "Tidy dependencies")
+        routine.limit = .draftPR
+        return RoutineRunInfo(routine: routine, run: UUID(), resumed: resumed)
+    }
+
+    @Test func aSessionStartedWithTheGateAndRestartedAgreesEverywhere() throws {
+        let sessions = store()
+        var made = session()
+        made.gateInstalled = nil
+        defer { clean(made.id) }
+        sessions.add(made)
+        let brief = try writtenBrief(sessions, made.id)
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == Self.gatedThroughout)
+        // A restart writes the settings and script again, from the same session: still the same.
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == Self.gatedThroughout)
+    }
+
+    @Test func aScheduledRunsOwnSessionIsNotGatedAndItsBriefScriptAndPaneAgree() throws {
+        // `startIssueRun` writes the brief with `routineRun` set. Its run isn't `resumed`, so
+        // `handBack` (which only clears a resumed run's) leaves `routineRun` as it is.
+        let sessions = store()
+        var made = session()
+        made.gateInstalled = nil
+        made.routineRun = scheduledRun(resumed: false)
+        defer { clean(made.id) }
+        sessions.add(made)
+        let brief = try writtenBrief(sessions, made.id)
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == GateState(
+            briefHasCheck: false, briefAsksForPairReview: true, hookInstalled: false, scriptWritesReadyForReview: true,
+            settingsAllowReadyForReview: true, pane: .hidden, showsPairReviewSection: true, pairReviewReplaced: false
+        ))
+    }
+
+    /// Not covered by #619's description: the reverse of the disagreement it
+    /// accepts. A gated session's brief says its pushes are held and there is
+    /// no pair review. When a routine resumes the session (`resumeIssueRun`
+    /// sets a `resumed` run, ends claude and starts it again), the restart has
+    /// no hook and writes and allows `ready-for-review`, while the brief,
+    /// written once, still describes the check. That lasts through the
+    /// hand-back (`handBack` clears `routineRun`, done here by hand as it is
+    /// private) until claude is next started.
+    @Test func knownDisagreementAGatedSessionResumedByARoutineRunsWithoutTheHookWhileItsBriefSaysItsPushesAreHeld() throws {
+        let sessions = store()
+        var made = session()
+        made.gateInstalled = nil
+        defer { clean(made.id) }
+        sessions.add(made)
+        let brief = try writtenBrief(sessions, made.id)
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == Self.gatedThroughout)
+
+        // Resumed by a routine, and started again for it.
+        sessions.update(made.id) { $0.routineRun = self.scheduledRun(resumed: true) }
+        let resumed = try start(sessions, made.id)
+        #expect(try gateState(sessions, made.id, brief: brief, started: resumed) == GateState(
+            briefHasCheck: true, briefAsksForPairReview: false, hookInstalled: false, scriptWritesReadyForReview: true,
+            settingsAllowReadyForReview: true, pane: .hidden, showsPairReviewSection: true, pairReviewReplaced: false
+        ))
+
+        // Handed back while that claude runs: the pane says it isn't gated; the brief still says it is.
+        sessions.update(made.id) { $0.routineRun = nil }
+        #expect(try gateState(sessions, made.id, brief: brief, started: resumed) == GateState(
+            briefHasCheck: true, briefAsksForPairReview: false, hookInstalled: false, scriptWritesReadyForReview: true,
+            settingsAllowReadyForReview: true, pane: .notGated, showsPairReviewSection: true, pairReviewReplaced: false
+        ))
+
+        // The next start puts the hook back, and everything agrees again.
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == Self.gatedThroughout)
+    }
+
+    /// The disagreement #619 accepts: a session whose brief was written without
+    /// the gate, whose claude is later started with the hook, is gated with a
+    /// brief that has no "Before you push" section and still asks for
+    /// `ready-for-review`, which is no longer written or allowed, and which pair
+    /// review answers with "no separate pair review". The start script doesn't
+    /// remove a `ready-for-review` an earlier start wrote. The brief would
+    /// have the section if it were written again, but nothing rewrites it.
+    @Test func acceptedDisagreementARoutineSessionHandedBackAndRestartedIsGatedWithABriefThatHasNoCheck() throws {
+        let sessions = store()
+        var made = session()
+        made.gateInstalled = nil
+        made.routineRun = scheduledRun(resumed: false)
+        defer { clean(made.id) }
+        sessions.add(made)
+        let brief = try writtenBrief(sessions, made.id)
+        _ = try start(sessions, made.id)
+        // A later run resumes it (only a resumed run is handed back), then hands it back while claude runs.
+        sessions.update(made.id) { $0.routineRun = self.scheduledRun(resumed: true) }
+        let resumed = try start(sessions, made.id)
+        sessions.update(made.id) { $0.routineRun = nil }
+        // Not gated yet, and the brief, the script, the settings and the pane agree.
+        #expect(try gateState(sessions, made.id, brief: brief, started: resumed) == GateState(
+            briefHasCheck: false, briefAsksForPairReview: true, hookInstalled: false, scriptWritesReadyForReview: true,
+            settingsAllowReadyForReview: true, pane: .notGated, showsPairReviewSection: true, pairReviewReplaced: false
+        ))
+
+        // Restarted: gated, with the brief as it was.
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == GateState(
+            briefHasCheck: false, briefAsksForPairReview: true, hookInstalled: true, scriptWritesReadyForReview: false,
+            settingsAllowReadyForReview: false, pane: .gated, showsPairReviewSection: false, pairReviewReplaced: true
+        ))
+        #expect(try writtenBrief(sessions, made.id).contains("## Before you push"))
+    }
+
+    @Test func acceptedDisagreementABriefFromABuildWithoutThePanelHasNoCheckOnceARestartGatesTheSession() throws {
+        let sessions = store()
+        var made = session()
+        made.gateInstalled = nil
+        defer { clean(made.id) }
+        sessions.add(made)
+        // Made and started by a build without the Push Anyway panel: nothing gated.
+        let (brief, old) = try LocalReviewGate.$pushAnywayAvailable.withValue(false) {
+            (try writtenBrief(sessions, made.id), try start(sessions, made.id))
+        }
+        // This build, while that claude still runs: not gated, and everything agrees.
+        #expect(try gateState(sessions, made.id, brief: brief, started: old) == GateState(
+            briefHasCheck: false, briefAsksForPairReview: true, hookInstalled: false, scriptWritesReadyForReview: true,
+            settingsAllowReadyForReview: true, pane: .notGated, showsPairReviewSection: true, pairReviewReplaced: false
+        ))
+        // Restarted by this build: gated, with the old brief.
+        #expect(try gateState(sessions, made.id, brief: brief, started: start(sessions, made.id)) == GateState(
+            briefHasCheck: false, briefAsksForPairReview: true, hookInstalled: true, scriptWritesReadyForReview: false,
+            settingsAllowReadyForReview: false, pane: .gated, showsPairReviewSection: false, pairReviewReplaced: true
+        ))
+    }
+
     // MARK: Push Anyway that can't write
 
     @Test func aPushAnywayThatCantWriteDuringARunningRoundTellsTheAgentToPushAgain() async {
