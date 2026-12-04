@@ -152,6 +152,10 @@ struct SessionTabGroupsTests {
         let first = store()
         let (w1, r1, w2, r2) = (work(1), review(2), work(3), review(4))
         for session in [w1, r1, w2, r2] { first.add(session) }
+        // `add` hands Sessions.json to a background writer, and a new store
+        // reads the file at init: without waiting, it can find only an
+        // earlier save, and drop the tabs of sessions it doesn't have.
+        first.flushSave()
         defaults.set([r1, w1, r2, w2].map(\.id.uuidString), forKey: SessionStore.tabsKey)
         #expect(store().tabs == [w1.id, w2.id, r1.id, r2.id])
     }
