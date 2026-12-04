@@ -88,6 +88,25 @@ struct ReviewRunStoreTests {
         #expect(sessions.sessions[made.id]?.reviewRun?.finishedAt == nil)
     }
 
+    @Test func finishingAReviewPartWayEndsItsRunSoNoMoreStepsStart() async throws {
+        defer { clean() }
+        let sessions = store()
+        let helperID = UUID()
+        let made = lead { [step("lead", session: $0, state: .running), step("other", session: helperID, state: .running),
+                           step("later", stage: 1)] }
+        sessions.add(made)
+        var helper = CodeSession(id: helperID, issue: made.issue, repo: made.repo, branch: made.branch, createdAt: .now,
+                                 harnessRepo: made.harnessRepo, harnessPath: made.harnessPath, parentID: made.id, role: "other", isReviewer: true)
+        helper.reviewStep = ReviewStepReference(lead: made.id, step: "other")
+        sessions.add(helper)
+        await sessions.archiveReview(made.id)
+        #expect(sessions.sessions[made.id]?.reviewRun?.finishedAt != nil)
+        // Its helper's terminal ending, as finishing ends it, moves nothing on.
+        sessions.stepEnded(helperID)
+        let later = try #require(sessions.sessions[made.id]?.reviewRun?.steps[2])
+        #expect(later.state == .waiting)
+    }
+
     @Test func anAutomaticRunIsAutomaticAgainAfterAQuit() throws {
         defer { clean() }
         let sessions = store()
