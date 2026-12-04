@@ -18,6 +18,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - When Gannin GPUI's local review gate can't check a push (git or awk missing, or a command too large to read), it blocks the push and says why. On Claude Code 2.1.295 and later, a gate that fails or runs past 60 seconds blocks the push too. When it can't write its request, it says the review couldn't start, where it used to say it had started
 - Gannin GPUI's local review gate works for a session on a server whose home folder isn't at the same path as this Mac's, where the hook looked for the session's folder at this Mac's path. A new round now starts when such a session pushes the same commit again after its last round
 - Gannin GPUI's local review answers every push it holds. A push held while a round runs, or at the same moment as another, used to replace the other's request, so the earlier push got no round. Now each push waits its turn and gets its own round, or the findings of a round on the same commit
+- Gannin GPUI's local review no longer clears a commit when the worktree changed under its round. If HEAD isn't the pushed commit when the round starts or ends, or the worktree has changes that aren't committed, or git can't read it, the push stays held and the session is told why. Such a round doesn't use up a reviewer's rounds. Each repository now keeps its own rounds and findings, where a round in one used to be numbered after another's, see its findings, and use up its rounds
 
 ## [0.0.7] - 2026-12-02
 

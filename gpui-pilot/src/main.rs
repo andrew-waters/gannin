@@ -360,14 +360,16 @@ fn main() {
             "--local-round" => {
                 let worktree = std::path::PathBuf::from(args.next().unwrap_or_default());
                 let workflow: workflows::Workflow = serde_json::from_slice(&std::fs::read(args.next().unwrap_or_default()).expect("the workflow file")).expect("a workflow");
-                let (results, clear) = work_flow::local_round(&worktree, &workflow, &[], 1, &[], None);
-                for r in &results {
+                // The commit checked out, as a held push asks about.
+                let sha = work_flow::read_worktree(&worktree, None).head.unwrap_or_default();
+                let outcome = work_flow::local_round(&worktree, &sha, &workflow, &[], 1, &[], None);
+                for r in &outcome.results {
                     println!("{} [{}] {}: {}", r.label, r.provider, r.status, r.summary.lines().next().unwrap_or(""));
                     for f in &r.findings {
                         println!("  - [{}] {}:{} {}", f.severity, f.path, f.line.unwrap_or(0), f.comment);
                     }
                 }
-                println!("\nclear: {clear}\n\n{}", work_flow::round_message(1, "0123456789abcdef", &results, clear));
+                println!("\nclear: {}\n\n{}", outcome.clear, work_flow::round_message(1, &sha, &outcome));
                 return;
             }
             // Reads a saved layout file and says which tabs it would open.

@@ -552,41 +552,40 @@ impl WorkPanel {
         let crate::work_flow::GateRequest { token, worktree, sha } = request;
         use crate::work_flow::{read_run, write_run};
         let mut run = read_run(&dir).unwrap_or_default();
-        // A new series after the last one cleared; else the next round.
-        let earlier: Vec<crate::work_flow::Finding> = if run.local.status == "clear" { Vec::new() } else { run.local.steps.iter().flat_map(|s| s.findings.clone()).collect() };
-        run.local.round = if run.local.status == "clear" || run.local.round == 0 { 1 } else { run.local.round + 1 };
-        run.local.status = "running".into();
-        run.local.sha = sha.clone();
-        run.local.overridden = false;
+        // The next round of this repository's check: its number, its
+        // reviewers' rounds and their earlier findings are its own, not
+        // another repository's.
+        let crate::work_flow::RoundStart { round, reviewer_round, earlier } = run.local.begin(&worktree, &sha);
         write_run(&dir, &run);
         self.round_running = true;
-        let round = run.local.round;
         // A session on a server has its worktree there: the round runs there.
         let server = self.live.as_ref().and_then(|l| l.launch.server.clone());
         cx.spawn(async move |this, cx| {
-            let (results, clear) = cx
+            let outcome = cx
                 .background_executor()
                 .spawn({
-                    let (worktree, flow, server) = (worktree.clone(), flow.clone(), server.clone());
+                    let (worktree, sha, flow, server) = (worktree.clone(), sha.clone(), flow.clone(), server.clone());
                     async move {
                         let harness = worktree.ancestors().find(|p| p.join(".gannin").is_dir() || p.join("specialists").is_dir()).map(|p| p.to_path_buf());
                         let specialists = harness.map(|h| crate::workflows::specialists(&h)).unwrap_or_default();
-                        crate::work_flow::local_round(&worktree, &flow, &specialists, round, &earlier, server.as_ref())
+                        crate::work_flow::local_round(&worktree, &sha, &flow, &specialists, reviewer_round, &earlier, server.as_ref())
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let mut run = read_run(&dir).unwrap_or_default();
-                run.local.steps = results.clone();
-                run.local.status = if clear { "clear".into() } else { "holding".into() };
+                run.local.finish(&worktree, &outcome);
                 write_run(&dir, &run);
-                if clear {
+                // Never when the worktree moved or changed under the round
+                // (`local_round` doesn't clear then): the hook lets a cleared
+                // commit be pushed by name.
+                if outcome.clear {
                     let server = this.live.as_ref().and_then(|l| l.launch.server.clone());
                     crate::work_flow::clear(&dir, &sha, server.as_ref());
                 }
                 // The round's message answers its request, and any waiting
                 // for the same commit of the same repository.
-                this.owed.push(crate::work_flow::round_message(round, &sha, &results, clear));
+                this.owed.push(crate::work_flow::round_message(round, &sha, &outcome));
                 this.answer(&dir, vec![token], cx);
                 this.round_running = false;
                 // Read now, not on the next tick: a request written since
@@ -739,8 +738,7 @@ impl WorkPanel {
         let dir = live.launch.dir();
         let Some(mut run) = crate::work_flow::read_run(&dir) else { return };
         crate::work_flow::clear(&dir, &run.local.sha, live.launch.server.as_ref());
-        run.local.status = "clear".into();
-        run.local.overridden = true;
+        run.local.push_anyway();
         crate::work_flow::write_run(&dir, &run);
         let answered = self.requests.take_commit(&run.local.sha).into_iter().map(|r| r.token).collect();
         self.answer(&dir, answered, cx);

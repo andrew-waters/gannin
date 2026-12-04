@@ -14,8 +14,11 @@
 //!   they found to the session. It answers each request once and removes
 //!   its file then (`RequestQueue`, `remove_requests`). Clear when no
 //!   blocker or major is open and every command passes, or once a
-//!   reviewer's rounds run out (its findings still go to the session).
-//! - Its progress is kept in `workflow-run.json`, for the panel's strip.
+//!   reviewer's rounds run out (its findings still go to the session); and
+//!   never unless the worktree's HEAD was the commit, with nothing
+//!   uncommitted, when the round began and when it ended (`check_worktree`).
+//! - Its progress is kept in `workflow-run.json`, for the panel's strip,
+//!   with each repository's rounds and findings kept apart (`RepoCheck`).
 //!
 //! All of it is blocking: call it off the main thread.
 
@@ -1440,8 +1443,11 @@ pub struct StepResult {
     pub holds_all: bool,
 }
 
+/// The local review as the panel shows it: the last round, in whichever
+/// repository it ran.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LocalRun {
+    /// The last round's number in its repository's check.
     pub round: u32,
     /// waiting, running, holding, clear
     pub status: String,
@@ -1450,6 +1456,99 @@ pub struct LocalRun {
     /// Commits let through by Push Anyway.
     #[serde(default)]
     pub overridden: bool,
+    /// The repository the last round ran in, as its request named it.
+    #[serde(default)]
+    pub worktree: String,
+    /// Each repository's check, by its top level as its requests name it.
+    /// A file written before these were kept has none: its one count says
+    /// no repository, so it is left alone and each repository starts a
+    /// check of its own.
+    #[serde(default)]
+    pub checks: std::collections::BTreeMap<String, RepoCheck>,
+}
+
+/// What one repository's local review keeps between its rounds. A
+/// session's folder can hold several repositories, each pushed on its own
+/// and reviewed in turn, so nothing here is shared: one repository's rounds
+/// and findings must not number, inform or run out another's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RepoCheck {
+    /// The check's last round, from 1.
+    pub round: u32,
+    /// The rounds its reviewers have had. A round whose worktree moved, had
+    /// changes not committed or couldn't be read (`WorktreeCheck`) isn't
+    /// counted: what was fixed after it would otherwise reach reviewers with
+    /// no round left.
+    pub reviewer_rounds: u32,
+    /// What its reviewers found the last time they ran, for the next round's
+    /// reviewers to check rather than raise again.
+    pub earlier: Vec<Finding>,
+    /// A commit of the check was let through, by a clear round or Push
+    /// Anyway: the next round starts a new check.
+    pub finished: bool,
+}
+
+/// Where a round stands in its repository's check, from `LocalRun::begin`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoundStart {
+    /// The round's number in the check, from 1.
+    pub round: u32,
+    /// The round the reviewers are on, from 1 (`local_round`).
+    pub reviewer_round: u32,
+    pub earlier: Vec<Finding>,
+}
+
+impl LocalRun {
+    fn key(worktree: &Path) -> String {
+        worktree.to_string_lossy().into_owned()
+    }
+
+    /// Starts a round on commit `sha` in the repository at `worktree`: the
+    /// next round of its check, or the first of a new one once a commit of
+    /// the last was let through. The run shows it running.
+    pub fn begin(&mut self, worktree: &Path, sha: &str) -> RoundStart {
+        let check = self.checks.entry(Self::key(worktree)).or_default();
+        if check.finished {
+            *check = RepoCheck::default();
+        }
+        check.round += 1;
+        let start = RoundStart { round: check.round, reviewer_round: check.reviewer_rounds + 1, earlier: check.earlier.clone() };
+        self.round = start.round;
+        self.status = "running".into();
+        self.sha = sha.to_string();
+        self.worktree = Self::key(worktree);
+        self.overridden = false;
+        start
+    }
+
+    /// Records a round that ended in the repository at `worktree`.
+    pub fn finish(&mut self, worktree: &Path, outcome: &RoundOutcome) {
+        self.steps = outcome.results.clone();
+        self.status = if outcome.clear { "clear".into() } else { "holding".into() };
+        let check = self.checks.entry(Self::key(worktree)).or_default();
+        if outcome.worktree.is_clean() {
+            check.reviewer_rounds += 1;
+        }
+        // Reviewers that didn't run found nothing new, and the findings
+        // before still stand.
+        if outcome.reviewers_ran {
+            check.earlier = outcome.results.iter().flat_map(|r| r.findings.clone()).collect();
+        }
+        // Push Anyway pressed while the round ran has let the commit
+        // through already, whatever the round decided.
+        check.finished |= outcome.clear;
+    }
+
+    /// Push Anyway on the last round's commit: let through, which ends its
+    /// repository's check.
+    pub fn push_anyway(&mut self) {
+        self.status = "clear".into();
+        self.overridden = true;
+        if let Some(check) = self.checks.get_mut(&self.worktree) {
+            check.finished = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1523,12 +1622,193 @@ fn run_command(server: Option<&crate::servers::Server>, dir: &Path, command: &st
     }
 }
 
-/// Runs the local steps on the worktree: reviewers (in parallel, told
-/// what earlier rounds found) and commands. Their results, and whether the
-/// gate is clear.
+// MARK: - The worktree a round reads
+
+/// How many uncommitted changes a round keeps, to name in its message.
+const MAX_CHANGED: usize = 20;
+
+/// More changes than this, once the tools' files are left out, and the
+/// worktree reads as unchecked: a list cut short could leave out the file
+/// that matters.
+const MAX_STATUS_LINES: usize = 500;
+
+/// The worktree as one reading found it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorktreeReading {
+    /// The commit HEAD was at.
+    pub head: Option<String>,
+    /// The changes not committed, as `git status --porcelain` writes them
+    /// (` M a.rs`, `?? b`), without the files the tools write (`is_tool_file`).
+    pub changed: Vec<String>,
+    /// Why the worktree couldn't be read. None only when HEAD and the
+    /// status were both read: a reading that failed is never a clean one.
+    pub problem: Option<String>,
+}
+
+/// Whether a change as `git status --porcelain` writes it is an untracked
+/// file the tools write on their own, which nobody means to commit: a
+/// `.DS_Store` (the Finder's) or `.claude/settings.local.json` (Claude Code
+/// writes it when a permission is allowed for good). Tracked, either is a
+/// change like any other.
+pub fn is_tool_file(change: &str) -> bool {
+    let Some(path) = change.strip_prefix("?? ") else { return false };
+    let path = path.trim_matches(|c| c == '"' || c == ' ');
+    path == ".DS_Store" || path.ends_with("/.DS_Store") || path == ".claude/settings.local.json" || path.ends_with("/.claude/settings.local.json")
+}
+
+/// A reading from the output of `git rev-parse --verify HEAD` and of
+/// `git status --porcelain`, each Err when the run failed. Only a status
+/// that ran to the end, and a HEAD that reads as a commit id, make a
+/// reading with no problem.
+pub fn reading_from(head: Result<Vec<u8>, String>, status: Result<Vec<u8>, String>) -> WorktreeReading {
+    let head = head.ok().map(|out| String::from_utf8_lossy(&out).trim().to_string()).filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
+    let mut reading = WorktreeReading { head, ..Default::default() };
+    match status {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out);
+            let changed: Vec<String> = text.lines().filter(|l| !l.trim().is_empty() && !is_tool_file(l)).map(|l| l.trim_end().to_string()).collect();
+            if changed.len() > MAX_STATUS_LINES {
+                reading.problem = Some(format!("more than {MAX_STATUS_LINES} files have changes"));
+            } else {
+                reading.changed = changed;
+            }
+        }
+        Err(e) if e.trim().is_empty() => reading.problem = Some("git status failed".into()),
+        Err(e) => reading.problem = Some(format!("git status failed: {}", e.trim())),
+    }
+    if reading.problem.is_none() && reading.head.is_none() {
+        reading.problem = Some("HEAD couldn't be read".into());
+    }
+    reading
+}
+
+/// git in `dir` on this Mac: its output, or Err with the last line it wrote
+/// to stderr when it didn't exit 0.
+fn local_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("couldn't run git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string())
+    }
+}
+
+/// Reads the commit HEAD is at in `worktree` and its changes not committed:
+/// untracked files one by one, not counting a submodule's own content
+/// (it can't be committed from here, so it would hold every push).
+/// `--no-optional-locks` keeps it off the index lock while the session runs
+/// git. For a session on a server, git runs there.
+pub fn read_worktree(worktree: &Path, server: Option<&crate::servers::Server>) -> WorktreeReading {
+    let git = |args: &[&str]| match server {
+        Some(server) => crate::servers::git(server, worktree, args),
+        None => local_git(worktree, args),
+    };
+    let head = git(&["rev-parse", "--verify", "--quiet", "HEAD"]);
+    let status = git(&["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"]);
+    reading_from(head, status)
+}
+
+/// What a round's readings of the worktree say about clearing the commit it
+/// was asked about. Any of them keeps the round from clearing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorktreeCheck {
+    /// The commit HEAD was at when it wasn't the one asked about, at the
+    /// round's start or its end. The hook lets a push of a cleared commit
+    /// through by name, so clearing it after the steps read another would
+    /// send one nothing reviewed.
+    pub moved: Option<String>,
+    /// Changes not committed (the first `MAX_CHANGED`): the steps read the
+    /// worktree as it stands, and a push sends only what is committed.
+    pub dirty: Vec<String>,
+    /// Why the worktree couldn't be read, at the start or the end.
+    pub unchecked: Option<String>,
+}
+
+impl WorktreeCheck {
+    pub fn is_clean(&self) -> bool {
+        self.moved.is_none() && self.dirty.is_empty() && self.unchecked.is_none()
+    }
+}
+
+fn same_commit(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Judges a round's worktree against commit `sha` from its readings at the
+/// start and at the end (None when nothing ran). At the start any change
+/// counts. At the end only tracked files do: an untracked file a command
+/// wrote isn't pushed, so the round can still clear, and the next round's
+/// start holds on it until it is committed, removed or excluded.
+pub fn check_worktree(sha: &str, start: &WorktreeReading, end: Option<&WorktreeReading>) -> WorktreeCheck {
+    let mut dirty = start.changed.clone();
+    for change in end.map(|r| r.changed.as_slice()).unwrap_or_default() {
+        if !change.starts_with("??") && !dirty.contains(change) {
+            dirty.push(change.clone());
+        }
+    }
+    dirty.truncate(MAX_CHANGED);
+    WorktreeCheck {
+        moved: [Some(start), end].into_iter().flatten().filter_map(|r| r.head.clone()).find(|head| !same_commit(head, sha)),
+        dirty,
+        unchecked: start.problem.clone().or_else(|| end.and_then(|r| r.problem.clone())),
+    }
+}
+
+/// A round's results and what it decided.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoundOutcome {
+    pub results: Vec<StepResult>,
+    pub clear: bool,
+    pub worktree: WorktreeCheck,
+    /// Whether the reviewers ran: not when the round was held at its start.
+    pub reviewers_ran: bool,
+}
+
+/// Whether a round clears, from its results, whether any reviewer has a
+/// round left after this one, and its worktree. A reviewer whose findings
+/// hold the push is marked `holding`.
+fn decide(results: &mut [StepResult], rounds_left: bool, worktree: &WorktreeCheck) -> bool {
+    let blocking = |f: &Finding| matches!(f.severity.as_str(), "blocker" | "major");
+    let commands_pass = results.iter().filter(|r| r.provider == "Command").all(|r| r.status == "done");
+    let open_blocking = results.iter().any(|r| r.findings.iter().any(|f| r.holds_all || blocking(f)));
+    // Out of rounds: a reviewer's findings no longer hold the push.
+    let clear = commands_pass && worktree.is_clean() && (!open_blocking || !rounds_left);
+    for r in results.iter_mut() {
+        if r.provider != "Command" && r.findings.iter().any(|f| r.holds_all || blocking(f)) && !clear {
+            r.status = "holding".into();
+        }
+    }
+    clear
+}
+
+/// Runs the local steps on the worktree for commit `sha`: reviewers (in
+/// parallel, told what earlier rounds found) and commands. Their results,
+/// and whether the gate is clear for `sha`.
+///
+/// `reviewer_round` is the round the reviewers are on, from 1: a reviewer
+/// past its rounds sits out, and once none has a round left after this one
+/// their findings no longer hold the push.
+///
+/// The worktree is read before the steps and after them (`read_worktree`,
+/// `check_worktree`). When HEAD isn't `sha` at the start, nothing runs.
+/// When the worktree has changes not committed, or can't be read, at the
+/// start, the commands run but the reviewers don't: they take long, and the
+/// round is held whatever they say.
+///
 /// For a session on a server everything runs there, in its worktree.
-pub fn local_round(worktree: &Path, workflow: &Workflow, specialists: &[Specialist], round: u32, earlier: &[Finding], server: Option<&crate::servers::Server>) -> (Vec<StepResult>, bool) {
+pub fn local_round(worktree: &Path, sha: &str, workflow: &Workflow, specialists: &[Specialist], reviewer_round: u32, earlier: &[Finding], server: Option<&crate::servers::Server>) -> RoundOutcome {
     let steps: Vec<Step> = workflow.steps_when(When::Local).into_iter().cloned().collect();
+    let start = read_worktree(worktree, server);
+    let moved = start.head.as_deref().is_some_and(|head| !same_commit(head, sha));
+    // Why no step runs (HEAD moved), else why the reviewers don't.
+    let skip_all: Option<String> = moved.then(|| format!("the worktree's HEAD isn't {}", sha.chars().take(7).collect::<String>()));
+    let skip_reviewers: Option<String> = skip_all.clone().or_else(|| {
+        if !start.changed.is_empty() {
+            Some("the worktree has changes that aren't committed".into())
+        } else {
+            start.problem.as_ref().map(|_| "the worktree couldn't be checked".into())
+        }
+    });
     let base_ref = match server {
         Some(server) => crate::servers::git(server, worktree, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).ok(),
         None => Command::new("git").args(["-C"]).arg(worktree).args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).output().ok().map(|o| o.stdout),
@@ -1546,10 +1826,16 @@ pub fn local_round(worktree: &Path, workflow: &Workflow, specialists: &[Speciali
         .into_iter()
         .map(|step| {
             let (worktree, specialists, base, earlier_text, server) = (worktree.to_path_buf(), specialists.to_vec(), base.clone(), earlier_text.clone(), server.cloned());
+            let (skip_all, skip_reviewers) = (skip_all.clone(), skip_reviewers.clone());
             std::thread::spawn(move || {
                 let label = step.label(&specialists);
                 let holds_all = step.holds.as_deref() == Some("all");
+                // Not run, and not failed either: it has nothing to report.
+                let not_run = |label: String, provider: String, why: &str| StepResult { label, provider, status: "done".into(), summary: format!("Not run: {why}."), findings: Vec::new(), holds_all };
                 if let Some(command) = &step.command {
+                    if let Some(why) = &skip_all {
+                        return not_run(label, "Command".into(), why);
+                    }
                     let (ok, tail, took) = run_command(server.as_ref(), &worktree, command);
                     return StepResult {
                         label,
@@ -1566,7 +1852,10 @@ pub fn local_round(worktree: &Path, workflow: &Workflow, specialists: &[Speciali
                 }
                 let provider = step_provider(&step, &specialists);
                 let provider_label = provider.label().to_string();
-                if round > step.round_count() {
+                if let Some(why) = &skip_reviewers {
+                    return not_run(label, provider_label, why);
+                }
+                if reviewer_round > step.round_count() {
                     return StepResult { label, provider: provider_label, status: "done".into(), summary: format!("Its {} rounds are done.", step.round_count()), findings: Vec::new(), holds_all: false };
                 }
                 let prompt = format!(
@@ -1591,22 +1880,18 @@ pub fn local_round(worktree: &Path, workflow: &Workflow, specialists: &[Speciali
         })
         .collect();
     let mut results: Vec<StepResult> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-    let blocking = |f: &Finding| matches!(f.severity.as_str(), "blocker" | "major");
-    let commands_pass = results.iter().filter(|r| r.provider == "Command").all(|r| r.status == "done");
-    let open_blocking = results.iter().any(|r| r.findings.iter().any(|f| r.holds_all || blocking(f)));
-    // Out of rounds: a reviewer's findings no longer hold the push.
-    let rounds_left = workflow.steps_when(When::Local).iter().any(|s| s.command.is_none() && s.provider.as_deref() != Some("junie") && round < s.round_count());
-    let clear = commands_pass && (!open_blocking || !rounds_left);
-    for r in &mut results {
-        if r.provider != "Command" && r.findings.iter().any(|f| r.holds_all || blocking(f)) && !clear {
-            r.status = "holding".into();
-        }
-    }
-    (results, clear)
+    // Read again once the steps are over: a step, the session or the person
+    // may have committed, checked out or changed files meanwhile.
+    let end = if moved { None } else { Some(read_worktree(worktree, server)) };
+    let check = check_worktree(sha, &start, end.as_ref());
+    let rounds_left = workflow.steps_when(When::Local).iter().any(|s| s.command.is_none() && s.provider.as_deref() != Some("junie") && reviewer_round < s.round_count());
+    let clear = decide(&mut results, rounds_left, &check);
+    RoundOutcome { results, clear, worktree: check, reviewers_ran: skip_reviewers.is_none() }
 }
 
 /// What the session is told after a round.
-pub fn round_message(round: u32, sha: &str, results: &[StepResult], clear: bool) -> String {
+pub fn round_message(round: u32, sha: &str, outcome: &RoundOutcome) -> String {
+    let (results, clear) = (&outcome.results, outcome.clear);
     let short = &sha[..sha.len().min(7)];
     let all: Vec<&Finding> = results.iter().flat_map(|r| r.findings.iter()).collect();
     let line = |f: &&Finding| format!("- [{}] {}{}: {} ({})", f.severity, f.path, f.line.map(|l| format!(":{l}")).unwrap_or_default(), f.comment, f.reviewer);
@@ -1620,6 +1905,25 @@ pub fn round_message(round: u32, sha: &str, results: &[StepResult], clear: bool)
     };
     if !failed.is_empty() {
         out.push_str(&format!("\n\nCommands that failed (make them pass):\n{}", failed.join("\n")));
+    }
+    let check = &outcome.worktree;
+    if let Some(head) = &check.moved {
+        let head: String = head.chars().take(7).collect();
+        out.push_str(&format!(
+            "\n\nThe worktree's HEAD is {head}, not {short}, so what was checked isn't the commit you pushed: nothing was cleared, and no reviewer's round was used up. Push again from where HEAD is now."
+        ));
+    }
+    if let Some(why) = &check.unchecked {
+        out.push_str(&format!(
+            "\n\nGannin couldn't check the worktree ({why}), so nothing was cleared. Make sure the worktree is there and `git status` works in it, then push again; if it can't, the person running the session can let the push through with Push Anyway."
+        ));
+    }
+    if !check.dirty.is_empty() {
+        out.push_str(&format!(
+            "\n\nThe worktree has changes that aren't committed:\n{}\nA push sends only what's committed, so nothing was cleared{}. Commit them, or stash or remove them if they don't belong, then push again. A file a command generated: remove it, or add it to git's local exclude (`git rev-parse --git-path info/exclude` names the file), not to .gitignore, which would put the change in the push. An untracked `.DS_Store` or `.claude/settings.local.json` isn't counted.",
+            check.dirty.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n"),
+            if outcome.reviewers_ran { "" } else { ", and the reviewers weren't run" }
+        ));
     }
     if !blocking.is_empty() {
         out.push_str(&format!(
@@ -2942,5 +3246,290 @@ mod tests {
             assert!(out.held(), "{name}: {out:?}");
             assert!(started.elapsed().as_secs() < 30, "{name} took {:?}", started.elapsed());
         }
+    }
+
+    // A round's worktree
+
+    /// A folder of its own for one test, removed when dropped, holding a
+    /// repository whose commit has `tracked.txt` and a tracked
+    /// `kept/.DS_Store`. `read_worktree` runs git with the developer's own
+    /// config, so the repository's excludes file is set to none.
+    struct RoundRepo {
+        root: PathBuf,
+        path: PathBuf,
+        sha: String,
+    }
+
+    impl RoundRepo {
+        fn new(name: &str) -> RoundRepo {
+            let root = std::env::temp_dir().join(format!("gannin-round-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (path, _) = make_repo(&root.join("repo"));
+            git(&path, &["config", "core.excludesFile", "/dev/null"]);
+            std::fs::write(path.join("tracked.txt"), "one\n").unwrap();
+            std::fs::create_dir_all(path.join("kept")).unwrap();
+            std::fs::write(path.join("kept/.DS_Store"), "x").unwrap();
+            git(&path, &["add", "-f", "tracked.txt", "kept/.DS_Store"]);
+            git(&path, &["commit", "-q", "-m", "files"]);
+            let sha = git(&path, &["rev-parse", "HEAD"]);
+            RoundRepo { root, path, sha }
+        }
+    }
+
+    impl Drop for RoundRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_reading_needs_a_status_and_a_head() {
+        let sha = "a".repeat(40);
+        let ok = |s: &str| Ok::<Vec<u8>, String>(s.as_bytes().to_vec());
+        assert_eq!(reading_from(ok(&format!("{sha}\n")), ok("")), WorktreeReading { head: Some(sha.clone()), changed: vec![], problem: None });
+        // A status that failed is never an empty one.
+        assert_eq!(reading_from(ok(&sha), Err(String::new())).problem.as_deref(), Some("git status failed"));
+        assert_eq!(reading_from(ok(&sha), Err("fatal: index file corrupt".into())).problem.as_deref(), Some("git status failed: fatal: index file corrupt"));
+        // A HEAD that failed, or that isn't a commit id.
+        for head in [Err(String::new()), ok(""), ok("Last login: today\nabc")] {
+            assert_eq!(reading_from(head, ok("")).problem.as_deref(), Some("HEAD couldn't be read"));
+        }
+        // The tools' files are left out before the list is counted.
+        let tools = format!("{} M a.rs\n", "?? .DS_Store\n".repeat(600));
+        assert_eq!(reading_from(ok(&sha), ok(&tools)).changed, vec![" M a.rs"]);
+        let many: String = (0..501).map(|n| format!("?? f{n}\n")).collect();
+        assert_eq!(reading_from(ok(&sha), ok(&many)).problem.as_deref(), Some("more than 500 files have changes"));
+    }
+
+    #[test]
+    fn a_worktree_reads_clean_only_when_git_read_it() {
+        let r = RoundRepo::new("read");
+        let clean = read_worktree(&r.path, None);
+        assert_eq!(clean, WorktreeReading { head: Some(r.sha.clone()), changed: vec![], problem: None });
+        assert!(check_worktree(&r.sha, &clean, Some(&clean)).is_clean());
+        // HEAD reads, but the status doesn't.
+        std::fs::write(r.path.join(".git/index"), "not an index").unwrap();
+        let broken = read_worktree(&r.path, None);
+        assert_eq!(broken.head.as_deref(), Some(r.sha.as_str()));
+        assert!(broken.problem.as_deref().is_some_and(|p| p.starts_with("git status failed")), "{broken:?}");
+        let check = check_worktree(&r.sha, &clean, Some(&broken));
+        assert!(check.unchecked.is_some() && !check.is_clean(), "{check:?}");
+        // No folder, and a folder that isn't a repository.
+        let plain = r.root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        for dir in [r.root.join("missing"), plain] {
+            let reading = read_worktree(&dir, None);
+            assert!(reading.problem.is_some() && reading.head.is_none(), "{dir:?}: {reading:?}");
+            assert!(check_worktree(&r.sha, &reading, None).unchecked.is_some(), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_round_is_held_when_head_moves() {
+        let r = RoundRepo::new("moved");
+        let start = read_worktree(&r.path, None);
+        git(&r.path, &["commit", "-q", "--allow-empty", "-m", "during the round"]);
+        let new = git(&r.path, &["rev-parse", "HEAD"]);
+        let end = read_worktree(&r.path, None);
+        // Moved while the round ran.
+        assert_eq!(check_worktree(&r.sha, &start, Some(&end)).moved, Some(new.clone()));
+        // Moved before it began, so nothing ran.
+        assert_eq!(check_worktree(&r.sha, &end, None).moved, Some(new.clone()));
+        // The commit asked about, in either case.
+        assert_eq!(check_worktree(&new.to_uppercase(), &end, Some(&end)), WorktreeCheck::default());
+    }
+
+    #[test]
+    fn changes_not_committed_hold_a_round() {
+        let r = RoundRepo::new("dirty");
+        let clean = read_worktree(&r.path, None);
+        // The tools' untracked files, at the top or deeper, don't count.
+        for file in [".DS_Store", "sub/.DS_Store", ".claude/settings.local.json", "sub/.claude/settings.local.json"] {
+            let path = r.path.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let tools = read_worktree(&r.path, None);
+        assert_eq!(tools.changed, Vec::<String>::new(), "{tools:?}");
+        assert!(check_worktree(&r.sha, &tools, Some(&tools)).is_clean());
+        // An untracked file holds the round it was there at the start of.
+        // Written during the round it isn't pushed, so it doesn't hold that one.
+        std::fs::write(r.path.join("new.txt"), "x").unwrap();
+        let untracked = read_worktree(&r.path, None);
+        assert_eq!(check_worktree(&r.sha, &untracked, Some(&untracked)).dirty, vec!["?? new.txt"]);
+        assert!(check_worktree(&r.sha, &clean, Some(&untracked)).is_clean());
+        // A tracked file changed by the end holds it, a tracked `.DS_Store` too.
+        std::fs::write(r.path.join("tracked.txt"), "two\n").unwrap();
+        std::fs::write(r.path.join("kept/.DS_Store"), "changed").unwrap();
+        let tracked = read_worktree(&r.path, None);
+        assert_eq!(check_worktree(&r.sha, &clean, Some(&tracked)).dirty, vec![" M kept/.DS_Store", " M tracked.txt"]);
+    }
+
+    #[test]
+    fn a_round_never_clears_a_worktree_that_moved_changed_or_went_unread() {
+        let passed = StepResult { label: "true".into(), provider: "Command".into(), status: "done".into(), ..Default::default() };
+        let major = StepResult {
+            label: "Reviewer".into(),
+            provider: "Claude Code".into(),
+            status: "done".into(),
+            findings: vec![Finding { severity: "major".into(), comment: "x".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(decide(&mut [passed.clone()], true, &WorktreeCheck::default()));
+        // Out of rounds, a major no longer holds the push.
+        assert!(decide(&mut [passed.clone(), major.clone()], false, &WorktreeCheck::default()));
+        for check in [
+            WorktreeCheck { moved: Some("b".repeat(40)), ..Default::default() },
+            WorktreeCheck { dirty: vec![" M a.rs".into()], ..Default::default() },
+            WorktreeCheck { unchecked: Some("git status failed".into()), ..Default::default() },
+        ] {
+            assert!(!decide(&mut [passed.clone()], true, &check), "{check:?}");
+            let mut results = [passed.clone(), major.clone()];
+            assert!(!decide(&mut results, false, &check), "{check:?}");
+            assert_eq!(results[1].status, "holding", "{check:?}");
+        }
+    }
+
+    /// A workflow whose local stage is one command.
+    fn command_flow(command: &str) -> Workflow {
+        Workflow {
+            stages: vec![crate::workflows::Stage { when: Some("local".into()), steps: vec![Step { command: Some(command.into()), ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_round_clears_only_the_commit_it_read() {
+        let r = RoundRepo::new("round");
+        let round = |sha: &str, command: &str| local_round(&r.path, sha, &command_flow(command), &[], 1, &[], None);
+        let clean = round(&r.sha, "true");
+        assert!(clean.clear && clean.worktree.is_clean() && clean.reviewers_ran, "{clean:?}");
+        // A commit made while the round runs.
+        let commit = "git -c user.name=T -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m during";
+        let moved = round(&r.sha, commit);
+        let new = git(&r.path, &["rev-parse", "HEAD"]);
+        assert!(!moved.clear && moved.worktree.moved.as_deref() == Some(new.as_str()), "{moved:?}");
+        let message = round_message(1, &r.sha, &moved);
+        assert!(message.contains("holds the push") && message.contains(&format!("HEAD is {}", &new[..7])), "{message}");
+        // HEAD isn't the commit when the round begins: nothing runs.
+        let before = round(&r.sha, "touch ran");
+        assert!(!before.clear && before.worktree.moved.is_some() && !before.reviewers_ran, "{before:?}");
+        assert!(before.results[0].summary.starts_with("Not run"), "{before:?}");
+        assert!(!r.path.join("ran").exists());
+        // Changes not committed when it begins: the command runs, and the round holds.
+        std::fs::write(r.path.join("new.txt"), "x").unwrap();
+        let dirty = round(&new, "touch ran");
+        assert!(r.path.join("ran").exists());
+        assert!(!dirty.clear && dirty.worktree.dirty == vec!["?? new.txt"] && !dirty.reviewers_ran, "{dirty:?}");
+        assert!(round_message(2, &new, &dirty).contains("- ?? new.txt"));
+        // A command that rewrites a tracked file.
+        std::fs::remove_file(r.path.join("new.txt")).unwrap();
+        std::fs::remove_file(r.path.join("ran")).unwrap();
+        let rewritten = round(&new, "echo two > tracked.txt");
+        assert!(!rewritten.clear && rewritten.worktree.dirty == vec![" M tracked.txt"], "{rewritten:?}");
+    }
+
+    // Each repository's check
+
+    /// A round's outcome: clear or not, its worktree clean or changed, with
+    /// a reviewer that found `findings` majors when the reviewers ran.
+    fn outcome(clear: bool, clean: bool, findings: usize) -> RoundOutcome {
+        let finding = Finding { severity: "major".into(), path: "a.rs".into(), comment: "x".into(), ..Default::default() };
+        RoundOutcome {
+            results: vec![StepResult { label: "Reviewer".into(), provider: "Claude Code".into(), status: "done".into(), findings: vec![finding; findings], ..Default::default() }],
+            clear,
+            worktree: if clean { WorktreeCheck::default() } else { WorktreeCheck { dirty: vec!["?? new.txt".into()], ..Default::default() } },
+            reviewers_ran: clean,
+        }
+    }
+
+    #[test]
+    fn each_repository_keeps_its_own_rounds_and_findings() {
+        let (a, b) = (Path::new("/work/a"), Path::new("/work/b"));
+        let mut run = LocalRun::default();
+        assert_eq!(run.begin(a, "a1"), RoundStart { round: 1, reviewer_round: 1, earlier: vec![] });
+        run.finish(a, &outcome(false, true, 1));
+        let second = run.begin(a, "a1");
+        assert_eq!((second.round, second.reviewer_round, second.earlier.len()), (2, 2, 1));
+        run.finish(a, &outcome(false, true, 1));
+        // B, between A's rounds, starts at its own first round with nothing
+        // from A, so its reviewers' rounds aren't A's.
+        assert_eq!(run.begin(b, "b1"), RoundStart { round: 1, reviewer_round: 1, earlier: vec![] });
+        assert_eq!((run.round, run.worktree.as_str()), (1, "/work/b"));
+        run.finish(b, &outcome(true, true, 0));
+        let third = run.begin(a, "a1");
+        assert_eq!((third.round, third.reviewer_round, third.earlier.len()), (3, 3, 1));
+        run.finish(a, &outcome(false, true, 1));
+        // B's commit was let through, so B starts a new check.
+        assert_eq!(run.begin(b, "b2"), RoundStart { round: 1, reviewer_round: 1, earlier: vec![] });
+    }
+
+    #[test]
+    fn a_round_held_by_its_worktree_uses_up_no_reviewer_round() {
+        let a = Path::new("/work/a");
+        let mut run = LocalRun::default();
+        run.begin(a, "a1");
+        run.finish(a, &outcome(false, true, 1));
+        // Held at its start: the reviewers didn't run, and their findings stand.
+        run.begin(a, "a1");
+        run.finish(a, &outcome(false, false, 0));
+        let next = run.begin(a, "a1");
+        assert_eq!((next.round, next.reviewer_round, next.earlier.len()), (3, 2, 1));
+    }
+
+    #[test]
+    fn push_anyway_ends_its_repository_check_alone() {
+        let (a, b) = (Path::new("/work/a"), Path::new("/work/b"));
+        let mut run = LocalRun::default();
+        run.begin(b, "b1");
+        run.finish(b, &outcome(false, true, 1));
+        run.begin(a, "a1");
+        run.finish(a, &outcome(false, true, 1));
+        run.push_anyway();
+        assert!(run.overridden && run.status == "clear");
+        assert_eq!(run.begin(a, "a2").round, 1);
+        // Pressed while a round runs, which then holds: still let through.
+        run.push_anyway();
+        run.finish(a, &outcome(false, true, 1));
+        assert_eq!(run.begin(a, "a3").round, 1);
+        // B's check goes on.
+        assert_eq!(run.begin(b, "b1").round, 2);
+    }
+
+    #[test]
+    fn a_run_file_from_before_each_repository_had_a_check_still_reads() {
+        let dir = std::env::temp_dir().join(format!("gannin-old-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // As a build that kept one count wrote it.
+        let old = r#"{
+  "workflow": "Careful",
+  "prepare": "done",
+  "local": {
+    "round": 2,
+    "status": "holding",
+    "sha": "0123456789abcdef0123456789abcdef01234567",
+    "steps": [
+      {
+        "label": "Reviewer",
+        "provider": "Claude Code",
+        "status": "holding",
+        "summary": "1 finding.",
+        "findings": [{ "severity": "major", "path": "a.rs", "line": 3, "comment": "x", "reviewer": "Reviewer" }],
+        "holds_all": false
+      }
+    ],
+    "overridden": false
+  }
+}"#;
+        std::fs::write(dir.join("workflow-run.json"), old).unwrap();
+        let mut run = read_run(&dir).expect("the old file reads");
+        assert_eq!((run.local.round, run.local.status.as_str(), run.local.steps.len()), (2, "holding", 1));
+        assert!(run.local.checks.is_empty() && run.local.worktree.is_empty());
+        // Its count says no repository, so none takes it up.
+        run.local.push_anyway();
+        assert_eq!(run.local.begin(Path::new("/work/a"), "a1"), RoundStart { round: 1, reviewer_round: 1, earlier: vec![] });
+        write_run(&dir, &run);
+        assert_eq!(read_run(&dir), Some(run));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
