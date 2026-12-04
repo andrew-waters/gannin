@@ -23,6 +23,9 @@ final class RemoteClient {
     /// and reviews), which can take far longer than answering a prompt. Giving up too soon
     /// would invite a second tap while the first post is still going.
     static let gitHubSeconds = 120
+    /// Finishing a session removes its worktrees, over ssh for one on a server, and finishing a
+    /// review removes its checkout. Given up on early, a finish that did land reads as failed.
+    static let finishSeconds = 120
 
     let mac: PairedMac
     private(set) var phase: Phase = .idle
@@ -72,7 +75,11 @@ final class RemoteClient {
     func perform(_ intent: RemoteIntent, session: String, promptID: String? = nil) async throws -> RemoteResult {
         guard phase == .connected else { throw PhoneError.notConnected }
         let id = UUID().uuidString
-        let seconds = if case .postReview = intent { Self.gitHubSeconds } else { Self.answerSeconds }
+        let seconds = switch intent {
+        case .postReview: Self.gitHubSeconds
+        case .finish: Self.finishSeconds
+        default: Self.answerSeconds
+        }
         return try await withCheckedThrowingContinuation { continuation in
             waiting[id] = continuation
             send(.intent(id: id, session: session, promptID: promptID, intent: intent))

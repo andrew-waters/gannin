@@ -130,6 +130,8 @@ extension RemoteRefusal {
         case .ownPullRequest: "It's your own pull request, so GitHub only takes a comment."
         case .posting: "This review is already being posted."
         case .alreadyPosted: "You've already posted this review to GitHub."
+        case .cannotFinish: "That session can't be finished that way now: it was finished on the Mac, a pull request reopened, or it's been active again. It's been refreshed."
+        case .finishing: "This session is already being finished."
         }
     }
 }

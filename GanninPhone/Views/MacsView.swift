@@ -71,7 +71,7 @@ struct MacsView: View {
         } detail: {
             NavigationStack {
                 if let client, let sessionID {
-                    SessionView(client: client, sessionID: sessionID)
+                    SessionView(client: client, sessionID: sessionID) { self.sessionID = nil }
                         // A new session starts on its own screen, not on whatever the last one had pushed.
                         .id(sessionID)
                 } else {
@@ -97,7 +97,7 @@ struct MacsView: View {
                             .navigationTitle(client.mac.name)
                     }
                 case .session(let id):
-                    if let client { SessionView(client: client, sessionID: id) }
+                    if let client { SessionView(client: client, sessionID: id) { sessionID = nil } }
                 }
             }
         }

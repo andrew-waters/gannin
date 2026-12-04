@@ -31,6 +31,7 @@ private func roundTrip<M: Codable & Equatable>(_ message: M) throws -> M {
         .intent(id: "6", session: "A", promptID: nil, intent: .setMode(mode: .unattended)),
         .intent(id: "7", session: "A", promptID: nil, intent: .postReview(event: .requestChanges, revision: "ab12")),
         .intent(id: "8", session: "A", promptID: nil, intent: .dismissFinding(key: "a.swift:3:Rename", dismissed: true)),
+        .intent(id: "11", session: "A", promptID: nil, intent: .finish(kind: .stale)),
         .reviewPreview(id: "9", session: "A", fresh: true),
         .fullMessage(id: "10", session: "A"),
     ]
@@ -63,6 +64,7 @@ private let preview = RemoteReviewPreview(
         verdict: .requestChanges, headline: "Needs a test", risk: "medium", effort: 2, findings: 4,
         posted: .comment, postedAt: Date(timeIntervalSince1970: 1_800_000_000), postedLatest: false, canPost: true
     )
+    reviewing.finish = .review
     let messages: [ServerMessage] = [
         .hello(macName: "Studio"),
         .snapshot(sessions: [session, asking, reviewing]),
@@ -116,6 +118,8 @@ private let preview = RemoteReviewPreview(
     #expect(!post.answersPrompt && post.invalidReason == nil)
     #expect(RemoteIntent.postReview(event: .approve, revision: "").invalidReason == .invalid)
     #expect(RemoteIntent.dismissFinding(key: "", dismissed: true).invalidReason == .invalid)
+    let finish = RemoteIntent.finish(kind: .merged)
+    #expect(!finish.answersPrompt && finish.invalidReason == nil)
 }
 
 @Test func framesSplitAcrossReadsAreReassembled() throws {
@@ -261,7 +265,7 @@ private let preview = RemoteReviewPreview(
 }
 
 @Test func refusalsRoundTrip() throws {
-    for reason in [RemoteRefusal.busy, .modeNotChanged, .promptGone] {
+    for reason in RemoteRefusal.allCases {
         #expect(try roundTrip(RemoteResult.refused(reason: reason)) == .refused(reason: reason))
     }
 }

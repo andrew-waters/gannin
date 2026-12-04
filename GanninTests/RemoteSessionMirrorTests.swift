@@ -48,6 +48,70 @@ struct RemoteSessionMirrorTests {
         #expect(RemoteSessionMirror.isListed(tester, state: .working, in: live))
     }
 
+    @Test func finishedReviewsAndEndedPlansAreNotListed() {
+        defer { clean() }
+        let live = store()
+        var review = session(reviewer: true, reviewOf: 7)
+        live.add(review)
+        #expect(RemoteSessionMirror.isListed(review, state: .idle, in: live))
+        review.archivedAt = .now
+        #expect(!RemoteSessionMirror.isListed(review, state: .idle, in: live))
+    }
+
+    @Test func aFinishedReviewsStepsAreNotListed() {
+        defer { clean() }
+        let live = store()
+        let review = session(reviewer: true, reviewOf: 7)
+        let step = session(parent: review.id, reviewer: true, reviewOf: 7)
+        for made in [review, step] { live.add(made) }
+        live.update(review.id) { $0.archivedAt = .now }
+        #expect(!RemoteSessionMirror.isListed(step, state: .idle, in: live))
+        #expect(!RemoteSessionMirror.isListed(step, state: .needsYou, in: live))
+    }
+
+    @Test func eachKindIsOfferedItsOwnFinish() {
+        defer { clean() }
+        let live = store()
+        let review = session(reviewer: true, reviewOf: 7)
+        let step = session(parent: review.id, reviewer: true, reviewOf: 7)
+        let work = session()
+        var finished = session(reviewOf: 8)
+        finished.archivedAt = .now
+        for made in [review, step, work, finished] { live.add(made) }
+        #expect(live.remoteFinish(review.id) == .review)
+        // A helper goes with its session; a finished review is already history.
+        #expect(live.remoteFinish(step.id) == nil)
+        #expect(live.remoteFinish(finished.id) == nil)
+        // New, with no PRs: the Mac doesn't offer Finish and Clean Up yet.
+        #expect(live.remoteFinish(work.id) == nil)
+    }
+
+    @Test func aPlanIsEndedNotCleanedUpAndLeavesTheList() async {
+        defer { clean() }
+        let live = store()
+        var plan = session()
+        plan.planning = PlanningInfo(topic: "Topic", documentPath: nil, slug: "topic")
+        live.add(plan)
+        #expect(live.remoteFinish(plan.id) == .plan)
+        #expect(await live.remoteFinish(plan.id, as: .merged) == .refused(reason: .cannotFinish))
+        #expect(await live.remoteFinish(plan.id, as: .plan) == .ok)
+        // Kept, ended, for Rituals › Planning: its worktree holds planning.json.
+        let ended = live.sessions[plan.id]
+        #expect(ended?.archivedAt != nil)
+        if let ended { #expect(!RemoteSessionMirror.isListed(ended, state: .stopped, in: live)) }
+        #expect(live.remoteFinish(plan.id) == nil)
+    }
+
+    @Test func aFinishTheMacWouldNotOfferIsRefused() async {
+        defer { clean() }
+        let live = store()
+        let work = session()
+        live.add(work)
+        #expect(await live.remoteFinish(work.id, as: .merged) == .refused(reason: .cannotFinish))
+        #expect(await live.remoteFinish(work.id, as: .review) == .refused(reason: .cannotFinish))
+        #expect(live.sessions[work.id] != nil)
+    }
+
     @Test func aPullRequestReviewsStepsAreListed() {
         defer { clean() }
         let live = store()

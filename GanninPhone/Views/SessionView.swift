@@ -1,23 +1,27 @@
 import GanninRemote
 import SwiftUI
 
-/// One session: what it's waiting on, and the controls to answer it, message it, stop it
-/// and switch its mode.
+/// One session: what it's waiting on, and the controls to answer it, message it, stop it,
+/// switch its mode and finish it.
 struct SessionView: View {
     let client: RemoteClient
     let sessionID: String
+    /// Called once the Mac has finished the session, to close its screen.
+    var onFinished: () -> Void = {}
     @State private var message = ""
     @State private var busy = false
     @State private var notice: String?
     @State private var confirmingInterrupt = false
+    @State private var confirmingFinish: RemoteFinish?
+    @State private var finishing = false
 
     var body: some View {
         Group {
             if let session = client.state.session(id: sessionID) {
                 content(session)
             } else {
-                // Gone from the Mac's list: ended, or a work session's reviewer once nothing of its waits on you.
-                ContentUnavailableView("Nothing waiting here", systemImage: "checkmark.circle", description: Text("The session has ended, or it was a reviewer whose prompt you answered."))
+                // Gone from the Mac's list: ended or finished, or a work session's reviewer once nothing of its waits on you.
+                ContentUnavailableView("Nothing waiting here", systemImage: "checkmark.circle", description: Text("The session has ended or been finished, or it was a reviewer whose prompt you answered."))
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -92,11 +96,37 @@ struct SessionView: View {
                 Button("Interrupt", role: .destructive) { confirmingInterrupt = true }
                     .disabled(busy || !isRunning(session))
             }
+
+            if let finish = session.finish {
+                Section {
+                    if finishing {
+                        ProgressView("Finishing on the Mac…")
+                    } else {
+                        Button(finish.buttonTitle, role: finish.removesWorktrees ? .destructive : nil) { confirmingFinish = finish }
+                            .disabled(busy)
+                    }
+                } footer: {
+                    Text(finish.reason)
+                }
+            }
         }
         .confirmationDialog("Interrupt this session?", isPresented: $confirmingInterrupt, titleVisibility: .visible) {
             Button("Interrupt", role: .destructive) { perform(.interrupt) }
         } message: {
             Text("Claude stops what it's doing. The conversation stays.")
+        }
+        .confirmationDialog(
+            confirmingFinish?.question ?? "",
+            isPresented: Binding(get: { confirmingFinish != nil }, set: { if !$0 { confirmingFinish = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmingFinish
+        ) { finish in
+            Button(finish.confirmTitle, role: finish.removesWorktrees ? .destructive : nil) {
+                finishing = true
+                perform(.finish(kind: finish), onOK: onFinished) { finishing = false }
+            }
+        } message: { finish in
+            Text(finish.consequences)
         }
         .disabled(client.phase != .connected)
         .overlay(alignment: .top) {
@@ -143,11 +173,15 @@ struct SessionView: View {
         session.state != .exited && session.state != .stopped
     }
 
-    private func perform(_ intent: RemoteIntent, promptID: String? = nil, onOK: @escaping () -> Void = {}) {
+    /// Sends the intent; `onOK` runs if the Mac did it, `onDone` whatever came back.
+    private func perform(_ intent: RemoteIntent, promptID: String? = nil, onOK: @escaping () -> Void = {}, onDone: @escaping () -> Void = {}) {
         busy = true
         notice = nil
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                onDone()
+            }
             do {
                 switch try await client.perform(intent, session: sessionID, promptID: promptID) {
                 case .ok:

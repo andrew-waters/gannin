@@ -28,12 +28,13 @@ An iPhone app that answers Claude Code sessions on this Mac over the local netwo
 - A choice must be one `permissionChoices` shows on the terminal's screen. Never offer or send a bare Allow when the choices haven't drawn.
 - Refuse a mode switch under a pending prompt, as the Mac does: the keys would go to the prompt.
 - Post a review from the phone only with the `revision` of a preview the phone showed, and read the PR afresh before comparing (`remotePostReview`): the revision covers the inline comments, body, head commit and threads, so a push, or a comment that already says one of the findings, refuses `reviewChanged` instead of posting what the person didn't see. Make it a SHA-256 of a fixed encoding (`ReviewPostPlan.revision`), never `Hasher`: it's seeded per launch.
+- Offer and refuse a finish only through `SessionStore.remoteFinish(_:)`, so the phone never finishes a session the Mac wouldn't: Finish and Clean Up removes worktrees with unpushed work. Classify reviews and plans before it, as a plan's `planning.json` is read from its worktree.
 - Enforce Post Review's rules on the Mac, not only in the phone's UI: Comment only on the viewer's own PR, nothing posted while a workflow run is unfinished (`reviewIsFinal`), and nothing empty unless it approves.
 - Send a preview only through `RemoteReviewPreview.fitted()`: `RemoteConnection.send` closes the connection on a message over 256 KB. The phone doesn't post a preview cut short (`isComplete`), as the person hasn't seen all of it.
 
 ## Wire
 - Changing a message's shape changes what an older phone or Mac can read: bump `RemoteProtocol.version`. The version is checked before the message, so the other side says "update" rather than misparsing.
-- Never leave a session out of the snapshot while it needs you (`RemoteSessionMirror.isListed` hides a work session's reviewer otherwise): its prompt could then be answered only on the Mac.
+- Never leave a session out of the snapshot while it needs you (`RemoteSessionMirror.isListed` hides a work session's reviewer otherwise): its prompt could then be answered only on the Mac. The exception is a finished review or ended plan and its helpers (`archivedAt` on the session or its tab's owner): the Mac closes their tab too.
 - A snapshot must fit one frame (256 KB): `RemoteSessionMirror` caps sessions and text. Raise a limit only after checking the frame still fits.
 - Keep the package free of app and UIKit/AppKit dependencies: it is built for macOS and iOS and tested with `swift test --package-path Packages/GanninRemote`.
 

@@ -13,13 +13,16 @@ struct RemoteIntentHandler {
         guard let id = UUID(uuidString: session), control.remoteExists(id) else { return .refused(reason: .unknownSession) }
 
         // A review's result is posted after its reviewer has usually exited, and names the
-        // preview it posts (`revision`) rather than a prompt.
+        // preview it posts (`revision`) rather than a prompt. A session is often finished once
+        // claude has exited, and a quiet one only then.
         switch intent {
         case .postReview(let event, let revision):
             return await control.remotePostReview(id, event: event, revision: revision)
         case .dismissFinding(let key, let dismissed):
             guard control.remoteIsReview(id) else { return .refused(reason: .notAReview) }
             return control.remoteSetFindingDismissed(key, dismissed: dismissed, for: id) ? .ok : .refused(reason: .invalid)
+        case .finish(let kind):
+            return await control.remoteFinish(id, as: kind)
         default:
             break
         }
@@ -57,7 +60,7 @@ struct RemoteIntentHandler {
             if mode == .unattended, !control.remoteCanGoUnattended(id) { return .refused(reason: .autoUnavailable) }
             let landed = await control.remoteSetMode(id, to: mode == .unattended ? .auto : .default)
             guard landed else { return .refused(reason: .modeNotChanged) }
-        case .postReview, .dismissFinding:
+        case .postReview, .dismissFinding, .finish:
             break
         }
         return .ok

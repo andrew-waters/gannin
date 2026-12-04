@@ -28,6 +28,8 @@ protocol RemoteSessionControl: AnyObject {
     func remoteReviewPreview(_ id: UUID, fresh: Bool) async -> RemoteReviewPreviewResult
     /// Posts the review if what it would send is still `revision`.
     func remotePostReview(_ id: UUID, event: RemoteReviewEvent, revision: String) async -> RemoteResult
+    /// Finishes the session as `kind`, refusing if the Mac would now finish it otherwise or not at all.
+    func remoteFinish(_ id: UUID, as kind: RemoteFinish) async -> RemoteResult
 }
 
 extension SessionStore: RemoteSessionControl {

@@ -84,7 +84,7 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
 }
 
 @Test func everyRefusalHasAnExplanation() {
-    for reason in [RemoteRefusal.promptGone, .notRunning, .autoUnavailable, .unknownSession, .tooLarge, .invalid, .rateLimited, .busy, .modeNotChanged] {
+    for reason in RemoteRefusal.allCases {
         #expect(!reason.explanation.isEmpty)
     }
 }
