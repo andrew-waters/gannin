@@ -9,7 +9,9 @@ struct Avatar: View {
     /// size. Asks for twice the displayed size, for Retina. Other URLs are
     /// returned as given.
     nonisolated static func sized(_ url: URL?, points: CGFloat) -> URL? {
-        guard let url, url.host()?.hasPrefix("avatars.") == true, url.host()?.hasSuffix(".githubusercontent.com") == true,
+        // `avatars.` and the older numbered hosts (`avatars0`–`avatars3`).
+        guard let url, let host = url.host(), host.hasSuffix(".githubusercontent.com"),
+              host.dropLast(".githubusercontent.com".count).wholeMatch(of: /avatars[0-9]?/) != nil,
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         var query = (components.queryItems ?? []).filter { $0.name != "s" }
         query.append(URLQueryItem(name: "s", value: String(max(1, Int((points * 2).rounded(.up))))))
