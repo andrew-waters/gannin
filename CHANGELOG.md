@@ -10,6 +10,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 ## [Unreleased]
 
 ### Fixed
+- Finishing a review now also ends the specialists its workflow still had running, and a workflow finished part-way starts no more steps. They kept running unseen, as finishing closed the tab they show in
 - Gannin Remote stays connected when opening a session, fits session snapshots within the frame limit, refreshes permission choices as they draw, and prevents queued actions after a phone is revoked or disconnected
 
 ### Added
@@ -25,6 +26,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Gannin Remote reaches a Mac over a VPN from a mobile network, where it showed Not on this network: give the Mac an address on the phone (swipe it in the list of Macs), with the new Port in Settings › Remote. The list of Macs can be pulled down to look for Macs again
 - Gannin Remote turns sideways, and on a wide screen (a foldable iPhone opened out, or a large one in landscape) shows Macs, sessions and the open session side by side, keeping your place when the phone is folded, unfolded or turned
 - Gannin Remote lists sessions in Work and Reviews tabs, with Reviews split into Reviews and Awaiting author as on the Mac's session grid, and badges each tab with how many of its sessions need you. It leaves out the reviewers work sessions start, unless one is waiting on a prompt. It says the sessions are loading rather than that there are none while it connects. It opens on the Mac you last had open, after a relaunch or unlocking
+- Gannin Remote finishes sessions as the Mac does: Finish and Clean Up for a session whose pull requests are all merged or closed, or that has been quiet for three days, Finish Review for a review and End Plan for a plan, each confirmed first. Finished reviews and ended plans are no longer listed on the phone, nor are the specialists and other helpers they started
 
 ### Changed
 - The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.

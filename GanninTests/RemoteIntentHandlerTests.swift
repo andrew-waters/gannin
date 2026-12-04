@@ -48,6 +48,11 @@ final class FakeControl: RemoteSessionControl {
         calls.append("post:\(event.rawValue):\(revision)")
         return postResult
     }
+    var finishResult: RemoteResult = .ok
+    func remoteFinish(_ id: UUID, as kind: RemoteFinish) async -> RemoteResult {
+        calls.append("finish:\(kind.rawValue)")
+        return finishResult
+    }
 }
 
 private let sessionID = UUID().uuidString
@@ -173,6 +178,18 @@ private func run(_ control: FakeControl, _ intent: RemoteIntent, promptID: Strin
     control.exists = false
     #expect(await run(control, .postReview(event: .comment, revision: "abc")) == .refused(reason: .unknownSession))
     #expect(control.calls.isEmpty)
+}
+
+@Test @MainActor func aSessionIsFinishedWhetherOrNotClaudeIsRunning() async {
+    let control = FakeControl()
+    control.running = false
+    control.prompt = permission
+    #expect(await run(control, .finish(kind: .stale)) == .ok)
+    control.finishResult = .refused(reason: .cannotFinish)
+    #expect(await run(control, .finish(kind: .merged)) == .refused(reason: .cannotFinish))
+    control.exists = false
+    #expect(await run(control, .finish(kind: .review)) == .refused(reason: .unknownSession))
+    #expect(control.calls == ["finish:stale", "finish:merged"])
 }
 
 @Test @MainActor func aPostsRefusalOrFailureReachesThePhone() async {

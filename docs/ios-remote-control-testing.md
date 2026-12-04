@@ -203,6 +203,21 @@ Tabs:
 - [ ] Posting a review's latest result moves it to Awaiting author, in the Reviews tab; a new round
   (Look Again) brings it back.
 
+Finishing:
+- [ ] A work session whose PRs are all merged or closed has Finish and Clean Up; confirming stops claude
+  and its helpers, removes the worktrees, closes the screen and drops the session from the list. Its
+  session.json in the harness gets `finishedAt`. Try it on a server session too (removal runs over ssh).
+- [ ] A session idle for over three days has Finish and Clean Up, saying so; one with open PRs and recent
+  activity has none. A new session with no PRs has none.
+- [ ] A review has Finish Review: it leaves the list and shows in Agents › Reviews on the Mac. Resume
+  there brings it back to the phone.
+- [ ] A plan has End Plan: it leaves the list and shows as Finished on Rituals › Planning.
+- [ ] Finish a review on the Mac while its screen is open on the phone, then tap Finish Review on the
+  phone: it's refused as already finished, not finished twice.
+- [ ] Reopen a merged session's PR on GitHub before confirming: the finish is refused, and the session stays.
+- [ ] A worktree that can't be removed (e.g. a file locked open) reports that claude was stopped and the
+  session kept.
+
 Wide screens:
 - [ ] On a Pro Max in landscape (and a foldable opened out, if one is to hand): Macs, sessions and the
   open session show as three columns. Choosing a Mac connects to it; choosing another Mac drops the

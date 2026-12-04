@@ -53,15 +53,20 @@ struct RemoteSessionMirror {
             pullRequests: (store.pullRequestInfo[session.parentID ?? id] ?? [])
                 .prefix(RemotePullRequest.maxPerSession)
                 .map(Self.pullRequest),
-            review: reviewSummary(session)
+            review: reviewSummary(session),
+            finish: store.remoteFinish(id)
         )
     }
 
-    /// Whether the phone lists the session. A reviewer a work session started (pair review, or
-    /// Review in its activity) only reports back to that session, so the phone lists it only
-    /// while a prompt of its own waits on you. A PR review's own workflow steps are listed, as
-    /// on the Mac's session grid.
+    /// Whether the phone lists the session. A finished review or ended plan (`archivedAt`) is
+    /// history, kept on the Mac to read, not something to act on, and so are its helpers: they
+    /// show only in its tab, which finishing closes. A reviewer a work session started (pair
+    /// review, or Review in its activity) only reports back to that session, so the phone lists
+    /// it only while a prompt of its own waits on you. A PR review's own workflow steps are
+    /// listed, as on the Mac's session grid.
     static func isListed(_ session: CodeSession, state: RemoteSessionState, in store: SessionStore) -> Bool {
+        let owner = store.sessions[store.tabOwner(session.id)] ?? session
+        guard session.archivedAt == nil, owner.archivedAt == nil else { return false }
         guard session.isHelper, session.isReviewer, !store.isReviewTab(session.id) else { return true }
         return state == .needsYou
     }

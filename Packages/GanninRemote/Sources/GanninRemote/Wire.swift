@@ -3,7 +3,7 @@ import Foundation
 /// What the Mac and the phone agree on before they say anything else.
 public enum RemoteProtocol {
     /// Bumped when a message changes in a way an older side can't read.
-    public static let version = 4
+    public static let version = 5
     /// The Bonjour service the Mac advertises.
     public static let serviceType = "_gannin._tcp"
     /// The largest frame either side accepts, length prefix excluded.
@@ -154,6 +154,19 @@ public struct RemotePullRequest: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// How a session can be finished now, as the Mac offers it.
+public enum RemoteFinish: String, Codable, Sendable, Equatable {
+    /// Every pull request is merged or closed: Finish and Clean Up ends it and its helpers,
+    /// removes its worktrees and forgets it.
+    case merged
+    /// Nothing has happened in it for three days: Finish and Clean Up, as for `merged`.
+    case stale
+    /// A PR review: its reviewer is ended and the review kept in the history.
+    case review
+    /// A planning session: End Plan stops claude and keeps the plan.
+    case plan
+}
+
 /// The kind of review GitHub is sent.
 public enum RemoteReviewEvent: String, Codable, Sendable, Equatable, CaseIterable {
     case comment
@@ -218,6 +231,8 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
     public var pullRequests: [RemotePullRequest]
     /// For a PR review with a result.
     public var review: RemoteReviewSummary?
+    /// How it can be finished now; nil when it can't be.
+    public var finish: RemoteFinish?
 
     public init(
         id: String,
@@ -233,7 +248,8 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         lastMessage: String? = nil,
         lastMessageCut: Bool = false,
         pullRequests: [RemotePullRequest] = [],
-        review: RemoteReviewSummary? = nil
+        review: RemoteReviewSummary? = nil,
+        finish: RemoteFinish? = nil
     ) {
         self.id = id
         self.reference = reference
@@ -249,6 +265,7 @@ public struct RemoteSession: Codable, Sendable, Equatable, Identifiable {
         self.lastMessageCut = lastMessageCut
         self.pullRequests = pullRequests
         self.review = review
+        self.finish = finish
     }
 }
 
@@ -412,6 +429,9 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     case postReview(event: RemoteReviewEvent, revision: String)
     /// Dismisses one of a review's findings, or brings it back, as the Mac's review tab does.
     case dismissFinding(key: String, dismissed: Bool)
+    /// Finishes the session the way the phone was offered (`RemoteSession.finish`). The Mac
+    /// refuses with `cannotFinish` when it would now finish it another way, or not at all.
+    case finish(kind: RemoteFinish)
 
     /// The reason the Mac would refuse this intent whatever the session's state, if any.
     public var invalidReason: RemoteRefusal? {
@@ -429,7 +449,7 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
             return revision.isEmpty ? .invalid : nil
         case .dismissFinding(let key, _):
             return key.isEmpty ? .invalid : nil
-        case .deny, .interrupt:
+        case .deny, .interrupt, .finish:
             return nil
         }
     }
@@ -438,12 +458,12 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     public var answersPrompt: Bool {
         switch self {
         case .answer, .choose, .deny: true
-        case .prompt, .interrupt, .setMode, .postReview, .dismissFinding: false
+        case .prompt, .interrupt, .setMode, .postReview, .dismissFinding, .finish: false
         }
     }
 }
 
-public enum RemoteRefusal: String, Codable, Sendable, Equatable {
+public enum RemoteRefusal: String, Codable, Sendable, Equatable, CaseIterable {
     /// The prompt the decision named is no longer the session's.
     case promptGone
     case notRunning
@@ -470,6 +490,11 @@ public enum RemoteRefusal: String, Codable, Sendable, Equatable {
     case posting
     /// The same review is already on GitHub.
     case alreadyPosted
+    /// The session can't be finished the way the phone asked: it was finished on the Mac, its
+    /// pull requests reopened, or it has been active again.
+    case cannotFinish
+    /// The session is being finished already.
+    case finishing
 }
 
 public enum RemoteResult: Codable, Sendable, Equatable {

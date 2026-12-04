@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, post a finished PR review, send a message, stop a session, or switch it between Attended and Unattended. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
+Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, post a finished PR review, send a message, stop a session, switch it between Attended and Unattended, or finish it. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
 
 ## What it does
 
@@ -16,6 +16,7 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
 - Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
+- Finishes a session when the Mac would offer to. See [Finish a session](#finish-a-session).
 - On a wide screen, such as a foldable iPhone opened out or a large iPhone turned sideways, shows your Macs, a Mac's sessions and the open session side by side. Folding, unfolding or turning the phone keeps the Mac and session you have open.
 
 It does not approve plans, start sessions, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
@@ -30,6 +31,18 @@ Once a PR review has finished, its session on the phone has a Review section wit
 4. Choose Post to GitHub, then confirm. The review is posted under your GitHub account, as from Post Review on the Mac, and recorded in the harness if Record it in the harness is on there.
 
 If a commit is pushed between the preview and your confirmation, or someone comments with what one of the findings says, nothing is posted: the phone says the review changed and shows it again, with that finding now left out. Other comments don't stop it, as on the Mac. A review you have already posted with the same kind and text isn't posted twice. A review with more findings than fit on the phone has to be posted from the Mac.
+
+## Finish a session
+
+At the bottom of a session on the phone is the same way to finish it as on the Mac, when the Mac would offer one:
+
+| Session | Choice | What it does |
+| --- | --- | --- |
+| All its pull requests are merged or closed, or nothing has happened in it for three days | Finish and Clean Up | Stops Claude and its helpers, removes the session's worktrees with anything not pushed in them, marks it finished in the harness and forgets it. |
+| A PR review | Finish Review | Ends the reviewer and its specialists, and keeps the review in Agents › Reviews on the Mac, to read again or resume. |
+| A plan | End Plan | Stops Claude and keeps the plan on Rituals › Planning as Finished. |
+
+Each asks you to confirm first. Your Mac checks again before it does anything: if the session was finished on the Mac meanwhile, a pull request has reopened, or a quiet session has become active, nothing is finished and the phone says so. A finished review or ended plan leaves the phone's list, with the specialist reviewers and other helpers it started, however it was finished; it is still on the Mac.
 
 ## What you need
 
@@ -86,4 +99,7 @@ A paired phone can approve commands that run as you, so treat it like your logge
 | "Runs a different version of Gannin" | Update Gannin on whichever of the Mac and the iPhone is older. |
 | "The review changed since you looked" | A commit was pushed, someone commented with what one of the findings says, or a finding was dismissed on the Mac. Read the review again, then post. |
 | "The Mac didn't answer in time" after Post to GitHub | The review may have gone anyway. Check the session's Review section, which says whether it is on GitHub, before posting again. |
+| "The Mac didn't answer in time" after finishing | The session may be finished anyway. If it has left the list of sessions, it was. |
+| "That session can't be finished that way now" | The session changed on the Mac since the phone showed it. Look at it again; the phone shows how it can be finished now, if at all. |
+| "Claude was stopped, but the worktrees couldn't be removed" | Claude was stopped but the session is kept. Check its worktree on the Mac (a file held open, or a server that can't be reached), then finish it again. |
 | "Set a passcode on this iPhone" | The app needs a passcode to unlock. Set one in the iPhone's Settings. |

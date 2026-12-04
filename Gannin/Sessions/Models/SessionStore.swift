@@ -594,6 +594,9 @@ final class SessionStore {
     /// Reviews being posted (`submitReview`), so a second post of the same one waits its turn
     /// and finds the first on GitHub instead of posting it twice.
     @ObservationIgnored var postingReviews: Set<UUID> = []
+    /// Sessions a phone is finishing (`remoteFinish(_:as:)`). Removing worktrees takes a while,
+    /// and a second finish meanwhile would remove them again under the first.
+    @ObservationIgnored var remoteFinishing: Set<UUID> = []
     /// The PR as fetched for a phone's preview of posting (`reviewPostPlan`), so dismissing a
     /// finding rebuilds the preview without fetching again. Posting always fetches afresh.
     @ObservationIgnored var reviewPostFetches: [UUID: ReviewPostFetch] = [:]
