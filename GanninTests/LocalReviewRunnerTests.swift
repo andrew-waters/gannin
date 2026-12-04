@@ -881,17 +881,26 @@ struct LocalReviewRunnerTests {
         let claude = box.worktree.appending(path: ".claude")
         try FileManager.default.createDirectory(at: claude, withIntermediateDirectories: true)
         try "{}".write(to: claude.appending(path: "settings.local.json"), atomically: true, encoding: .utf8)
+        // The script's own `gannin-changed:` lines, read without `changed(in:)`, which drops the tool files a second time.
+        func printed(_ output: String) -> [String] {
+            output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(LocalReviewRunner.changedMarker) }
+                .map { $0.dropFirst(LocalReviewRunner.changedMarker.count).trimmingCharacters(in: .whitespaces) }
+        }
         var run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(printed(run.output).isEmpty, "\(run.output)")
+        #expect(LocalReviewRunner.problem(in: run) == nil)
         #expect(LocalReviewRunner.changed(in: run.output).isEmpty)
         // Anything else beside them still counts, including another file in .claude.
         try "{}".write(to: claude.appending(path: "settings.json"), atomically: true, encoding: .utf8)
         run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(printed(run.output) == ["?? .claude/settings.json"], "\(run.output)")
         #expect(LocalReviewRunner.changed(in: run.output) == ["?? .claude/settings.json"])
         // A tracked file of that name that changed is a change like any other.
         Self.run(["/usr/bin/git", "add", ".DS_Store"], in: box.worktree, environment: box.environment)
         Self.run(["/usr/bin/git", "commit", "-q", "-m", "tracked"], in: box.worktree, environment: box.environment)
         try "y".write(to: box.worktree.appending(path: ".DS_Store"), atomically: true, encoding: .utf8)
         run = try await bash(LocalReviewRunner.statusScript(worktree: box.worktree), environment: box.environment)
+        #expect(printed(run.output).contains("M .DS_Store"), "\(run.output)")
         #expect(LocalReviewRunner.changed(in: run.output).contains("M .DS_Store"))
     }
 

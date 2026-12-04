@@ -22,7 +22,14 @@ struct SessionActivityPane: View {
                     if !transcript.plans.isEmpty { plans(transcript.plans, running: running) }
                     if session.isReviewer { findings(transcript) }
                 }
-                if let working = pairSession { PairReviewSection(session: working) }
+                if let working = pairSession {
+                    // A session that wants the gate shows where its local review
+                    // stands, or that its pushes aren't held yet. One whose gate is
+                    // installed and whose local stage has reviewers has no separate
+                    // pair review; commands alone, or no hook, leave it as it was.
+                    if working.localReviewPane != .hidden { LocalReviewSection(session: working).id(working.id) }
+                    if working.showsPairReviewSection { PairReviewSection(session: working) }
+                }
                 helpers
                 if let transcript, !transcript.events.isEmpty {
                     Section("Activity") {

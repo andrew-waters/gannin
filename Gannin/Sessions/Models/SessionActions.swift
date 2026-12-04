@@ -575,7 +575,11 @@ extension SessionStore {
         Self.noteFolder(of: helper)
         let directory = Self.directory(for: helper.id)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? FileManager.default.copyItem(at: Self.directory(for: parentID).appending(path: "brief.md"), to: directory.appending(path: "brief.md"))
+        // Without the parent's local review section: a helper has no hook, so
+        // its pushes aren't held.
+        if let brief = try? String(contentsOf: Self.directory(for: parentID).appending(path: "brief.md"), encoding: .utf8) {
+            try? SessionBrief.withoutLocalReview(brief).write(to: directory.appending(path: "brief.md"), atomically: true, encoding: .utf8)
+        }
         add(helper)
         if reveals { reveal(helper.id) } else { addTab(helper.id, after: parentID) }
         return helper

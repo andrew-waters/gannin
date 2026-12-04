@@ -17,6 +17,12 @@ struct SessionWorkflow: Codable, Hashable {
     var local: [AgentStage]?
     /// Steps that couldn't run as written, and why.
     var notes: [String]?
+    /// Whether one of `local`'s steps is a reviewer that can run
+    /// (`LocalReviewRunner.canRun`), decided with the harness's specialists
+    /// when the session started and kept like `local` itself, so the brief,
+    /// the start script, the settings and the pane all give the same answer for
+    /// the session's life. Nil for a session saved before this was kept.
+    var localHasReviewer: Bool?
 }
 
 /// A one-shot step before a session: its prompt, written whole when the
@@ -87,7 +93,8 @@ extension SessionStore {
         let local = workflow.stages(running: .local)
         session.workflow = SessionWorkflow(
             activity: activity.rawValue, id: workflow.id, name: workflow.name,
-            before: before.isEmpty ? nil : before, after: after, local: local.isEmpty ? nil : local, notes: notes.isEmpty ? nil : notes
+            before: before.isEmpty ? nil : before, after: after, local: local.isEmpty ? nil : local, notes: notes.isEmpty ? nil : notes,
+            localHasReviewer: local.isEmpty ? nil : local.flatMap(\.steps).contains { LocalReviewRunner.canRun($0, specialists: specialists) }
         )
     }
 

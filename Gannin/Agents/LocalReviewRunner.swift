@@ -64,6 +64,17 @@ enum LocalReviewRunner {
         var missingSpecialist: String? = nil
     }
 
+    /// Whether `step` is a reviewer that can run: not a command, and on a
+    /// provider this build knows, the step's own or else its specialist's.
+    /// This is the one answer to "is there a reviewer" that the session's
+    /// brief, start script, settings and Activity pane use, and it resolves the
+    /// provider as a round does (`participant`). A specialist that isn't found
+    /// leaves the step's own provider (Claude Code if it names none): the round
+    /// then fails it and counts it, so it still stands in for the second agent.
+    static func canRun(_ step: AgentStep, specialists: [String: HarnessSpecialist]) -> Bool {
+        !step.isCommand && participant(for: step, specialists: specialists).unknownProvider == nil
+    }
+
     /// A step with who runs it.
     struct Entry: Sendable {
         var step: AgentStep

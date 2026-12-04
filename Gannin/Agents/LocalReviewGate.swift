@@ -35,7 +35,7 @@ nonisolated enum LocalReviewGate {
     /// held push that no round will decide (a command that can't pass, a
     /// reviewer that can't run). The hook holds every push until Gannin clears
     /// it, so no session is gated while this is false (`CodeSession.wantsGate`).
-    static let hasPushAnywayPanel = false
+    static let hasPushAnywayPanel = true
 
     /// What `CodeSession.wantsGate` reads: `hasPushAnywayPanel`, unless a test
     /// scopes another value around the code it runs. A task-local, so tests
