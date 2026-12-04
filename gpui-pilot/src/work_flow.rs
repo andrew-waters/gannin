@@ -7,10 +7,12 @@
 //! - **Local review**: a PreToolUse hook holds `git push`, `gh pr create`
 //!   and `gh pr ready` until the gate is clear for the commit being pushed
 //!   (`gate/clear` lists cleared commits). A held push asks for a round
-//!   (`gate/request`: a token new each time, the repository's top level
-//!   and the commit, read by `pending_request`); the app runs the local
-//!   steps on it (reviewers headless and read only, commands in the
-//!   worktree), and sends what they found to the session. Clear when no
+//!   with a file of its own in `gate/requests`, named by a token new each
+//!   time and holding the token, the repository's top level and the commit
+//!   (`pending_requests`). The app runs the local steps on it (reviewers
+//!   headless and read only, commands in the worktree), and sends what
+//!   they found to the session. It answers each request once and removes
+//!   its file then (`RequestQueue`, `remove_requests`). Clear when no
 //!   blocker or major is open and every command passes, or once a
 //!   reviewer's rounds run out (its findings still go to the session).
 //! - Its progress is kept in `workflow-run.json`, for the panel's strip.
@@ -330,11 +332,12 @@ pub const GATE_TIMEOUT_SECONDS: u64 = 60;
 ///   Claude is asked to push from inside the worktree.
 /// - A worktree whose path has a line break in it isn't written as a
 ///   request: the call is held and Claude told why.
-/// - The request (a token new each time, the worktree, the commit) is
-///   written under a name of its own and moved to `request`. One request
-///   file is kept: of calls held at the same moment, the last one's stays.
-///   When it can't be written the call is held, saying the review couldn't
-///   start.
+/// - The request (a token new each time, the worktree, the commit) is a
+///   file of its own in `requests`, named by its token: written under the
+///   name with a dot in front and moved into place. Calls held at the same
+///   moment each leave theirs. The hook never removes one: the app does,
+///   once it has answered it (`remove_requests`). When it can't be written
+///   the call is held, saying the review couldn't start.
 ///
 /// A call too large to read is held whatever it holds, with a message
 /// saying which limit it is past: more than 400,000 bytes of JSON, 1000
@@ -1196,12 +1199,19 @@ case $act in
   *) echo "Gannin's local review couldn't run here, so this is blocked to be safe." >&2; exit 2 ;;
 esac
 if [ "$act" = Q ]; then
-  # A token new each time, so the app can tell a new request from one it has
-  # taken up, even one for the same commit. Written under a name of its own
-  # and moved into place, so the app never reads one half written.
+  # A file for each request, named by a token new each time, in a folder of
+  # their own: calls held at the same moment can't replace each other's, and
+  # the app tells a new request from one it has taken up, even one for the
+  # same commit. The process id keeps calls in the same second apart; a
+  # name still taken (the id used again within the second) gets a count.
+  # Written under a name starting with a dot and moved to its own name, so
+  # the app never reads one half written.
+  req="$gate/requests"
   token=$(date +%s 2>/dev/null)-$$
-  tmp="$gate/request.$$"
-  if ! { mkdir -p "$gate" 2>/dev/null && printf '%s\n%s\n%s\n' "$token" "$wt" "$sha" 2>/dev/null >"$tmp" && mv -f "$tmp" "$gate/request" 2>/dev/null; }; then
+  base=$token; n=0
+  while [ -e "$req/$token" ]; do n=$((n + 1)); token=$base-$n; done
+  tmp="$req/.$token"
+  if ! { mkdir -p "$req" 2>/dev/null && printf '%s\n%s\n%s\n' "$token" "$wt" "$sha" 2>/dev/null >"$tmp" && mv -f "$tmp" "$req/$token" 2>/dev/null; }; then
     rm -f "$tmp" 2>/dev/null
     why="This is held, but Gannin's local review couldn't start: it can't write to this session's folder. Tell the person running the session."
   fi
@@ -1230,29 +1240,170 @@ pub struct GateRequest {
     pub sha: String,
 }
 
-/// The round waiting in `gate/request`, if there is one: its first three
-/// lines are the token, the worktree and the commit. A file of two lines,
-/// the worktree and the commit, as a hook from before the token writes it,
-/// has its modification time for a token.
-pub fn pending_request(session_dir: &Path) -> Option<GateRequest> {
-    let path = gate_dir(session_dir).join("request");
-    let text = std::fs::read_to_string(&path).ok()?;
+/// The folder the gate hook writes its requests to: a file for each, named
+/// by its token. A name starting with a dot is one still being written.
+pub fn requests_dir(session_dir: &Path) -> PathBuf {
+    gate_dir(session_dir).join("requests")
+}
+
+/// Whether `name` can be a request file's name: letters, digits, `-`, `_`
+/// and `.`, not starting with a dot. A name from a server's mirror is
+/// checked with this before it is written here.
+pub fn is_request_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A request's text: its first three lines are the token, the worktree and
+/// the commit. Two lines, the worktree and the commit, as a hook from before
+/// the token wrote `gate/request`, take `old_token` for a token.
+fn parse_request(text: &str, old_token: impl FnOnce() -> Option<String>) -> Option<GateRequest> {
     let lines: Vec<&str> = text.lines().collect();
     let (token, worktree, sha) = match lines.as_slice() {
         [token, worktree, sha, ..] => (token.trim().to_string(), *worktree, sha.trim()),
-        [worktree, sha] => (format!("{:?}", std::fs::metadata(&path).and_then(|m| m.modified()).ok()?), *worktree, sha.trim()),
+        [worktree, sha] => (old_token()?, *worktree, sha.trim()),
         _ => return None,
     };
     (!token.is_empty() && !worktree.is_empty()).then(|| GateRequest { token, worktree: PathBuf::from(worktree), sha: sha.to_string() })
 }
 
+/// The single request a hook from before `requests` writes, with its
+/// modification time for a token when it has none. A session whose claude
+/// was started by an older build keeps that hook until it starts again.
+fn old_request(session_dir: &Path) -> Option<GateRequest> {
+    let path = gate_dir(session_dir).join("request");
+    let text = std::fs::read_to_string(&path).ok()?;
+    parse_request(&text, || std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(|t| format!("{t:?}")))
+}
+
+/// Every round the gate hook has asked for and nobody has answered yet:
+/// each file in `requests`, by name (the oldest first, as a token starts
+/// with the time), then the old single `gate/request` if there is one. A
+/// file still being written (a dot name), or one that doesn't read as a
+/// request, is left out.
+pub fn pending_requests(session_dir: &Path) -> Vec<GateRequest> {
+    let folder = requests_dir(session_dir);
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| is_request_name(n)).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut requests: Vec<GateRequest> = names
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(folder.join(name)).ok())
+        .filter_map(|text| parse_request(&text, || None))
+        .collect();
+    requests.extend(old_request(session_dir));
+    requests
+}
+
+/// Removes the requests whose tokens are in `tokens`, once each is answered:
+/// here and, for a session on a server, in its folder there, where the
+/// mirror would bring a file left behind back. A file left would be read
+/// again by a panel opened later and start a round nobody is waiting for.
+/// Any other request is another push, and stays. Blocking (a server's runs
+/// over ssh): call it off the main thread.
+pub fn remove_requests(session_dir: &Path, tokens: &[String], server: Option<&crate::servers::Server>) {
+    let names: Vec<&String> = tokens.iter().filter(|t| is_request_name(t)).collect();
+    let old = old_request(session_dir).filter(|r| tokens.contains(&r.token)).is_some();
+    if names.is_empty() && !old {
+        return;
+    }
+    if let Some(server) = server {
+        let gate = crate::launch::quote_path(&gate_dir(session_dir));
+        let mut files: Vec<String> = names.iter().map(|n| format!("{gate}/requests/{}", crate::launch::quote(n))).collect();
+        if old {
+            files.push(format!("{gate}/request"));
+        }
+        let _ = crate::servers::command(server, &format!("rm -f -- {}", files.join(" ")), None);
+    }
+    let folder = requests_dir(session_dir);
+    for name in names {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    if old {
+        let _ = std::fs::remove_file(gate_dir(session_dir).join("request"));
+    }
+}
+
+/// The commits let through the gate (`gate/clear`), spaces and carriage
+/// returns aside; none if it can't be read.
+pub fn cleared_commits(session_dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(gate_dir(session_dir).join("clear"))
+        .map(|text| text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// What to do with a request taken from `RequestQueue`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RequestStep {
+    /// Answered by the message of the round that just ended, for the same
+    /// commit of the same repository: only its file is removed.
+    Answered(GateRequest),
+    /// Its commit is in `gate/clear` already (Push Anyway, or a round,
+    /// came first): Claude is told so, and its file is removed.
+    AlreadyClear(GateRequest),
+    /// Needs a round of its own.
+    Run(GateRequest),
+}
+
+/// The requests a live session's panel has read and not yet answered.
+/// Every request is answered exactly once, and none is dropped: the hook
+/// told Claude a round had started for it, so one dropped leaves Claude
+/// waiting for a message nothing sends. Rounds run one at a time; a request
+/// read while one runs waits here.
+#[derive(Debug, Default)]
+pub struct RequestQueue {
+    /// Every token read, so a request isn't taken up twice while its file is
+    /// still on disk (being removed, or brought back by a server's mirror).
+    seen: std::collections::HashSet<String>,
+    waiting: std::collections::VecDeque<GateRequest>,
+}
+
+impl RequestQueue {
+    /// Adds the requests not seen before, in the order given.
+    pub fn add(&mut self, found: impl IntoIterator<Item = GateRequest>) {
+        for request in found {
+            if self.seen.insert(request.token.clone()) {
+                self.waiting.push_back(request);
+            }
+        }
+    }
+
+    /// Takes waiting requests in order, up to and including the first that
+    /// needs a round. `finished` is the repository and commit of the round
+    /// that just ended: a request for the same commit of the same repository
+    /// is answered by its message. One for another commit or repository gets
+    /// a round of its own. Call only when no round is running.
+    pub fn next(&mut self, finished: Option<(&Path, &str)>, cleared: &std::collections::HashSet<String>) -> Vec<RequestStep> {
+        let mut steps = Vec::new();
+        while let Some(request) = self.waiting.pop_front() {
+            if finished.is_some_and(|(worktree, sha)| request.worktree == worktree && request.sha == sha) {
+                steps.push(RequestStep::Answered(request));
+            } else if cleared.contains(&request.sha) {
+                steps.push(RequestStep::AlreadyClear(request));
+            } else {
+                steps.push(RequestStep::Run(request));
+                break;
+            }
+        }
+        steps
+    }
+
+    /// Takes every waiting request for commit `sha`: Push Anyway answers them.
+    pub fn take_commit(&mut self, sha: &str) -> Vec<GateRequest> {
+        let (taken, kept): (Vec<GateRequest>, Vec<GateRequest>) = std::mem::take(&mut self.waiting).into_iter().partition(|r| r.sha == sha);
+        self.waiting = kept.into();
+        taken
+    }
+}
+
 /// Lets a commit through the gate (a clear round, or Push Anyway): here,
-/// and for a session on a server, in its folder there, where its hook reads it.
+/// and for a session on a server, in its folder there, where its hook reads
+/// it. The requests are removed apart, by token, as each is answered.
 pub fn clear(session_dir: &Path, sha: &str, server: Option<&crate::servers::Server>) {
     if let Some(server) = server {
         let gate = crate::launch::quote_path(&gate_dir(session_dir));
         let sha = crate::launch::quote(sha);
-        let _ = crate::servers::command(server, &format!("mkdir -p {gate} && printf '%s\\n' {sha} >> {gate}/clear && rm -f {gate}/request"), None);
+        let _ = crate::servers::command(server, &format!("mkdir -p {gate} && printf '%s\\n' {sha} >> {gate}/clear"), None);
     }
     let dir = gate_dir(session_dir);
     let _ = std::fs::create_dir_all(&dir);
@@ -1260,7 +1411,6 @@ pub fn clear(session_dir: &Path, sha: &str, server: Option<&crate::servers::Serv
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("clear")) {
         let _ = writeln!(f, "{sha}");
     }
-    let _ = std::fs::remove_file(dir.join("request"));
 }
 
 // MARK: - A local round
@@ -1582,9 +1732,12 @@ mod tests {
             Scratch { home, session, repo, sha, harness, harness_sha }
         }
 
-        /// The round asked for, as the app reads it.
+        /// The round the last call asked for, as the app reads it: each call
+        /// starts with no requests, so there is one at most.
         fn request(&self) -> Option<(PathBuf, String)> {
-            pending_request(&self.session).map(|r| (r.worktree, r.sha))
+            let mut found = pending_requests(&self.session);
+            assert!(found.len() <= 1, "{found:?}");
+            found.pop().map(|r| (r.worktree, r.sha))
         }
 
         fn clear(&self, sha: &str) {
@@ -1621,7 +1774,7 @@ mod tests {
         /// Runs the hook as Claude Code does (`sh -c`), writing to `session`,
         /// with `input` on stdin, from the folder `dir`, with `env` added.
         fn hook_with(&self, session: &Path, input: &[u8], env: &[(&str, &str)], dir: &Path) -> Outcome {
-            let _ = std::fs::remove_file(gate_dir(session).join("request"));
+            let _ = std::fs::remove_dir_all(requests_dir(session));
             let mut command = Command::new("/bin/sh");
             command
                 .arg("-c")
@@ -1640,11 +1793,18 @@ mod tests {
             // A hook that stops reading early closes the pipe: that is its answer.
             let _ = child.stdin.take().unwrap().write_all(input);
             let out = child.wait_with_output().unwrap();
-            // The request is written under a name of its own and moved into place.
+            // A request is written under a dot name and moved into place:
+            // nothing else is left in the gate's folder.
             if let Ok(entries) = std::fs::read_dir(gate_dir(session)) {
                 for entry in entries {
                     let name = entry.unwrap().file_name().to_string_lossy().to_string();
-                    assert!(name == "request" || name == "clear", "left {name} behind");
+                    assert!(name == "requests" || name == "clear", "left {name} behind");
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(requests_dir(session)) {
+                for entry in entries {
+                    let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                    assert!(is_request_name(&name), "left {name} behind");
                 }
             }
             Outcome { status: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).to_string(), stderr: String::from_utf8_lossy(&out.stderr).to_string() }
@@ -1749,13 +1909,18 @@ mod tests {
         let out = s.decide(&s.repo, "git push origin main");
         assert!(out.held(), "{out:?}");
         assert!(out.reason().contains(&format!("has started on {}.", &s.sha[..7])), "{out:?}");
-        let request = pending_request(&s.session).unwrap();
+        let request = pending_requests(&s.session).pop().unwrap();
         assert_eq!((request.worktree, request.sha), (s.repo.clone(), s.sha.clone()));
         assert!(!request.token.is_empty());
-        // A new request has a new token.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(s.decide(&s.repo, "git push").held());
-        assert_ne!(pending_request(&s.session).unwrap().token, request.token);
+        // A new request has a new token, even in the same second.
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(gate_hook(&s.session)).env("HOME", &s.home).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(call(&s.repo, "git push").as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        let both = pending_requests(&s.session);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both.iter().any(|r| r.token == request.token) && both.iter().any(|r| r.token != request.token));
     }
 
     #[test]
@@ -2387,6 +2552,20 @@ mod tests {
         let out = s.decide(&folder, "git push");
         assert!(out.held() && out.reason().contains("line break") && !out.reason().contains("has started"), "{out:?}");
         assert_eq!(s.request(), None);
+        assert!(!requests_dir(&s.session).exists());
+    }
+
+    #[test]
+    fn gate_does_not_leave_a_request_to_be_read_until_it_is_whole() {
+        let s = Scratch::new("whole");
+        assert!(s.decide(&s.repo, "git push").held());
+        // Written under a name starting with a dot and moved to its own name:
+        // none of the first is left, and the second is the token on its
+        // first line.
+        let names: Vec<String> = std::fs::read_dir(requests_dir(&s.session)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(!names[0].starts_with('.'));
+        assert_eq!(Some(&names[0]), pending_requests(&s.session).first().map(|r| &r.token));
     }
 
     #[test]
@@ -2400,7 +2579,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_holds_calls_at_the_same_moment_with_a_whole_request() {
+    fn gate_holds_calls_at_the_same_moment_each_with_a_request_of_its_own() {
         let s = Scratch::new("concurrent");
         let hook = gate_hook(&s.session);
         let children: Vec<_> = (0..20)
@@ -2426,26 +2605,156 @@ mod tests {
             .filter(|o| String::from_utf8_lossy(&o.stdout).contains("has started"))
             .count();
         assert_eq!(started, 20);
-        // One request, whole, and no file left half written.
-        assert_eq!(s.request(), Some((s.repo.clone(), s.sha.clone())));
-        let names: Vec<String> = std::fs::read_dir(gate_dir(&s.session)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(names, ["request"]);
+        // Each told it has started a round has a request of its own, whole,
+        // and no file is left under a dot name.
+        let found = pending_requests(&s.session);
+        assert_eq!(found.len(), 20, "{found:?}");
+        assert_eq!(found.iter().map(|r| &r.token).collect::<std::collections::HashSet<_>>().len(), 20);
+        assert!(found.iter().all(|r| r.worktree == s.repo && r.sha == s.sha), "{found:?}");
+        let names: Vec<String> = std::fs::read_dir(requests_dir(&s.session)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 20, "{names:?}");
+        assert!(names.iter().all(|n| is_request_name(n)), "{names:?}");
+        let gate: Vec<String> = std::fs::read_dir(gate_dir(&s.session)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(gate, ["requests"]);
+    }
+
+    /// A session folder of its own for a test of the requests, removed when
+    /// dropped.
+    struct Session(PathBuf);
+
+    impl Session {
+        fn new(name: &str) -> Session {
+            let dir = std::env::temp_dir().join(format!("gannin-gate-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(requests_dir(&dir)).unwrap();
+            Session(dir)
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(requests_dir(&self.0).join(name), text).unwrap();
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(requests_dir(&self.0)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn request(token: &str, worktree: &str, sha: &str) -> GateRequest {
+        GateRequest { token: token.into(), worktree: worktree.into(), sha: sha.into() }
     }
 
     #[test]
-    fn pending_request_reads_a_token_and_the_older_two_lines() {
-        let dir = std::env::temp_dir().join(format!("gannin-gate-test-request-{}", std::process::id()));
-        std::fs::create_dir_all(gate_dir(&dir)).unwrap();
-        let file = gate_dir(&dir).join("request");
+    fn pending_requests_reads_every_whole_request_in_order() {
+        let s = Session::new("pending");
+        s.write("200-2", "200-2\n/work/b\nbbb\n");
+        s.write("100-1", "100-1\n/work/a\naaa\n");
+        // Still being written, not a request, a name the hook never makes.
+        s.write(".300-3", "300-3\n/work/c\nccc\n");
+        s.write("150-9", "/work/a\n");
+        s.write("bad name", "bad name\n/work/d\nddd\n");
+        assert_eq!(pending_requests(&s.0), vec![request("100-1", "/work/a", "aaa"), request("200-2", "/work/b", "bbb")]);
+    }
+
+    #[test]
+    fn pending_requests_reads_the_older_single_request_too() {
+        let s = Session::new("older");
+        let file = gate_dir(&s.0).join("request");
         std::fs::write(&file, "123-4\n/work/tree\nabc123\n").unwrap();
-        assert_eq!(pending_request(&dir), Some(GateRequest { token: "123-4".into(), worktree: "/work/tree".into(), sha: "abc123".into() }));
+        assert_eq!(pending_requests(&s.0), vec![request("123-4", "/work/tree", "abc123")]);
+        // The two lines a hook from before the token wrote take the file's time.
         std::fs::write(&file, "/work/tree\nabc123\n").unwrap();
-        let old = pending_request(&dir).unwrap();
+        let old = pending_requests(&s.0).pop().unwrap();
         assert_eq!((old.worktree, old.sha), (PathBuf::from("/work/tree"), "abc123".to_string()));
         assert!(!old.token.is_empty());
         std::fs::write(&file, "/work/tree\n").unwrap();
-        assert_eq!(pending_request(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pending_requests(&s.0), vec![]);
+    }
+
+    #[test]
+    fn remove_requests_removes_only_the_answered() {
+        let s = Session::new("remove");
+        s.write("100-1", "100-1\n/work/a\naaa\n");
+        s.write("200-2", "200-2\n/work/b\nbbb\n");
+        s.write(".300-3", "300-3\n/work/c\nccc\n");
+        let old = gate_dir(&s.0).join("request");
+        std::fs::write(&old, "9-9\n/work/d\nddd\n").unwrap();
+        // A token that isn't a file's name removes nothing outside the folder.
+        remove_requests(&s.0, &["100-1".into(), "../request".into(), ".300-3".into()], None);
+        assert_eq!(s.names(), [".300-3", "200-2"]);
+        assert!(old.exists());
+        remove_requests(&s.0, &["9-9".into()], None);
+        assert!(!old.exists());
+        assert_eq!(s.names(), [".300-3", "200-2"]);
+    }
+
+    #[test]
+    fn cleared_commits_reads_each_line() {
+        let s = Session::new("cleared-list");
+        assert!(cleared_commits(&s.0).is_empty());
+        std::fs::write(gate_dir(&s.0).join("clear"), "aaa\r\n\n bbb \n").unwrap();
+        assert_eq!(cleared_commits(&s.0), ["aaa".to_string(), "bbb".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn a_request_queue_takes_each_request_once() {
+        let mut queue = RequestQueue::default();
+        let none = std::collections::HashSet::new();
+        queue.add([request("1", "/a", "aaa"), request("2", "/a", "bbb")]);
+        // Read again while its file is still there: not taken up twice.
+        queue.add([request("1", "/a", "aaa"), request("2", "/a", "bbb"), request("3", "/b", "aaa")]);
+        assert_eq!(queue.next(None, &none), vec![RequestStep::Run(request("1", "/a", "aaa"))]);
+        assert_eq!(queue.next(None, &none), vec![RequestStep::Run(request("2", "/a", "bbb"))]);
+        // The same commit in another repository needs its own round.
+        assert_eq!(queue.next(None, &none), vec![RequestStep::Run(request("3", "/b", "aaa"))]);
+        assert_eq!(queue.next(None, &none), vec![]);
+        queue.add([request("1", "/a", "aaa")]);
+        assert_eq!(queue.next(None, &none), vec![]);
+    }
+
+    #[test]
+    fn a_round_s_message_answers_requests_for_its_own_commit_and_repository() {
+        let mut queue = RequestQueue::default();
+        let none = std::collections::HashSet::new();
+        // Read while the round on /a at aaa ran.
+        queue.add([request("2", "/a", "aaa"), request("3", "/a", "aaa"), request("4", "/a", "bbb"), request("5", "/a", "aaa")]);
+        assert_eq!(
+            queue.next(Some((Path::new("/a"), "aaa")), &none),
+            vec![RequestStep::Answered(request("2", "/a", "aaa")), RequestStep::Answered(request("3", "/a", "aaa")), RequestStep::Run(request("4", "/a", "bbb"))]
+        );
+        // The round on bbb ends: the one after it is for another commit.
+        assert_eq!(queue.next(Some((Path::new("/a"), "bbb")), &none), vec![RequestStep::Run(request("5", "/a", "aaa"))]);
+        // Another repository's request isn't answered by this one's round.
+        queue.add([request("6", "/b", "aaa")]);
+        assert_eq!(queue.next(Some((Path::new("/a"), "aaa")), &none), vec![RequestStep::Run(request("6", "/b", "aaa"))]);
+    }
+
+    #[test]
+    fn a_request_for_a_cleared_commit_is_answered_without_a_round() {
+        let mut queue = RequestQueue::default();
+        let cleared: std::collections::HashSet<String> = ["aaa".to_string()].into_iter().collect();
+        queue.add([request("1", "/a", "aaa"), request("2", "/b", "aaa"), request("3", "/a", "bbb")]);
+        assert_eq!(
+            queue.next(None, &cleared),
+            vec![RequestStep::AlreadyClear(request("1", "/a", "aaa")), RequestStep::AlreadyClear(request("2", "/b", "aaa")), RequestStep::Run(request("3", "/a", "bbb"))]
+        );
+    }
+
+    #[test]
+    fn push_anyway_takes_the_requests_for_its_commit() {
+        let mut queue = RequestQueue::default();
+        let none = std::collections::HashSet::new();
+        queue.add([request("1", "/a", "aaa"), request("2", "/a", "bbb"), request("3", "/b", "aaa")]);
+        assert_eq!(queue.take_commit("aaa"), vec![request("1", "/a", "aaa"), request("3", "/b", "aaa")]);
+        assert_eq!(queue.next(None, &none), vec![RequestStep::Run(request("2", "/a", "bbb"))]);
+        assert_eq!(queue.next(None, &none), vec![]);
     }
 
     #[test]

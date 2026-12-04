@@ -244,12 +244,12 @@ pub struct WorkPanel {
     diffs: std::collections::HashMap<(String, String, bool), Vec<String>>,
     _poll: Option<gpui::Task<()>>,
     /// The workflow the live session runs through, and its local review:
-    /// whether a round is going, the request last taken up, and a message
-    /// waiting for claude's turn to end.
+    /// whether a round is going, the requests read and not yet answered, and
+    /// messages waiting for claude's turn to end, in order.
     flow: Option<crate::workflows::Workflow>,
     round_running: bool,
-    handled_request: Option<String>,
-    pending_message: Option<String>,
+    requests: crate::work_flow::RequestQueue,
+    owed: Vec<String>,
     pane: Pane,
     /// The workflow stage whose detail shows.
     stage: usize,
@@ -351,8 +351,8 @@ impl WorkPanel {
             _poll: None,
             flow: None,
             round_running: false,
-            handled_request: None,
-            pending_message: None,
+            requests: Default::default(),
+            owed: Vec::new(),
             pane: Pane::Issue,
             stage: 0,
             panel_open: true,
@@ -495,32 +495,61 @@ impl WorkPanel {
         panel
     }
 
-    /// The workflow's local review: takes up a held push (a round on its
-    /// worktree and commit), sends a round's findings once claude's turn has
-    /// ended, and redraws the strip.
+    /// The workflow's local review: takes up held pushes (a round on each
+    /// one's worktree and commit, one at a time), sends what the review owes
+    /// claude once its turn has ended, and redraws the strip.
     fn step_workflow(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
         let Some(flow) = self.flow.clone() else { return };
-        if !self.round_running {
-            // Told apart by the request's token, not the file's time: the
-            // copy mirrored from a server is rewritten only when its bytes
-            // change, so a second request for the same commit keeps the
-            // time the first one had.
-            if let Some(request) = crate::work_flow::pending_request(dir) {
-                if self.handled_request.as_deref() != Some(request.token.as_str()) {
-                    self.handled_request = Some(request.token);
-                    self.start_round(dir.to_path_buf(), request.worktree, request.sha, flow.clone(), cx);
-                }
-            }
-        }
-        if self.data.state != WorkState::Working {
-            if let Some(message) = self.pending_message.take() {
-                self.send(message, false, cx);
-            }
+        // Told apart by their tokens: a request read while a round runs
+        // waits its turn, and one already read isn't taken up again while
+        // its file is still on disk.
+        self.requests.add(crate::work_flow::pending_requests(dir));
+        self.next_request(dir, None, &flow, cx);
+        if self.data.state != WorkState::Working && !self.owed.is_empty() {
+            let message = std::mem::take(&mut self.owed).join("\n\n");
+            self.send(message, false, cx);
         }
         self.data.workflow = Some(self.live_strip(&flow, dir));
     }
 
-    fn start_round(&mut self, dir: std::path::PathBuf, worktree: std::path::PathBuf, sha: String, flow: crate::workflows::Workflow, cx: &mut Context<Self>) {
+    /// Answers waiting requests until one needs a round, and starts it.
+    /// `finished` is the repository and commit of the round that just ended,
+    /// whose message answers a request for the same commit of the same
+    /// repository.
+    fn next_request(&mut self, dir: &std::path::Path, finished: Option<(&std::path::Path, &str)>, flow: &crate::workflows::Workflow, cx: &mut Context<Self>) {
+        use crate::work_flow::RequestStep;
+        if self.round_running {
+            return;
+        }
+        let cleared = crate::work_flow::cleared_commits(dir);
+        let mut answered = Vec::new();
+        for step in self.requests.next(finished, &cleared) {
+            match step {
+                RequestStep::Answered(request) => answered.push(request.token),
+                RequestStep::AlreadyClear(request) => {
+                    let short: String = request.sha.chars().take(7).collect();
+                    self.owed.push(format!("Gannin's local review has already cleared {short}: push when you're ready."));
+                    answered.push(request.token);
+                }
+                RequestStep::Run(request) => self.start_round(dir.to_path_buf(), request, flow.clone(), cx),
+            }
+        }
+        self.answer(dir, answered, cx);
+    }
+
+    /// Removes the files of requests that have been answered, off the main
+    /// thread (a server's are removed over ssh).
+    fn answer(&self, dir: &std::path::Path, tokens: Vec<String>, cx: &mut Context<Self>) {
+        if tokens.is_empty() {
+            return;
+        }
+        let server = self.live.as_ref().and_then(|l| l.launch.server.clone());
+        let dir = dir.to_path_buf();
+        cx.background_executor().spawn(async move { crate::work_flow::remove_requests(&dir, &tokens, server.as_ref()) }).detach();
+    }
+
+    fn start_round(&mut self, dir: std::path::PathBuf, request: crate::work_flow::GateRequest, flow: crate::workflows::Workflow, cx: &mut Context<Self>) {
+        let crate::work_flow::GateRequest { token, worktree, sha } = request;
         use crate::work_flow::{read_run, write_run};
         let mut run = read_run(&dir).unwrap_or_default();
         // A new series after the last one cleared; else the next round.
@@ -555,8 +584,16 @@ impl WorkPanel {
                     let server = this.live.as_ref().and_then(|l| l.launch.server.clone());
                     crate::work_flow::clear(&dir, &sha, server.as_ref());
                 }
-                this.pending_message = Some(crate::work_flow::round_message(round, &sha, &results, clear));
+                // The round's message answers its request, and any waiting
+                // for the same commit of the same repository.
+                this.owed.push(crate::work_flow::round_message(round, &sha, &results, clear));
+                this.answer(&dir, vec![token], cx);
                 this.round_running = false;
+                // Read now, not on the next tick: a request written since
+                // the last one, for the commit this round reviewed, is
+                // answered by its message rather than given a round again.
+                this.requests.add(crate::work_flow::pending_requests(&dir));
+                this.next_request(&dir, Some((worktree.as_path(), sha.as_str())), &flow, cx);
                 cx.notify();
             })
             .ok();
@@ -694,7 +731,9 @@ impl WorkPanel {
         WorkflowRun { name: flow.name.clone(), stages }
     }
 
-    /// Push Anyway: lets the held commit through, and tells claude.
+    /// Push Anyway: lets the held commit through, and tells claude. Its
+    /// message answers the requests waiting for that commit, so their files
+    /// go too; a round already running on it still answers its own.
     fn push_anyway(&mut self, cx: &mut Context<Self>) {
         let Some(live) = &self.live else { return };
         let dir = live.launch.dir();
@@ -703,6 +742,8 @@ impl WorkPanel {
         run.local.status = "clear".into();
         run.local.overridden = true;
         crate::work_flow::write_run(&dir, &run);
+        let answered = self.requests.take_commit(&run.local.sha).into_iter().map(|r| r.token).collect();
+        self.answer(&dir, answered, cx);
         let short: String = run.local.sha.chars().take(7).collect();
         self.send(format!("Gannin's local review was overridden for {short}: push it now. Its findings still stand, so deal with them in a later commit."), false, cx);
         cx.notify();

@@ -962,10 +962,13 @@ def main():
                 if m:
                     sub = m.group(1)
                     cwd = sub if os.path.isabs(sub) else os.path.join(cwd, sub)
+                sha = ""
                 try:
-                    sha = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                    # The repository's top level, then its commit.
+                    top, sha = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--show-toplevel", "HEAD"], stderr=subprocess.DEVNULL, text=True).split("\n")[:2]
+                    cwd = top or cwd
                 except Exception:
-                    sha = ""
+                    pass
                 gate_dir = os.path.join(SESSION_DIR, "gate")
                 os.makedirs(gate_dir, exist_ok=True)
                 clear_file = os.path.join(gate_dir, "clear")
@@ -974,13 +977,22 @@ def main():
                     with open(clear_file, encoding="utf-8") as f:
                         cleared = {{l.strip() for l in f if l.strip()}}
                 if not (sha and sha in cleared):
-                    req_tmp = os.path.join(gate_dir, "request.tmp")
-                    req_file = os.path.join(gate_dir, "request")
-                    # A token, the worktree and the commit, as
-                    # work_flow::pending_request reads them.
+                    # A file of its own in gate/requests, named by its token,
+                    # as the shell hook (work_flow::GATE_SCRIPT) writes one:
+                    # calls held at the same moment can't replace each
+                    # other's. Written under a dot name, which
+                    # work_flow::pending_requests skips, and moved into place.
+                    req_dir = os.path.join(gate_dir, "requests")
+                    os.makedirs(req_dir, exist_ok=True)
+                    base = f"{{int(time.time())}}-{{os.getpid()}}"
+                    token, n = base, 0
+                    while os.path.exists(os.path.join(req_dir, token)):
+                        n += 1
+                        token = f"{{base}}-{{n}}"
+                    req_tmp = os.path.join(req_dir, "." + token)
                     with open(req_tmp, "w", encoding="utf-8") as f:
-                        f.write(f"{{int(time.time())}}-{{os.getpid()}}\n{{cwd}}\n{{sha}}\n")
-                    os.replace(req_tmp, req_file)
+                        f.write(f"{{token}}\n{{cwd}}\n{{sha}}\n")
+                    os.replace(req_tmp, os.path.join(req_dir, token))
                     short = sha[:7] if sha else "HEAD"
                     reason = f"Gannin checks each commit on this Mac before it is pushed or a pull request opened, and has started on {{short}}. Its findings will be sent to you here: wait for them without pushing, deal with them, then push again."
                     print(json.dumps({{"decision": "deny", "reason": reason}}))
@@ -1384,6 +1396,60 @@ mod tests {
         run("Stop", serde_json::json!({ "transcriptPath": transcript }));
         assert_eq!(std::fs::read_to_string(dir.join("pr")).unwrap(), "https://github.com/o/r/pull/12\n");
         assert!(!dir.join("pr-pending").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_hook_holds_each_push_with_a_request_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("gannin-agy-gate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let top = git(&["rev-parse", "--show-toplevel"]);
+        let script_path = dir.join("agy-hook.py");
+        std::fs::write(&script_path, agy_hook_script(&dir, None, false, true, None, None)).unwrap();
+        let push = || -> serde_json::Value {
+            use std::io::Write;
+            let payload = serde_json::json!({ "cwd": repo.join("sub"), "toolCall": { "name": "run_command", "args": { "CommandLine": "git push" } } });
+            let mut child = std::process::Command::new("python3").arg(&script_path).arg("PreToolUse").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            child.stdin.as_mut().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let requests = dir.join("gate").join("requests");
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&requests).map(|e| e.map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+            names.sort();
+            names
+        };
+
+        // Two pushes held one after the other each leave a whole request,
+        // for the repository's top level, and neither replaces the other.
+        assert_eq!(push()["decision"].as_str(), Some("deny"));
+        assert_eq!(push()["decision"].as_str(), Some("deny"));
+        let held = names();
+        assert_eq!(held.len(), 2, "{held:?}");
+        for name in &held {
+            assert!(crate::work_flow::is_request_name(name), "{name}");
+            assert_eq!(std::fs::read_to_string(requests.join(name)).unwrap(), format!("{name}\n{top}\n{sha}\n"));
+        }
+        let read = crate::work_flow::pending_requests(&dir);
+        assert_eq!(read.iter().map(|r| r.token.clone()).collect::<Vec<_>>(), held);
+
+        // A cleared commit goes through and asks for nothing.
+        std::fs::write(dir.join("gate").join("clear"), format!("{sha}\n")).unwrap();
+        assert_eq!(push()["decision"].as_str(), Some("allow"));
+        assert_eq!(names(), held);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
