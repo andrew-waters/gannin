@@ -20,6 +20,11 @@ that any workflow can set up.
      command) is held and the session told how to push so it can. If the hook can't do its job (no
      git, no awk, a call too large to read, or, on Claude Code 2.1.295 and later, a timeout), the
      push is blocked. Push Anyway overrides it, from the session's panel.
+   - Every held push is answered once. Rounds run one at a time, and a push held while one runs
+     waits its turn. When a round ends, its findings answer the pushes that waited for the same commit
+     of the same repository. Any other push gets a round of its own. A push for a commit already
+     cleared is told so. Push Anyway answers the pushes waiting for its commit. A push not yet answered
+     when the app quits or crashes gets its round when the session is next open.
    - What holds the gate: blockers and majors must be fixed or answered; minors and nits go to the
      session once, as suggestions, without another round. The rounds have a cap (and time and cost caps).
 4. **On the PR.** Steps on the pull request once it's open: reviewers (as Gannin's steps after the session

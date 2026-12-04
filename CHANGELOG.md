@@ -17,6 +17,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Gannin GPUI's local review round reviews the repository's whole checkout, not the subdirectory the push ran in. A push of a branch that isn't checked out, or one after a commit in the same command, is held until that commit is clear, where it used to go ahead when the checked-out commit was
 - When Gannin GPUI's local review gate can't check a push (git or awk missing, or a command too large to read), it blocks the push and says why. On Claude Code 2.1.295 and later, a gate that fails or runs past 60 seconds blocks the push too. When it can't write its request, it says the review couldn't start, where it used to say it had started
 - Gannin GPUI's local review gate works for a session on a server whose home folder isn't at the same path as this Mac's, where the hook looked for the session's folder at this Mac's path. A new round now starts when such a session pushes the same commit again after its last round
+- Gannin GPUI's local review answers every push it holds. A push held while a round runs, or at the same moment as another, used to replace the other's request, so the earlier push got no round. Now each push waits its turn and gets its own round, or the findings of a round on the same commit
 
 ## [0.0.7] - 2026-12-02
 
