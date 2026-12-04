@@ -4,8 +4,21 @@ struct Avatar: View {
     let url: URL?
     var size: CGFloat = 22
 
+    /// GitHub's avatar host serves 460px images unless asked for less with
+    /// `s=`; at 18–44pt each would be downloaded, decoded and held at full
+    /// size. Asks for twice the displayed size, for Retina. Other URLs are
+    /// returned as given.
+    nonisolated static func sized(_ url: URL?, points: CGFloat) -> URL? {
+        guard let url, url.host()?.hasPrefix("avatars.") == true, url.host()?.hasSuffix(".githubusercontent.com") == true,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        var query = (components.queryItems ?? []).filter { $0.name != "s" }
+        query.append(URLQueryItem(name: "s", value: String(max(1, Int((points * 2).rounded(.up))))))
+        components.queryItems = query
+        return components.url ?? url
+    }
+
     var body: some View {
-        AsyncImage(url: url) { image in
+        AsyncImage(url: Self.sized(url, points: size)) { image in
             image.resizable().scaledToFill()
         } placeholder: {
             Image(systemName: "person.crop.circle.fill")
