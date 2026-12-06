@@ -645,7 +645,7 @@ struct HarnessDetailsEditor: View {
     }
 
     var body: some View {
-        let members = (orgs.snapshot(for: org)?.members ?? [])
+        let members = orgs.members(for: org)
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         // What it has now stays a choice even when it's not one of these.
         let statuses = HarnessDocumentDraft.statuses(document.kind)

@@ -94,7 +94,7 @@ struct IssueTimelineSection: View {
     /// The org member, for their name and avatar, else just the login.
     private func person(_ login: String?) -> Person {
         guard let login else { return Person(login: "", name: "Someone", avatarUrl: nil) }
-        if let member = orgs.snapshot(for: reference.org)?.members.first(where: { $0.login == login }) { return member }
+        if let member = orgs.members(for: reference.org).first(where: { $0.login == login }) { return member }
         return Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
     }
 

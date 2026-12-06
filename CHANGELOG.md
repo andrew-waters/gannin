@@ -34,6 +34,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - The work log no longer keeps its own copy of each issue's title, repo and author: it shares the one the rest of the app holds, and takes issue changes from the change feed. Existing work log caches carry over without refetching
 
 ### Fixed
+- Submitting a review or changing a PR's reviewers no longer makes the app lag: the edit changes only that PR, and only the views showing it, and the org it belongs to, update
 - A PR review's later rounds now keep the earlier rounds' findings in the review the session ends on, where they were told not to repeat them and so left them out of the final JSON
 - A session can be finished once every pull request is merged or closed, where a closed one used to keep Finish and Clean Up from being offered
 - The hook that records a session's pull request now reads the tool call as JSON where `jq` is available, so it no longer depends on the order of Claude Code's fields or on how a tool's result is escaped

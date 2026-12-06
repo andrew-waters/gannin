@@ -39,7 +39,7 @@ struct ActionsView: View {
                     let metrics = ActionsMetrics(history: history, window: window, config: config)
                     let ci = PullRequestCIMetrics(
                         history: history, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                        open: orgs.snapshot(for: org)?.openPullRequests ?? [], window: window, config: config
+                        open: orgs.openPullRequests(for: org), window: window, config: config
                     )
                     content(metrics, ci: ci)
                 } else {

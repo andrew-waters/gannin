@@ -333,7 +333,7 @@ struct HarnessView: View {
 
     private func title(_ value: String, field: String) -> String {
         switch field {
-        case "owner": orgs.snapshot(for: org)?.members.first { $0.login.lowercased() == value }?.displayName ?? value
+        case "owner": orgs.members(for: org).first { $0.login.lowercased() == value }?.displayName ?? value
         case "touches": value.split(separator: "/").last.map(String.init) ?? value
         case "domains": Self.prettify(value)
         default:
@@ -504,7 +504,7 @@ struct HarnessView: View {
         columns.append(StatsColumn(id: "owner", title: "Owner", help: "Who's driving it", width: 130,
                                    sortKey: { .text(($0.owner ?? "").lowercased()) },
                                    cell: { document in
-                                       AnyView(Text(document.owner.map { login in orgs.snapshot(for: org)?.members.first { $0.login == login }?.displayName ?? login } ?? "")
+                                       AnyView(Text(document.owner.map { login in orgs.members(for: org).first { $0.login == login }?.displayName ?? login } ?? "")
                                            .lineLimit(1))
                                    }))
         columns.append(StatsColumn(id: "date", title: "Date", help: "From its file name", width: 100,
@@ -803,7 +803,7 @@ struct HarnessDocumentPage: View {
                 }
             }
             if let owner = document.owner {
-                let person = orgs.snapshot(for: org)?.members.first { $0.login == owner }
+                let person = orgs.members(for: org).first { $0.login == owner }
                     ?? Person(login: owner, name: nil, avatarUrl: URL(string: "https://github.com/\(owner).png?size=64"))
                 LabeledContent("Owner") {
                     HStack(spacing: 6) {

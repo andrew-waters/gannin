@@ -569,7 +569,7 @@ struct FieldViewPage: View {
     /// People by name; everything else as it is.
     private func title(_ value: FieldValue, key: FieldKey) -> String {
         guard key == .assignee, let login = value.name else { return value.title }
-        return orgs.snapshot(for: org)?.members.first { $0.login == login }?.displayName ?? login
+        return orgs.members(for: org).first { $0.login == login }?.displayName ?? login
     }
 
     private func filterBinding(_ key: FieldKey, value: String?, view: FieldView) -> Binding<Bool> {

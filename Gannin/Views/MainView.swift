@@ -616,7 +616,7 @@ struct MainView: View {
             config: config,
             hour: WindowModel.Inputs.hour(),
             historyRevision: metricsStore.revision,
-            snapshotRevision: orgs.revision
+            snapshotRevision: selectedOrg.map(orgs.revision(for:)) ?? 0
         )
         return windowModel.built(for: inputs) {
             let workload = buildWorkload(config: config)
@@ -653,13 +653,12 @@ struct MainView: View {
 
     private func buildMetrics(config: OrgConfig, workload: Workload?) -> OrgMetrics? {
         guard let selectedOrg, let history = metricsStore.history(for: selectedOrg) else { return nil }
-        let snapshot = orgs.snapshot(for: selectedOrg)
-        let team = teamID.flatMap { id in snapshot?.teams.first { $0.id == id } }
+        let team = teamID.flatMap { id in orgs.teams(for: selectedOrg).first { $0.id == id } }
         return OrgMetrics(
             history: history,
             window: MetricsWindow(code: windowDays),
             team: team,
-            members: snapshot?.members ?? [],
+            members: orgs.members(for: selectedOrg),
             hidden: showHidden ? [] : hidden.keys,
             config: config,
             openPullRequests: workload?.openPullRequests ?? []
@@ -1213,7 +1212,7 @@ private struct PageStack: View {
         actionsStore.history(for: org).map {
             PullRequestCIMetrics(
                 history: $0, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                open: orgs.snapshot(for: org)?.openPullRequests ?? [], window: MetricsWindow(code: windowDays), config: configs.config(for: org)
+                open: orgs.openPullRequests(for: org), window: MetricsWindow(code: windowDays), config: configs.config(for: org)
             )
         }
     }

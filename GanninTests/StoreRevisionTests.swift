@@ -45,24 +45,24 @@ struct StoreRevisionTests {
         cache.save(snapshot())
         let store = OrgStore(auth: AuthStore(), activity: SyncActivity(), database: UserDatabase(), cache: cache)
 
-        var revision = store.revision
+        var revision = store.revision(for: "acme")
         store.loadCached("acme")
         #expect(store.snapshot(for: "acme") != nil)
-        #expect(store.revision != revision, "loading a snapshot")
+        #expect(store.revision(for: "acme") != revision, "loading a snapshot")
 
-        revision = store.revision
+        revision = store.revision(for: "acme")
         store.updatePullRequest("a", org: "acme") { $0.requestedReviewers = [person("lee")] }
         #expect(store.snapshot(for: "acme")?.openPullRequests.first?.requestedReviewers.map(\.login) == ["lee"])
-        #expect(store.revision != revision, "editing a PR in place")
+        #expect(store.revision(for: "acme") != revision, "editing a PR in place")
 
-        revision = store.revision
+        revision = store.revision(for: "acme")
         store.recordAssignees("i", org: "acme", assignees: [person("kim")])
         #expect(store.snapshot(for: "acme")?.issues.first?.assignees.map(\.login) == ["kim"])
-        #expect(store.revision != revision, "editing an issue's assignees in place")
+        #expect(store.revision(for: "acme") != revision, "editing an issue's assignees in place")
 
-        revision = store.revision
+        revision = store.revision(for: "acme")
         store.clearSnapshots()
-        #expect(store.revision != revision, "clearing the snapshots")
+        #expect(store.revision(for: "acme") != revision, "clearing the snapshots")
     }
 
     @Test func theMetricsStoresRevisionMovesWheneverItsHistoriesChange() throws {
