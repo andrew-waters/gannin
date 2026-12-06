@@ -78,7 +78,10 @@ struct OrgMetricsTests {
     @Test func countsMergedPullRequestsWithoutExcludedAuthorsOrHiddenOnes() {
         let metrics = metrics()
         #expect(Set(metrics.merged.map(\.id)) == ["p1", "p2", "p3", "p4", "p5", "p8"])
-        #expect(metrics.merged.map(\.id) == ["p5", "p3", "p4", "p2", "p1", "p8"], "newest first")
+        // p3 and p4 merged at the same moment, so only the times are ordered.
+        #expect(metrics.merged.map(\.mergedAt) == metrics.merged.map(\.mergedAt).sorted(by: >), "newest first")
+        #expect(metrics.merged.first?.id == "p5")
+        #expect(metrics.merged.last?.id == "p8")
         #expect(metrics.pullRequest(id: "p6") == nil, "excluded author")
         #expect(metrics.pullRequest(id: "p7") == nil, "hidden")
         #expect(metrics.pullRequest(id: "p9") == nil, "before the window's whole weeks")
@@ -110,6 +113,42 @@ struct OrgMetricsTests {
         #expect(metrics.mergedWithoutReview.map(\.id) == ["p5"], "p3 is in a repo that needs no review")
         #expect(metrics.mergedNeedingReview == 5)
         #expect(metrics.unreviewedShare == 0.2)
+        #expect(metrics.mergedWithoutReviewCount == metrics.mergedWithoutReview.count)
+    }
+
+    /// An excluded login can be in a PR's reviews only, its review requests
+    /// only, or neither; each must give the same result as filtering both.
+    @Test func excludedLoginsInReviewsOnlyRequestsOnlyOrNeither() {
+        let prs = [
+            pr("p10", author: "ann", created: 48, merged: 24, reviews: [("xan", "COMMENTED", 40)]),
+            pr("p11", author: "bob", created: 48, merged: 24,
+               reviews: [("rae", "APPROVED", 30)], requests: [("xan", 46, nil)]),
+            pr("p12", author: "ann", created: 48, merged: 24,
+               reviews: [("rae", "APPROVED", 30)], requests: [("rae", 46, nil)]),
+        ]
+        let history = MetricsHistory(
+            formatVersion: MetricsHistory.currentFormat, orgLogin: "acme", coveredFrom: ago(24 * 60), syncedAt: now,
+            pullRequests: Dictionary(uniqueKeysWithValues: prs.map { ($0.id, $0) }), openedPerWeek: [:]
+        )
+        let metrics = metrics(hidden: [], history: history)
+
+        #expect(metrics.pullRequest(id: "p10")?.reviews.isEmpty == true)
+        #expect(metrics.pullRequest(id: "p10")?.firstReviewAt == nil)
+        #expect(metrics.pullRequest(id: "p11")?.reviewRequests.isEmpty == true)
+        #expect(metrics.pullRequest(id: "p11")?.reviews.map(\.login) == ["rae"])
+        #expect(metrics.pullRequest(id: "p12")?.reviews.map(\.login) == ["rae"])
+        #expect(metrics.pullRequest(id: "p12")?.reviewRequests.map(\.login) == ["rae"])
+
+        #expect(metrics.mergedWithoutReview.map(\.id) == ["p10"])
+        #expect(metrics.mergedWithoutReviewCount == 1)
+        #expect(metrics.mergedNeedingReview == 3)
+        #expect(metrics.reviewOutcomes.map { "\($0.pr.id)-\($0.login)" } == ["p12-rae"])
+        let rae = metrics.reviewers.first { $0.person.login == "rae" }
+        #expect(rae?.requested == 1)
+        #expect(rae?.unrequested == 1, "p11's review wasn't requested once the excluded request is gone")
+
+        #expect(history.pullRequests["p10"]?.reviews.count == 1, "the history keeps what was excluded")
+        #expect(history.pullRequests["p11"]?.reviewRequests.count == 1)
     }
 
     @Test func listsReviewRequestOutcomes() {

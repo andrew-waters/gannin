@@ -140,6 +140,11 @@ nonisolated struct PullRequestSizes: Hashable {
 /// What a row listing a merged PR shows of it, without its reviews and
 /// review requests. A review request outcome holds this rather than the
 /// whole `MetricPullRequest`, so each outcome doesn't carry a PR's lists.
+///
+/// Every field is read by `MetricPullRequestRow` (title, repo and number,
+/// author, merge date, lines and files changed, and the ID and URL for its
+/// hide and open actions) except `reviewableAt`, which an outcome needs for
+/// `waitingFrom`.
 struct MetricPullRequestSummary: Identifiable, Hashable {
     let id: String
     let number: Int
