@@ -32,25 +32,27 @@ struct WindowModelTests {
         #expect(memo.builds == 1)
     }
 
-    @Test(arguments: [
-        ("org", { (i: inout WindowModel.Inputs) in i.org = "other" }),
-        ("team", { $0.teamID = "T1" }),
-        ("window", { $0.windowDays = 90 }),
-        ("showHidden", { $0.showHidden = true }),
-        ("excludeDrafts", { $0.excludeDrafts = true }),
-        ("hidden keys", { $0.hiddenKeys = ["PR_1"] }),
-        ("config", { $0.config.excludedAuthors = ["bot"] }),
-        ("hour", { $0.hour = 101 }),
-        ("history revision", { $0.historyRevision = 2 }),
-        ("snapshot revision", { $0.snapshotRevision = 2 }),
-    ] as [(String, @Sendable (inout WindowModel.Inputs) -> Void)])
-    func eachInputChangeRebuilds(change: (name: String, apply: @Sendable (inout WindowModel.Inputs) -> Void)) {
-        let memo = Memo<WindowModel.Inputs, Int>()
-        #expect(rebuilt(memo, inputs()))
-        var changed = inputs()
-        change.apply(&changed)
-        #expect(rebuilt(memo, changed), "\(change.name) should rebuild")
-        #expect(!rebuilt(memo, changed), "\(change.name) should then be stored")
+    @Test func eachInputChangeRebuilds() {
+        let changes: [(name: String, apply: (inout WindowModel.Inputs) -> Void)] = [
+            ("org", { $0.org = "other" }),
+            ("team", { $0.teamID = "T1" }),
+            ("window", { $0.windowDays = 90 }),
+            ("showHidden", { $0.showHidden = true }),
+            ("excludeDrafts", { $0.excludeDrafts = true }),
+            ("hidden keys", { $0.hiddenKeys = ["PR_1"] }),
+            ("config", { $0.config.excludedAuthors = ["bot"] }),
+            ("hour", { $0.hour = 101 }),
+            ("history revision", { $0.historyRevision = 2 }),
+            ("snapshot revision", { $0.snapshotRevision = 2 }),
+        ]
+        for change in changes {
+            let memo = Memo<WindowModel.Inputs, Int>()
+            #expect(rebuilt(memo, inputs()))
+            var changed = inputs()
+            change.apply(&changed)
+            #expect(rebuilt(memo, changed), "\(change.name) should rebuild")
+            #expect(!rebuilt(memo, changed), "\(change.name) should then be stored")
+        }
     }
 
     @Test func aNewKeyReplacesTheOldValue() {
