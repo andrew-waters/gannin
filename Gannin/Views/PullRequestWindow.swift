@@ -41,7 +41,7 @@ struct PullRequestWindow: View {
     var isEmbedded = false
 
     var body: some View {
-        let open = orgs.snapshot(for: reference.org)?.openPullRequests.first { $0.id == reference.id }
+        let open = orgs.pullRequest(id: reference.id, org: reference.org)
         let logged = workLog.history(for: reference.org)?.pullRequests[reference.id]
         List {
             Section {

@@ -11,12 +11,11 @@ final class OrgStore {
 
     private(set) var orgs: [Organisation] = []
     private(set) var starred: Set<String>
-    private(set) var snapshots: [String: OrgSnapshot] = [:] {
-        didSet { revision &+= 1 }
-    }
-    /// Bumped on every change to `snapshots`, including in-place edits, so a
-    /// value derived from them can tell it is stale without comparing them.
-    private(set) var revision = 0
+    /// The orgs that have a snapshot. The only observed property of the
+    /// snapshots: it changes when an org is added or dropped, not when its
+    /// snapshot does (that is the org's `OrgBox`).
+    private(set) var loaded: Set<String> = []
+    @ObservationIgnored private var boxes: [String: OrgBox] = [:]
     private(set) var refreshing: Set<String> = []
     private(set) var errors: [String: String] = [:]
     private(set) var isLoadingOrgs = false
@@ -78,7 +77,7 @@ final class OrgStore {
     /// Drops the cached snapshots but keeps the org list; each org is
     /// fetched again when next shown or refreshed.
     func clearSnapshots() {
-        snapshots = [:]
+        dropSnapshots()
         errors = [:]
         cache.clear()
     }
@@ -111,12 +110,73 @@ final class OrgStore {
         }
     }
 
-    func snapshot(for login: String) -> OrgSnapshot? { snapshots[login] }
+    // MARK: Reading snapshots
+    //
+    // Each read depends on `loaded` (so it updates when the org's snapshot
+    // first arrives or is dropped) and on the part of the org's box it
+    // reads. Prefer the narrow reads: `snapshot(for:)` reads every open PR
+    // and issue, so its reader updates on every edit to one.
+
+    private func box(_ login: String) -> OrgBox? {
+        _ = loaded
+        return boxes[login]
+    }
+
+    /// The whole snapshot, for a reader of all of it.
+    func snapshot(for login: String) -> OrgSnapshot? { box(login)?.snapshot }
+
+    /// Whether the org has a snapshot in memory.
+    func hasSnapshot(for login: String) -> Bool { box(login) != nil }
+
+    func members(for login: String) -> [Person] { box(login)?.base.members ?? [] }
+
+    func teams(for login: String) -> [Team] { box(login)?.base.teams ?? [] }
+
+    /// When the org's last refresh started.
+    func fetchedAt(for login: String) -> Date? { box(login)?.base.fetchedAt }
+
+    /// The org's open PRs: depends on each of them.
+    func openPullRequests(for login: String) -> [PullRequest] { box(login)?.snapshot.openPullRequests ?? [] }
+
+    /// One open PR: depends on that PR and on the org's snapshot being
+    /// replaced, not on edits to any other PR.
+    func pullRequest(id: String, org login: String) -> PullRequest? { box(login)?.pullRequest(id: id) }
+
+    /// An open or recently merged PR in whichever org has it, with that org.
+    func pullRequest(id: String) -> (org: String, pullRequest: PullRequest)? {
+        _ = loaded
+        for (login, box) in boxes {
+            if let pr = box.pullRequest(id: id) ?? box.base.mergedPullRequests.first(where: { $0.id == id }) {
+                return (login, pr)
+            }
+        }
+        return nil
+    }
+
+    /// The org's changes counted since the box was made: moves on every
+    /// change to the org's snapshot, in place or wholesale, so a value
+    /// derived from it can tell it is stale without comparing them. 0 when
+    /// the org has no snapshot.
+    func revision(for login: String) -> Int { box(login)?.revision ?? 0 }
+
+    private func setSnapshot(_ snapshot: OrgSnapshot, for login: String) {
+        if let box = boxes[login] {
+            box.replace(with: snapshot)
+        } else {
+            boxes[login] = OrgBox(snapshot)
+            loaded.insert(login)
+        }
+    }
+
+    private func dropSnapshots() {
+        boxes = [:]
+        loaded = []
+    }
 
     /// Pulls the snapshot saved by a previous launch into memory.
     func loadCached(_ login: String) {
-        guard snapshots[login] == nil, let snapshot = cache.load(login) else { return }
-        snapshots[login] = snapshot
+        guard boxes[login] == nil, let snapshot = cache.load(login) else { return }
+        setSnapshot(snapshot, for: login)
     }
 
     enum RefreshMode {
@@ -139,7 +199,7 @@ final class OrgStore {
         refreshing.insert(login)
         defer { refreshing.remove(login) }
 
-        let previous = snapshots[login]
+        let previous = boxes[login]?.snapshot
         var plan = GitHubAPI.SnapshotPlan()
         if let previous, mode != .full {
             plan.people = mode == .manual || SyncSettings.isDue(.members, since: previous.peopleFetchedAt)
@@ -163,7 +223,7 @@ final class OrgStore {
                 run: run,
                 outsideRepos: outsideRepos(login)
             )
-            snapshots[login] = snapshot
+            setSnapshot(snapshot, for: login)
             errors[login] = nil
             cache.save(snapshot)
             run.finish()
@@ -179,21 +239,15 @@ final class OrgStore {
     /// shows before the next refresh, and in the shared PR store, which saves
     /// once a burst of changes ends (a review request, then another).
     func updatePullRequest(_ id: String, org login: String, _ change: (inout PullRequest) -> Void) {
-        guard var snapshot = snapshots[login],
-              let index = snapshot.openPullRequests.firstIndex(where: { $0.id == id }) else { return }
-        change(&snapshot.openPullRequests[index])
-        snapshots[login] = snapshot
-        cache.update(snapshot.openPullRequests[index], org: login)
+        guard let updated = boxes[login]?.updatePullRequest(id, change) else { return }
+        cache.update(updated, org: login)
     }
 
     /// Changes an open issue's assignees in the snapshot after a write to
     /// GitHub, so the workload shows them before the next refresh. Only in
     /// memory: the issue's stored assignees are written through `IssueStore`.
     func recordAssignees(_ id: String, org login: String, assignees: [Person]) {
-        guard var snapshot = snapshots[login],
-              let index = snapshot.issues.firstIndex(where: { $0.id == id }) else { return }
-        snapshot.issues[index].assignees = assignees
-        snapshots[login] = snapshot
+        boxes[login]?.recordAssignees(id, assignees: assignees)
     }
 
     /// Shows the cached snapshot straight away, then refreshes when there is
@@ -203,14 +257,14 @@ final class OrgStore {
     func refreshIfStale(_ login: String) async {
         await cache.prepare(login)
         loadCached(login)
-        if let snapshot = snapshots[login] {
-            if !auth.shouldFetch(.workload, since: snapshot.fetchedAt) { return }
+        if let fetchedAt = boxes[login]?.base.fetchedAt {
+            if !auth.shouldFetch(.workload, since: fetchedAt) { return }
         }
         await refresh(login, mode: .automatic)
     }
 
     func clear() {
-        snapshots = [:]
+        dropSnapshots()
         orgs = []
         errors = [:]
         activity.clear()

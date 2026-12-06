@@ -553,13 +553,13 @@ struct DigestSheet: View {
 
     private func build() -> String {
         guard let history = metricsStore.history(for: org) else { return "No metrics yet." }
-        let snapshot = orgs.snapshot(for: org)
+        let members = orgs.members(for: org)
         let config = configs.config(for: org)
-        let metrics = OrgMetrics(history: history, window: MetricsWindow(code: 7), team: team, members: snapshot?.members ?? [], hidden: hidden.keys, config: config)
+        let metrics = OrgMetrics(history: history, window: MetricsWindow(code: 7), team: team, members: members, hidden: hidden.keys, config: config)
         let actions = actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: 7), config: config) }
         return WeeklyDigest.markdown(
             org: orgs.org(login: org)?.displayName ?? org, metrics: metrics, issues: issueStore.history(for: org), config: config,
-            actions: actions, people: peopleDates.all(in: org), members: snapshot?.members ?? [],
+            actions: actions, people: peopleDates.all(in: org), members: members,
             goals: config.goals?.targets(for: team).results(for: metrics) ?? []
         )
     }

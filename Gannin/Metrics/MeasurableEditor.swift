@@ -29,9 +29,8 @@ struct MeasurableEditor: View {
     }
 
     var body: some View {
-        let snapshot = orgs.snapshot(for: org)
-        let teams = (snapshot?.teams ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        let members = (snapshot?.members ?? []).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        let teams = orgs.teams(for: org).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let members = orgs.members(for: org).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         let taken = taken
         Form {
             Section {

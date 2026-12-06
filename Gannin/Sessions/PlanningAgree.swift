@@ -103,7 +103,7 @@ struct PlanningAgreeSheet: View {
     }
 
     private var members: [Person] {
-        let all = (orgs.snapshot(for: org)?.members ?? []).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        let all = (orgs.members(for: org)).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return all }
         return all.filter { $0.login.localizedCaseInsensitiveContains(query) || ($0.name ?? "").localizedCaseInsensitiveContains(query) || present.contains($0.login) }

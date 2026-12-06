@@ -248,7 +248,7 @@ struct RecapView: View {
     var body: some View {
         let config = configs.config(for: org)
         let period = config.recapCadence.period(containing: .now, offset: offset)
-        let members = orgs.snapshot(for: org)?.members ?? []
+        let members = orgs.members(for: org)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 Section {
