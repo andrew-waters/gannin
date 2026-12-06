@@ -137,9 +137,51 @@ nonisolated struct PullRequestSizes: Hashable {
     }
 }
 
+/// What a row listing a merged PR shows of it, without its reviews and
+/// review requests. A review request outcome holds this rather than the
+/// whole `MetricPullRequest`, so each outcome doesn't carry a PR's lists.
+///
+/// Every field is read by `MetricPullRequestRow` (title, repo and number,
+/// author, merge date, lines and files changed, and the ID and URL for its
+/// hide and open actions) except `reviewableAt`, which an outcome needs for
+/// `waitingFrom`.
+struct MetricPullRequestSummary: Identifiable, Hashable {
+    let id: String
+    let number: Int
+    let title: String
+    let url: URL
+    let repo: String
+    let author: Person?
+    let mergedAt: Date
+    let reviewableAt: Date
+    let additions: Int
+    let deletions: Int
+    let changedFiles: Int?
+
+    init(_ pr: MetricPullRequest) {
+        id = pr.id
+        number = pr.number
+        title = pr.title
+        url = pr.url
+        repo = pr.repo
+        author = pr.author
+        mergedAt = pr.mergedAt
+        reviewableAt = pr.reviewableAt
+        additions = pr.additions
+        deletions = pr.deletions
+        changedFiles = pr.changedFiles
+    }
+}
+
+extension MetricPullRequest {
+    var summary: MetricPullRequestSummary { MetricPullRequestSummary(self) }
+}
+
 /// One review request on a merged PR and how (or whether) it was answered.
 struct ReviewRequestOutcome: Identifiable, Hashable {
-    let pr: MetricPullRequest
+    /// Not looked up in `OrgMetrics.pullRequest(id:)`: with a team selected,
+    /// the PR's author can be outside it while the reviewer is in it.
+    let pr: MetricPullRequestSummary
     let login: String
     let requestedAt: Date
     /// Their first review after the request, if any before merge.
@@ -250,7 +292,7 @@ struct SizeStat: Hashable {
     /// PRs whose files changed are known, in each of `fileBucketLabels`.
     let fileBuckets: [Int]
 
-    init(_ prs: [MetricPullRequest]) {
+    init(_ prs: some Collection<MetricPullRequest>) {
         let sizes = prs.map(\.size).sorted()
         median = sizes.isEmpty ? nil : sizes[sizes.count / 2]
         p75 = sizes.isEmpty ? nil : sizes[min(sizes.count - 1, sizes.count * 3 / 4)]
@@ -308,21 +350,32 @@ struct OrgMetrics {
     let repoRisks: [RepoRisk]
     let answeredShare: Double?
     let syncedAt: Date
-    let merged: [MetricPullRequest]
+    /// PRs merged in the window, newest first: the front of `coverage`, so
+    /// it shares that array's storage.
+    var merged: ArraySlice<MetricPullRequest> { coverage[..<mergedCount] }
+    private let mergedCount: Int
     /// PRs opened across the org; search can't scope this to a team.
     let opened: Int
     let cycleTime: DurationStat
     let timeToFirstReview: DurationStat
     let stages: [CycleStage: StageSummary]
-    let mergedWithoutReview: [MetricPullRequest]
+    /// Positions in `coverage` of the merged PRs with no review, in repos
+    /// that need one.
+    private let mergedWithoutReviewIndices: [Int]
     /// Merged PRs in repos that need a review: what the unreviewed are a
     /// share of.
     let mergedNeedingReview: Int
 
+    /// The PRs merged in the window with no review, in repos that need one,
+    /// newest first. Rebuilt on each read from `coverage`, so prefer
+    /// `mergedWithoutReviewCount` when only the number is wanted.
+    var mergedWithoutReview: [MetricPullRequest] { mergedWithoutReviewIndices.map { coverage[$0] } }
+    var mergedWithoutReviewCount: Int { mergedWithoutReviewIndices.count }
+
     /// Unreviewed, of the PRs merged in repos that need a review; nil with
     /// none.
     var unreviewedShare: Double? {
-        mergedNeedingReview == 0 ? nil : Double(mergedWithoutReview.count) / Double(mergedNeedingReview)
+        mergedNeedingReview == 0 ? nil : Double(mergedWithoutReviewCount) / Double(mergedNeedingReview)
     }
 
     static func unreviewedShare(_ prs: [MetricPullRequest], config: OrgConfig) -> Double? {
@@ -338,9 +391,12 @@ struct OrgMetrics {
     let pendingReviews: [PendingReview]
     let isTeamScoped: Bool
 
-    /// Team-scoped merged PRs across the whole stored range (whole weeks).
+    /// Team-scoped merged PRs across the whole stored range (whole weeks),
+    /// newest first. The one list of PRs this holds: `merged`,
+    /// `mergedWithoutReview` and `pullRequest(id:)` all read from it.
     let coverage: [MetricPullRequest]
-    private let byID: [String: MetricPullRequest]
+    /// Positions in `coverage` by PR ID.
+    private let indexByID: [String: Int]
 
     init(
         history: MetricsHistory,
@@ -379,19 +435,27 @@ struct OrgMetrics {
                     && !config.excludes($0.author?.login ?? "")
             }
             .map { pr in
+                // `removeAll` on a shared array copies it even when nothing
+                // is removed, so only PRs that mention an excluded login are
+                // touched; the rest keep the history's own arrays.
+                guard pr.reviews.contains(where: { config.excludes($0.login) })
+                    || pr.reviewRequests.contains(where: { config.excludes($0.login) })
+                else { return pr }
                 var pr = pr
                 pr.reviews.removeAll { config.excludes($0.login) }
                 pr.reviewRequests.removeAll { config.excludes($0.login) }
                 return pr
             }
         let inRange = considered.filter { $0.mergedAt >= coverageStart }
-        let merged = inRange
-            .filter { $0.mergedAt >= windowStart && inTeam($0.author?.login) }
+        // Newest first, so the PRs merged in the window are a prefix.
+        let coverage = inRange
+            .filter { inTeam($0.author?.login) }
             .sorted { $0.mergedAt > $1.mergedAt }
-        self.merged = merged
-        let coverage = inRange.filter { inTeam($0.author?.login) }
         self.coverage = coverage
-        byID = Dictionary(coverage.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let mergedCount = coverage.firstIndex { $0.mergedAt < windowStart } ?? coverage.count
+        self.mergedCount = mergedCount
+        let merged = coverage[..<mergedCount]
+        indexByID = Dictionary(coverage.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         opened = history.openedPerWeek
             .filter { $0.key >= Calendar.metrics.startOfWeek(for: windowStart) && $0.key < now }
@@ -403,7 +467,7 @@ struct OrgMetrics {
             (stage, StageSummary(merged.compactMap { $0.duration(of: stage) }))
         })
         // Repos that don't need a review aren't counted against.
-        mergedWithoutReview = merged.filter { $0.firstReviewAt == nil && config.needsReview($0.repo) }
+        mergedWithoutReviewIndices = merged.indices.filter { merged[$0].firstReviewAt == nil && config.needsReview(merged[$0].repo) }
         mergedNeedingReview = merged.filter { config.needsReview($0.repo) }.count
 
         // Weekly buckets cover whole weeks, so they use the full stored range.
@@ -455,7 +519,7 @@ struct OrgMetrics {
                 // Withdrawn before they got to it: not theirs to answer.
                 if response == nil && request.removedAt != nil { continue }
                 outcomes.append(ReviewRequestOutcome(
-                    pr: pr,
+                    pr: pr.summary,
                     login: request.login,
                     requestedAt: request.requestedAt,
                     respondedAt: response?.submittedAt
@@ -567,7 +631,7 @@ struct OrgMetrics {
         )
     }
 
-    func pullRequest(id: String) -> MetricPullRequest? { byID[id] }
+    func pullRequest(id: String) -> MetricPullRequest? { indexByID[id].map { coverage[$0] } }
 
     func mergedInRange(_ range: Range<Date>) -> [MetricPullRequest] {
         coverage.filter { range.contains($0.mergedAt) }

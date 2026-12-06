@@ -239,8 +239,8 @@ struct OverviewView: View {
             )
             StatTile(
                 title: "Merged without review",
-                value: "\(metrics.mergedWithoutReview.count)",
-                detail: metrics.mergedNeedingReview == 0 ? nil : percent(metrics.mergedWithoutReview.count, of: metrics.mergedNeedingReview),
+                value: "\(metrics.mergedWithoutReviewCount)",
+                detail: metrics.mergedNeedingReview == 0 ? nil : percent(metrics.mergedWithoutReviewCount, of: metrics.mergedNeedingReview),
                 drill: .mergedWithoutReview,
                 selection: $selection,
                 change: StatChange.points(metrics.unreviewedShare, previous?.unreviewedShare, higherIsWorse: true)
