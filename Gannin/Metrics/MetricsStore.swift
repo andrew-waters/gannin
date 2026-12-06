@@ -9,7 +9,12 @@ final class MetricsStore {
     static let defaultWindowDays = 30
     static let windowOptions = [7, 14, 30, 90]
 
-    private(set) var histories: [String: MetricsHistory] = [:]
+    private(set) var histories: [String: MetricsHistory] = [:] {
+        didSet { revision &+= 1 }
+    }
+    /// Bumped on every change to `histories`, so a value derived from them
+    /// can tell it is stale without comparing the (large) histories.
+    private(set) var revision = 0
     private(set) var syncing: Set<String> = []
     private(set) var errors: [String: String] = [:]
 

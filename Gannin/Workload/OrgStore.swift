@@ -11,7 +11,12 @@ final class OrgStore {
 
     private(set) var orgs: [Organisation] = []
     private(set) var starred: Set<String>
-    private(set) var snapshots: [String: OrgSnapshot] = [:]
+    private(set) var snapshots: [String: OrgSnapshot] = [:] {
+        didSet { revision &+= 1 }
+    }
+    /// Bumped on every change to `snapshots`, including in-place edits, so a
+    /// value derived from them can tell it is stale without comparing them.
+    private(set) var revision = 0
     private(set) var refreshing: Set<String> = []
     private(set) var errors: [String: String] = [:]
     private(set) var isLoadingOrgs = false
