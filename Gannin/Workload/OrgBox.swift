@@ -27,18 +27,18 @@ final class OrgBox {
 
     /// The snapshot without its open PRs and issues, which are held below.
     private(set) var base: OrgSnapshot {
-        didSet { bump() }
+        didSet { if !replacing { bump() } }
     }
     /// The open PRs in the snapshot's order. Replaced as a whole by a refresh;
     /// an edit changes a cell's value and leaves this array alone.
     private(set) var cells: [PRCell] {
         didSet {
             index = Self.index(cells)
-            bump()
+            if !replacing { bump() }
         }
     }
     private(set) var issues: [Issue] {
-        didSet { bump() }
+        didSet { if !replacing { bump() } }
     }
     /// Bumped on every change to what the box holds, including in-place
     /// edits, so a value derived from it can tell it is stale without
@@ -46,6 +46,9 @@ final class OrgBox {
     private(set) var revision = 0
 
     @ObservationIgnored private var index: [String: PRCell] = [:]
+    /// Set while `replace(with:)` assigns the three parts, so it bumps
+    /// `revision` once, after all of them, rather than once per part.
+    @ObservationIgnored private var replacing = false
 
     init(_ snapshot: OrgSnapshot) {
         let (base, cells, issues) = Self.split(snapshot)
@@ -60,7 +63,7 @@ final class OrgBox {
     /// The whole snapshot, which reads every open PR and the issues.
     var snapshot: OrgSnapshot {
         var snapshot = base
-        snapshot.openPullRequests = cells.map(\.value)
+        snapshot.openPullRequests = openPullRequests
         snapshot.issues = issues
         return snapshot
     }
@@ -70,10 +73,17 @@ final class OrgBox {
     func replace(with snapshot: OrgSnapshot) {
         let (base, cells, issues) = Self.split(snapshot)
         for cell in cells { cell.onChange = { [weak self] in self?.bump() } }
+        replacing = true
         self.base = base
         self.cells = cells
         self.issues = issues
+        replacing = false
+        bump()
     }
+
+    /// The open PRs, which depends on each of them and on nothing else the
+    /// box holds.
+    var openPullRequests: [PullRequest] { cells.map(\.value) }
 
     /// An open PR by ID: depends on the cell list and that PR only.
     func pullRequest(id: String) -> PullRequest? {

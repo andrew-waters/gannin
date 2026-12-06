@@ -466,7 +466,7 @@ struct NewRefineView: View {
     }
 
     private var members: [Person] {
-        let all = (orgs.members(for: org)).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        let all = orgs.members(for: org).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return all }
         return all.filter { $0.login.localizedCaseInsensitiveContains(query) || ($0.name ?? "").localizedCaseInsensitiveContains(query) || present.contains($0.login) }
@@ -480,7 +480,7 @@ struct NewRefineView: View {
     }
 
     private func start(_ setup: HarnessConfig, url: URL) {
-        let people = (orgs.members(for: org)).filter { present.contains($0.login) }
+        let people = orgs.members(for: org).filter { present.contains($0.login) }
             .map { RefineInfo.Attendee(name: $0.displayName, login: $0.login) }
         let ordered = repoChoices(setup: setup).filter(repos.contains)
         let session = sessions.startRefine(org: org, name: name, url: url, repos: ordered,

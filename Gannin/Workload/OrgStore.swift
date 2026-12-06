@@ -136,7 +136,7 @@ final class OrgStore {
     func fetchedAt(for login: String) -> Date? { box(login)?.base.fetchedAt }
 
     /// The org's open PRs: depends on each of them.
-    func openPullRequests(for login: String) -> [PullRequest] { box(login)?.snapshot.openPullRequests ?? [] }
+    func openPullRequests(for login: String) -> [PullRequest] { box(login)?.openPullRequests ?? [] }
 
     /// One open PR: depends on that PR and on the org's snapshot being
     /// replaced, not on edits to any other PR.

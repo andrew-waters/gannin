@@ -26,10 +26,18 @@ struct OrgStoreObservationTests {
         )
     }
 
-    private func snapshot(_ org: String, pullRequests: [String]) -> OrgSnapshot {
+    private func issue(_ id: String) -> Gannin.Issue {
+        Gannin.Issue(
+            id: id, number: 3, title: "Issue \(id)", url: URL(string: "https://github.com/acme/api/issues/3")!, repo: "acme/api",
+            author: person("sam"), state: "OPEN", createdAt: at(0), updatedAt: at(10), closedAt: nil,
+            assignees: [], labels: [], linkedPullRequests: []
+        )
+    }
+
+    private func snapshot(_ org: String, pullRequests: [String], issues: [String] = []) -> OrgSnapshot {
         OrgSnapshot(
             orgLogin: org, fetchedAt: at(30), peopleFetchedAt: nil, fullFetchedAt: at(0), lookbackDays: 14, members: [person("sam")], teams: [],
-            openPullRequests: pullRequests.map(pr), mergedPullRequests: [], issues: [], unreadableRepos: nil, outsideReposFetched: nil, warnings: []
+            openPullRequests: pullRequests.map(pr), mergedPullRequests: [], issues: issues.map(issue), unreadableRepos: nil, outsideReposFetched: nil, warnings: []
         )
     }
 
@@ -42,7 +50,7 @@ struct OrgStoreObservationTests {
 
     private func loadedStore(_ directory: URL, pullRequests: PullRequestStore, issues: SharedIssueStore) -> OrgStore {
         let cache = OrgSnapshotCache(directory: directory, pullRequests: pullRequests, issues: issues)
-        cache.save(snapshot("acme", pullRequests: ["a", "b"]))
+        cache.save(snapshot("acme", pullRequests: ["a", "b"], issues: ["i"]))
         cache.save(snapshot("beta", pullRequests: ["x"]))
         let store = OrgStore(auth: AuthStore(), activity: SyncActivity(), database: UserDatabase(), cache: cache)
         store.loadCached("acme")
@@ -90,9 +98,37 @@ struct OrgStoreObservationTests {
         let store = loadedStore(directory, pullRequests: pullRequests, issues: issues)
 
         let single = watch { _ = store.pullRequest(id: "a", org: "acme") }
+        let list = watch { _ = store.openPullRequests(for: "acme") }
         let members = watch { _ = store.members(for: "acme") }
-        store.recordAssignees("missing", org: "acme", assignees: [person("kim")])
-        #expect(!single.fired && !members.fired)
+        let otherOrg = watch { _ = store.snapshot(for: "beta") }
+        let whole = watch { _ = store.snapshot(for: "acme") }
+        let revision = store.revision(for: "acme")
+        let otherRevision = store.revision(for: "beta")
+
+        store.recordAssignees("i", org: "acme", assignees: [person("kim")])
+
+        #expect(store.snapshot(for: "acme")?.issues.first?.assignees.map(\.login) == ["kim"])
+        #expect(whole.fired, "a reader of the issues")
+        #expect(store.revision(for: "acme") != revision)
+        #expect(!single.fired, "a single PR's reader")
+        #expect(!list.fired, "a reader of the open PRs")
+        #expect(!members.fired, "a reader of the members")
+        #expect(!otherOrg.fired, "another org's reader")
+        #expect(store.revision(for: "beta") == otherRevision)
+    }
+
+    @Test func anEditStillReachesTheSharedPullRequestStore() {
+        let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
+        let pullRequests = PullRequestStore(folder: uniqueFolder())
+        let issues = SharedIssueStore(folder: uniqueFolder())
+        defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
+        let store = loadedStore(directory, pullRequests: pullRequests, issues: issues)
+
+        store.updatePullRequest("a", org: "acme") { $0.requestedReviewers = [person("lee")] }
+
+        let stored = pullRequests.pullRequests(org: "acme")["a"]?.workloadPullRequest
+        #expect(stored?.requestedReviewers.map(\.login) == ["lee"])
+        #expect(pullRequests.pullRequests(org: "acme")["b"]?.workloadPullRequest?.requestedReviewers.isEmpty == true)
     }
 
     @Test func aWholesaleReplacementInvalidatesEveryReaderOfTheOrg() {
@@ -101,6 +137,7 @@ struct OrgStoreObservationTests {
         let members = watch { _ = box.base.members }
         let whole = watch { _ = box.snapshot }
         let revision = box.revision
+        let before = box.revision
 
         box.replace(with: snapshot("acme", pullRequests: ["a"]))
 
@@ -108,6 +145,8 @@ struct OrgStoreObservationTests {
         #expect(members.fired)
         #expect(whole.fired)
         #expect(box.revision != revision)
+        // One refresh is one revision step, not one per part replaced.
+        #expect(box.revision == before + 1)
         #expect(box.pullRequest(id: "b") == nil)
     }
 

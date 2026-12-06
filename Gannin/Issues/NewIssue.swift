@@ -752,7 +752,7 @@ struct NewIssueSheet: View {
     }
 
     private var peopleSection: some View {
-        let members = (orgs.members(for: org))
+        let members = orgs.members(for: org)
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         return Section {
             LabeledContent("Assignees") {
