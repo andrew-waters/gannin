@@ -221,6 +221,7 @@ struct MainView: View {
     @Environment(HarnessStore.self) private var harnessStore
     @Environment(\.openWindow) private var openWindow
     @State private var teamID: String?
+    @State private var windowModel = WindowModel()
     @SceneStorage("selectedTab") private var tab: WorkloadTab = .dashboard
     /// The drill-down trail: each entry a page pushed over the one before,
     /// the last one showing.
@@ -601,14 +602,40 @@ struct MainView: View {
         }
     }
 
-    private var workload: Workload? {
+    /// The workload and metrics for this window, rebuilt only when one of
+    /// their inputs changes, not when selection, drawers or hover do.
+    private var built: WindowModel.Built {
+        let config = selectedOrg.map(config(for:)) ?? OrgConfig()
+        let inputs = WindowModel.Inputs(
+            org: selectedOrg,
+            teamID: teamID,
+            windowDays: windowDays,
+            showHidden: showHidden,
+            excludeDrafts: excludeDrafts,
+            hiddenKeys: hidden.keys,
+            config: config,
+            hour: WindowModel.Inputs.hour(),
+            historyRevision: metricsStore.revision,
+            snapshotRevision: orgs.revision
+        )
+        return windowModel.built(for: inputs) {
+            let workload = buildWorkload(config: config)
+            return WindowModel.Built(workload: workload, metrics: buildMetrics(config: config, workload: workload))
+        }
+    }
+
+    private var workload: Workload? { built.workload }
+
+    private var metrics: OrgMetrics? { built.metrics }
+
+    private func buildWorkload(config: OrgConfig) -> Workload? {
         guard let selectedOrg, let snapshot = orgs.snapshot(for: selectedOrg) else { return nil }
         let team = teamID.flatMap { id in snapshot.teams.first { $0.id == id } }
         let options = Workload.Options(
             excludeDrafts: excludeDrafts,
             hidden: hidden.keys,
             showHidden: showHidden,
-            config: config(for: selectedOrg)
+            config: config
         )
         return Workload(snapshot: snapshot, team: team, options: options)
     }
@@ -624,7 +651,7 @@ struct MainView: View {
         return config
     }
 
-    private var metrics: OrgMetrics? {
+    private func buildMetrics(config: OrgConfig, workload: Workload?) -> OrgMetrics? {
         guard let selectedOrg, let history = metricsStore.history(for: selectedOrg) else { return nil }
         let snapshot = orgs.snapshot(for: selectedOrg)
         let team = teamID.flatMap { id in snapshot?.teams.first { $0.id == id } }
@@ -634,7 +661,7 @@ struct MainView: View {
             team: team,
             members: snapshot?.members ?? [],
             hidden: showHidden ? [] : hidden.keys,
-            config: config(for: selectedOrg),
+            config: config,
             openPullRequests: workload?.openPullRequests ?? []
         )
     }

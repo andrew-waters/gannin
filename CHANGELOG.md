@@ -14,6 +14,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ### Changed
 - Avatars are downloaded at the size they're shown (twice it, for Retina) instead of GitHub's 460px original, which cuts memory and network use on pages with many people.
+- Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.
 
 ## [0.0.7] - 2026-12-02
 
