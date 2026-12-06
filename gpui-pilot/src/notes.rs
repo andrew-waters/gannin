@@ -313,29 +313,8 @@ impl NotesStore {
             let refresh = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
                 loop {
-                    let Ok(orgs) = this.update(cx, |store: &mut NotesStore, cx| store.orgs(cx)) else { return };
-                    let login = crate::auth::saved_viewer().map(|v| v.login);
-                    let shared = cx.background_executor().spawn(async move { orgs.iter().flat_map(|org| read_shared(org, login.as_deref())).collect::<Vec<_>>() }).await;
-                    if this
-                        .update(cx, |store: &mut NotesStore, cx| {
-                            if store.shared != shared {
-                                store.shared = shared;
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
+                    if this.update(cx, |store: &mut NotesStore, cx| store.refresh_shared(cx)).is_err() {
                         return;
-                    }
-                    // Todos for plan items, ticked off once the plan's are.
-                    let Ok(plans) = this.update(cx, |store: &mut NotesStore, _| store.todos.iter().filter(|t| t.done.is_none()).filter_map(|t| t.plan.clone()).collect::<Vec<_>>()) else { return };
-                    if !plans.is_empty() {
-                        let ticked = cx.background_executor().spawn(async move { plan_ticks(&plans) }).await;
-                        let _ = this.update(cx, |store: &mut NotesStore, cx| {
-                            if crate::todos::tick_plan_items(&mut store.todos, |p| ticked.iter().find(|(q, _)| q == p).map(|(_, t)| *t)) {
-                                cx.notify();
-                            }
-                        });
                     }
                     cx.background_executor().timer(std::time::Duration::from_secs(300)).await;
                 }
@@ -369,6 +348,38 @@ impl NotesStore {
         });
         cx.set_global(NotesGlobal(entity.clone()));
         entity
+    }
+
+    /// Re-reads teammates' shared notes and ticks off plan-linked todos whose
+    /// plan items are now checked off in the harness.
+    pub fn refresh_shared(&mut self, cx: &mut Context<Self>) {
+        let orgs = self.orgs(cx);
+        let login = crate::auth::saved_viewer().map(|v| v.login);
+        let plans: Vec<crate::todos::PlanItem> = self.todos.iter().filter(|t| t.done.is_none()).filter_map(|t| t.plan.clone()).collect();
+        cx.spawn(async move |this, cx| {
+            let (shared, ticked) = cx
+                .background_executor()
+                .spawn(async move {
+                    let shared = orgs.iter().flat_map(|org| read_shared(org, login.as_deref())).collect::<Vec<_>>();
+                    let ticked = if plans.is_empty() { Vec::new() } else { plan_ticks(&plans) };
+                    (shared, ticked)
+                })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                let mut changed = false;
+                if store.shared != shared {
+                    store.shared = shared;
+                    changed = true;
+                }
+                if !ticked.is_empty() && crate::todos::tick_plan_items(&mut store.todos, |p| ticked.iter().find(|(q, _)| q == p).map(|(_, t)| *t)) {
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The orgs to read shared notes from: those Marra knows have a
