@@ -128,6 +128,62 @@ extension AgentWorkflow {
         guard let at = location(of: id) else { return }
         change(&stages[at.stage].steps[at.step])
     }
+
+    /// Whether the step is in a stage that runs at `local`, as
+    /// `timing(ofStageAt:)` places it, not as its `when` alone says: the
+    /// session's stage is the session whatever its `when`.
+    func isInLocalStage(_ stepID: String) -> Bool {
+        guard let at = location(of: stepID) else { return false }
+        return timing(ofStageAt: at.stage) == .local
+    }
+
+    /// The rounds the editor offers for a step, nil when it offers none:
+    /// every step of a review workflow, and a reviewer of a `local` stage
+    /// (not a command, which runs every round, nor the session).
+    func roundsSetting(ofStep id: String, activity: WorkflowActivity) -> StepRoundsSetting? {
+        if activity == .review { return .review }
+        guard let step = self.step(id), !step.isCommand, !step.isInteractive, isInLocalStage(id) else { return nil }
+        return .local
+    }
+}
+
+/// How a step's rounds are read and saved, which differs by where it runs.
+nonisolated enum StepRoundsSetting: Hashable, Sendable {
+    /// A review workflow's step: passes over the diff, one when unset
+    /// (`AgentStep.roundCount`).
+    case review
+    /// A reviewer in a `local` stage: three when unset
+    /// (`LocalReview.rounds(of:)`).
+    case local
+
+    /// The rounds the step runs for.
+    func count(of step: AgentStep) -> Int {
+        switch self {
+        case .review: step.roundCount
+        case .local: LocalReview.rounds(of: step)
+        }
+    }
+
+    /// The `rounds` to save for a chosen count. A review step leaves one
+    /// unset, its default. A local step saves every count, one included,
+    /// since unset is three there.
+    func saved(_ count: Int) -> Int? {
+        switch self {
+        case .review: count == 1 ? nil : count
+        case .local: count
+        }
+    }
+
+    /// The step card's rounds pill, nil for none. A review step shows it only
+    /// past one round; a local reviewer always does, so its default of three,
+    /// and a single round, can be seen.
+    func pill(for step: AgentStep) -> String? {
+        let rounds = count(of: step)
+        switch self {
+        case .review: return rounds > 1 ? "\(rounds) rounds" : nil
+        case .local: return rounds == 1 ? "1 round" : "\(rounds) rounds"
+        }
+    }
 }
 
 extension AgentWorkflows {
