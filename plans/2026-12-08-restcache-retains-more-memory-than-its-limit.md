@@ -9,7 +9,7 @@ owner: dwrss
 
 # RESTCache retains more memory than its limit
 
-`RESTCache.store` keeps the `Data` as `URLSession` returned it, backed by `dispatch_data` made of 20 KB read buffers. A partly filled buffer stays allocated while referenced, so the cache holds more than the `data.count` it charges to `byteLimit`.
+`RESTCache.store` keeps the `Data` as `URLSession` returned it. The issue's heap census shows the cache retaining more than the `data.count` it charges to `byteLimit`; the likely cause (not yet confirmed) is that this `Data` is backed by `dispatch_data` made of 20 KB read buffers, which stay allocated while referenced.
 
 ## Tasks
 
