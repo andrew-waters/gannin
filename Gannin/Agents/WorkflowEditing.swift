@@ -145,6 +145,49 @@ extension AgentWorkflow {
         guard let step = self.step(id), !step.isCommand, !step.isInteractive, isInLocalStage(id) else { return nil }
         return .local
     }
+
+    /// The timings the editor offers for the stage at `index`, empty when it
+    /// offers none: the session's stage is always the session, and a review
+    /// has no session to run around. `local` is only offered for Work on
+    /// This, the one activity whose session is gated on `git push`.
+    func timingChoices(forStageAt index: Int, activity: WorkflowActivity) -> [StageTiming] {
+        guard activity.isInteractive, stages.indices.contains(index), timing(ofStageAt: index) != .session else { return [] }
+        return activity == .work ? [.prepare, .local, .pr] : [.prepare, .pr]
+    }
+
+    /// Sets when the stage at `index` runs; nil clears `when`, so the stage
+    /// runs where it sits. Does nothing for a timing the editor doesn't
+    /// offer the stage.
+    mutating func setTiming(_ timing: StageTiming?, ofStageAt index: Int, activity: WorkflowActivity) {
+        guard let timing else {
+            if stages.indices.contains(index) { stages[index].when = nil }
+            return
+        }
+        guard timingChoices(forStageAt: index, activity: activity).contains(timing) else { return }
+        stages[index].when = timing.rawValue
+    }
+}
+
+extension AgentWorkflow.StageTiming {
+    /// How the editor names the timing.
+    var title: String {
+        switch self {
+        case .prepare: "Before the session"
+        case .session: "The session"
+        case .local: "On each push"
+        case .pr: "After the PR opens"
+        }
+    }
+
+    /// What a stage at this timing does.
+    var summary: String {
+        switch self {
+        case .prepare: "Runs once before the session starts; what it finds goes into the session's brief."
+        case .session: "The session you type in."
+        case .local: "Checks the work on this Mac when the session pushes or opens a PR, and holds it until the check passes."
+        case .pr: "Reviews each pull request the session opens, in the background."
+        }
+    }
 }
 
 /// How a step's rounds are read and saved, which differs by where it runs.

@@ -147,6 +147,15 @@ nonisolated struct AgentWorkflow: Codable, Hashable, Identifiable, Sendable {
               let session = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }) else { return nil }
         if index == session { return .session }
         if let named = stages[index].when.flatMap(StageTiming.init(rawValue:)), named != .session { return named }
+        return defaultTiming(ofStageAt: index)
+    }
+
+    /// When the stage at `index` runs with no `when`, from where it sits
+    /// around the session. Nil for the session's stage, or with no session.
+    func defaultTiming(ofStageAt index: Int) -> StageTiming? {
+        guard stages.indices.contains(index),
+              let session = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }),
+              index != session else { return nil }
         return index < session ? .prepare : .pr
     }
 
