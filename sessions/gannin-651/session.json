@@ -1,0 +1,15 @@
+{
+  "box" : "Anius",
+  "branch" : "651-workflow-editor-has-no-control-for-when",
+  "issue" : "andrew-waters/gannin#651",
+  "pullRequests" : [
+
+  ],
+  "repos" : [
+
+  ],
+  "startedAt" : "2026-12-08T18:07:53Z",
+  "startedBy" : "dwrss",
+  "title" : "Workflow editor has no control for when a stage runs",
+  "url" : "https://github.com/andrew-waters/gannin/issues/651"
+}
