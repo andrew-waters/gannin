@@ -40,9 +40,15 @@ actor RESTCache {
         }
         remove(key)
         nextSequence += 1
-        entries[key] = Entry(etag: etag, data: data, sequence: nextSequence)
+        // URLSession's `Data` is backed by its network read buffers (20 KB
+        // each), and a partly filled one stays allocated while anything
+        // references it. Copying into storage sized to the body means the
+        // memory held is the `count` charged against `byteLimit`.
+        // `Data(data)` would share those buffers, so copy through the bytes.
+        let compact = data.withUnsafeBytes { Data($0) }
+        entries[key] = Entry(etag: etag, data: compact, sequence: nextSequence)
         order.append((key, nextSequence))
-        bytes += data.count
+        bytes += compact.count
         while bytes > byteLimit, head < order.count {
             let oldest = order[head]
             head += 1
