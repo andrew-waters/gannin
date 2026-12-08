@@ -145,6 +145,57 @@ struct WorkflowEditingTests {
         #expect(StepRoundsSetting.review.pill(for: AgentStep(rounds: 3)) == "3 rounds")
     }
 
+    @Test func aStageIsOfferedTheTimingsItsActivitySupports() {
+        let workflow = codingWorkflow()
+        // The session's stage (index 1) is always the session.
+        #expect(workflow.timingChoices(forStageAt: 1, activity: .work).isEmpty)
+        #expect(workflow.timingChoices(forStageAt: 0, activity: .work) == [.prepare, .local, .pr])
+        // Only Work on This is gated on push.
+        #expect(workflow.timingChoices(forStageAt: 0, activity: .quickChange) == [.prepare, .pr])
+        // A review has no session, so nothing is offered.
+        #expect(workflow.timingChoices(forStageAt: 0, activity: .review).isEmpty)
+        #expect(workflow.timingChoices(forStageAt: 99, activity: .work).isEmpty)
+    }
+
+    @Test func settingAndClearingWhenMovesAStageBetweenTimings() {
+        var workflow = AgentWorkflow(name: "W", stages: [
+            AgentStage(id: "a", steps: [AgentStep(id: "before")]),
+            AgentStage(id: "b", steps: [AgentStep(id: "session", interactive: true)]),
+            AgentStage(id: "c", steps: [AgentStep(id: "after")]),
+        ])
+        #expect(workflow.defaultTiming(ofStageAt: 0) == .prepare)
+        #expect(workflow.defaultTiming(ofStageAt: 2) == .pr)
+        #expect(workflow.defaultTiming(ofStageAt: 1) == nil)
+        #expect(workflow.timing(ofStageAt: 2) == .pr)
+
+        workflow.setTiming(.local, ofStageAt: 2, activity: .work)
+        #expect(workflow.stages[2].when == "local")
+        #expect(workflow.timing(ofStageAt: 2) == .local)
+
+        workflow.setTiming(nil, ofStageAt: 2, activity: .work)
+        #expect(workflow.stages[2].when == nil)
+        #expect(workflow.timing(ofStageAt: 2) == .pr)
+
+        // Refused: not offered for Quick Change, nor for the session's stage.
+        workflow.setTiming(.local, ofStageAt: 2, activity: .quickChange)
+        workflow.setTiming(.pr, ofStageAt: 1, activity: .work)
+        #expect(workflow.stages[2].when == nil)
+        #expect(workflow.stages[1].when == nil)
+    }
+
+    @Test func aStagesWhenSurvivesSavingAndReadingTheFile() throws {
+        var workflow = AgentWorkflow(name: "W", stages: [
+            AgentStage(id: "a", steps: [AgentStep(id: "session", interactive: true)]),
+            AgentStage(id: "b", steps: [AgentStep(id: "reviewer")]),
+        ])
+        workflow.setTiming(.local, ofStageAt: 1, activity: .work)
+        var workflows = AgentWorkflows()
+        workflows.save(workflow, for: .work)
+        let text = try #require(workflows.fileText)
+        let read = try #require(TeamCoding.decode(AgentWorkflows.self, text))
+        #expect(read[.work].workflows.first?.stages[1].when == "local")
+    }
+
     @Test func aDuplicateHasItsOwnIDs() {
         let original = AgentWorkflow.new(.review, name: "A")
         let copy = original.duplicated(name: "B")

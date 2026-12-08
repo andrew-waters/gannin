@@ -303,7 +303,7 @@ struct AgentWorkflowsPage: View {
             .padding(14)
         } else if let id = selectedStep, let step = current.step(id) {
             AgentStepInspector(
-                step: step, activity: activity, rounds: current.roundsSetting(ofStep: id, activity: activity),
+                workflow: current, step: step, activity: activity, rounds: current.roundsSetting(ofStep: id, activity: activity),
                 specialists: specialists, allowsPersonal: allowsPersonal,
                 canRemove: !(activity.isInteractive && step.isInteractive),
                 editSpecialist: { editingSpecialist = EditedSpecialist(setup: setup, specialist: $0) }
@@ -549,6 +549,8 @@ private struct AgentStepNode: View {
 /// A step's specialist, provider, model, focus and rounds, each saved as
 /// it's changed.
 private struct AgentStepInspector: View {
+    /// The workflow the step is in, for the timing of its stage.
+    let workflow: AgentWorkflow
     let step: AgentStep
     let activity: WorkflowActivity
     /// How the step's rounds are shown and saved; nil hides Rounds.
@@ -604,6 +606,9 @@ private struct AgentStepInspector: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let stage = workflow.location(of: step.id)?.stage {
+                timingSection(stage)
+            }
             Section {
                 Button("Move Earlier") { edit { $0.moveStep(step.id, by: -1, activity: activity) } }
                 Button("Move Later") { edit { $0.moveStep(step.id, by: 1, activity: activity) } }
@@ -618,6 +623,37 @@ private struct AgentStepInspector: View {
         .formStyle(.grouped)
         .onAppear {
             focus = step.focus ?? ""
+        }
+    }
+
+    /// When the step's stage runs. Nothing for the session's stage or a
+    /// review. The first option is the stage's default, from where it sits,
+    /// and clears `when`.
+    @ViewBuilder
+    private func timingSection(_ stage: Int) -> some View {
+        let offered = workflow.timingChoices(forStageAt: stage, activity: activity)
+        // A timing written by hand that this activity doesn't offer stays visible and selectable.
+        let extra = workflow.timing(ofStageAt: stage).map { [$0] } ?? []
+        let choices = offered.isEmpty ? [] : offered + extra.filter { !offered.contains($0) }
+        if !choices.isEmpty, let current = workflow.timing(ofStageAt: stage), let positional = workflow.defaultTiming(ofStageAt: stage) {
+            Section {
+                Picker("When", selection: Binding(
+                    get: { workflow.stages[stage].when.flatMap(AgentWorkflow.StageTiming.init(rawValue:)).flatMap { $0 == .session ? nil : $0 } },
+                    set: { timing in edit { $0.setTiming(timing, ofStageAt: stage, activity: activity) } }
+                )) {
+                    Text("Default (\(positional.title.lowercased()))").tag(AgentWorkflow.StageTiming?.none)
+                    ForEach(choices, id: \.self) { Text($0.title).tag(Optional($0)) }
+                }
+                Text(current.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("This stage")
+            } footer: {
+                Text("Applies to every step in the stage. By default a stage runs before the session if it sits above it, and after the PR opens if it sits below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
