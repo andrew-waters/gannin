@@ -129,13 +129,13 @@ struct BoardHygieneView: View {
     /// The workflow board's Status option for done.
     private var doneOption: String? {
         guard let number = configs.config(for: org).workflow.projectNumber,
-              let options = projects.cache(org: org, number: number)?.board.field(named: "Status")?.options else { return nil }
+              let options = projects.board(org: org, number: number)?.field(named: "Status")?.options else { return nil }
         return options.first { ["done", "complete", "shipped", "released", "closed"].contains(where: $0.name.lowercased().contains) }?.name
     }
 
     private func sheet(_ fix: Fix, workflow: IssueWorkflow) -> some View {
         let closing = fix.flag == .doneButOpen
-        let board = workflow.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        let board = workflow.projectNumber.flatMap { projects.board(org: org, number: $0) }
         return BulkWriteSheet(
             title: closing ? "Close \(fix.issues.count) issue\(fix.issues.count == 1 ? "" : "s")?" : "Move \(fix.issues.count) issue\(fix.issues.count == 1 ? "" : "s") to \(doneOption ?? "Done")?",
             explanation: closing

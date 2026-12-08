@@ -300,7 +300,7 @@ private struct InvestmentCategoryEditor: View {
         case .labels: suggestions.values(for: .label)
         case .projectField(let number, _, let field):
             // The field's options in board order, else values seen on issues.
-            projects.cache(org: org, number: number)?.board.field(named: field)?.options.map(\.name)
+            projects.board(org: org, number: number)?.field(named: field)?.options.map(\.name)
                 ?? suggestions.projectFieldValues(field)
         }
     }
@@ -445,7 +445,7 @@ private struct TrackingSection: View {
 
     /// The board's single-select fields, once its definition has loaded.
     private func fields(_ number: Int) -> [BoardField]? {
-        projects.cache(org: org, number: number)?.board.fields.filter { $0.dataType == "SINGLE_SELECT" }
+        projects.board(org: org, number: number)?.fields.filter { $0.dataType == "SINGLE_SELECT" }
     }
 
     var body: some View {

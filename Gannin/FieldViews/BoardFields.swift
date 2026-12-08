@@ -212,7 +212,7 @@ struct BoardFieldsEditor: View {
     @State private var draft: FieldDraft?
     @State private var stage: Stage = .editing
 
-    private var board: Board? { projects.cache(org: org, number: number)?.board }
+    private var board: Board? { projects.board(org: org, number: number) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -507,7 +507,7 @@ struct BoardFieldsEditor: View {
             stage = .editing
             if !deleting {
                 // Pick up what GitHub made, IDs and all.
-                let saved = projects.cache(org: org, number: number)?.board.fields.first { $0.name == draft.name }
+                let saved = projects.board(org: org, number: number)?.fields.first { $0.name == draft.name }
                 selected = saved?.id
                 self.draft = saved.map(FieldDraft.init(field:))
             }

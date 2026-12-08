@@ -17,7 +17,11 @@ final class ProjectStore {
 
     /// Each org's open boards: what everything but the Boards page lists.
     var boardLists: [String: [OrgProject]] { allBoardLists.mapValues { $0.filter { !$0.closed } } }
-    private(set) var caches: [String: BoardCache] = [:]
+    /// The keys of the boards that have a cache. The only observed property
+    /// of the caches: it changes when a board is added or dropped, not when
+    /// its cache does (that is the board's `BoardCacheBox`).
+    private(set) var cachedBoards: Set<String> = []
+    @ObservationIgnored private var boxes: [String: BoardCacheBox] = [:]
     private(set) var loading: Set<String> = []
     private(set) var errors: [String: String] = [:]
     /// When Refresh was last asked for, by org: an open `ProjectBoardView`
@@ -46,9 +50,13 @@ final class ProjectStore {
     /// stops a write landing after `clear` has deleted the folder.
     @ObservationIgnored private let files = BoardCacheFiles()
 
-    init(auth: AuthStore, activity: SyncActivity) {
+    /// Where the cache files are kept.
+    @ObservationIgnored private let directory: URL
+
+    init(auth: AuthStore, activity: SyncActivity, directory: URL = ProjectStore.defaultDirectory) {
         self.auth = auth
         self.activity = activity
+        self.directory = directory
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.flushPendingSaves() }
         }
@@ -56,10 +64,41 @@ final class ProjectStore {
 
     static func key(_ org: String, _ number: Int) -> String { "\(org)#\(number)" }
 
-    func cache(org: String, number: Int) -> BoardCache? { caches[Self.key(org, number)] }
+    // MARK: Reading caches
+    //
+    // Each read depends on `cachedBoards` and on the part of the board's box
+    // it reads. An item edit invalidates only readers of that board's items,
+    // but any board's cache arriving for the first time, or `clear`, changes
+    // `cachedBoards` and so invalidates every reader. Use `board(org:number:)`
+    // when only the definition is shown: `cache(org:number:)` and
+    // `items(org:number:filter:)` read the items, so their readers update on
+    // every item edit.
+
+    private func box(_ key: String) -> BoardCacheBox? {
+        _ = cachedBoards
+        return boxes[key]
+    }
+
+    /// The whole cache, for a reader of the definition and the items.
+    func cache(org: String, number: Int) -> BoardCache? { box(Self.key(org, number))?.value }
+
+    /// The board's fields and views: not invalidated by an item's edit.
+    func board(org: String, number: Int) -> Board? { box(Self.key(org, number))?.board }
 
     func items(org: String, number: Int, filter: String) -> [BoardItem]? {
-        caches[Self.key(org, number)]?.resolvedItems(for: filter)
+        box(Self.key(org, number))?.resolvedItems(for: filter)
+    }
+
+    /// Puts a fetched or loaded cache in the board's box, so every reader of
+    /// the board updates. A board's box is never replaced by another: views
+    /// already reading it would stop seeing changes.
+    func setCache(_ cache: BoardCache, key: String) {
+        if let box = boxes[key] {
+            box.value = cache
+        } else {
+            boxes[key] = BoardCacheBox(cache)
+            cachedBoards.insert(key)
+        }
     }
 
     /// Records a board field saved from the app (nil clears it) onto the
@@ -68,9 +107,9 @@ final class ProjectStore {
     /// isn't cached yet.
     func recordFieldValue(org: String, number: Int, itemID: String, field: String, value: IssueFieldValue?) {
         let key = Self.key(org, number)
-        guard caches[key]?.itemsByID[itemID] != nil else { return }
-        caches[key]?.itemsByID[itemID]?.values[field] = value
-        if let cache = caches[key] { save(cache, key: key) }
+        guard let box = boxes[key], box.itemsByID[itemID] != nil else { return }
+        box.editItems { $0[itemID]?.values[field] = value }
+        save(box.value, key: key)
     }
 
     /// Records an issue closing or reopening from the app, by its content
@@ -78,21 +117,22 @@ final class ProjectStore {
     /// if the board or item isn't cached yet.
     func recordClosed(org: String, number: Int, contentID: String, closed: Bool) {
         let key = Self.key(org, number)
-        guard var cache = caches[key] else { return }
-        let matching = cache.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
+        guard let box = boxes[key] else { return }
+        let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
         guard !matching.isEmpty else { return }
-        for id in matching { cache.itemsByID[id]?.state = closed ? "CLOSED" : "OPEN" }
-        caches[key] = cache
-        save(cache, key: key)
+        box.editItems { items in
+            for id in matching { items[id]?.state = closed ? "CLOSED" : "OPEN" }
+        }
+        save(box.value, key: key)
     }
 
     /// Takes an item off the board's cache, by its own ID, once it's been
     /// removed from the board on GitHub.
     func recordRemoved(org: String, number: Int, itemID: String) {
         let key = Self.key(org, number)
-        guard caches[key]?.itemsByID[itemID] != nil else { return }
-        caches[key]?.itemsByID[itemID] = nil
-        if let cache = caches[key] { save(cache, key: key) }
+        guard let box = boxes[key], box.itemsByID[itemID] != nil else { return }
+        box.editItems { $0[itemID] = nil }
+        save(box.value, key: key)
     }
 
     /// Records labels changed on an issue from the app, on every board
@@ -103,21 +143,21 @@ final class ProjectStore {
     func recordLabels(org: String, contentID: String, labels: [String]) {
         let prefix = "\(org)#"
         var knownColors: [String: String] = [:]
-        for (key, cache) in caches where key.hasPrefix(prefix) {
-            for item in cache.itemsByID.values {
+        for (key, box) in boxes where key.hasPrefix(prefix) {
+            for item in box.itemsByID.values {
                 for label in item.labels where knownColors[label.name] == nil {
                     knownColors[label.name] = label.color
                 }
             }
         }
         let resolved = labels.map { IssueLabel(name: $0, color: knownColors[$0] ?? "ededed") }
-        for key in caches.keys where key.hasPrefix(prefix) {
-            guard var cache = caches[key] else { continue }
-            let matching = cache.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
+        for (key, box) in boxes where key.hasPrefix(prefix) {
+            let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
             guard !matching.isEmpty else { continue }
-            for id in matching { cache.itemsByID[id]?.labels = resolved }
-            caches[key] = cache
-            save(cache, key: key)
+            box.editItems { items in
+                for id in matching { items[id]?.labels = resolved }
+            }
+            save(box.value, key: key)
         }
     }
 
@@ -125,8 +165,9 @@ final class ProjectStore {
     /// issue history doesn't hold; nil when no cached board has it.
     func assignees(org: String, contentID: String) -> [String]? {
         let prefix = "\(org)#"
-        for (key, cache) in caches where key.hasPrefix(prefix) {
-            if let item = cache.itemsByID.values.first(where: { $0.contentID == contentID }) {
+        _ = cachedBoards
+        for (key, box) in boxes where key.hasPrefix(prefix) {
+            if let item = box.itemsByID.values.first(where: { $0.contentID == contentID }) {
                 return item.assignees.map(\.login)
             }
         }
@@ -137,13 +178,13 @@ final class ProjectStore {
     /// that has it cached.
     func recordAssignees(org: String, contentID: String, assignees: [Person]) {
         let prefix = "\(org)#"
-        for key in caches.keys where key.hasPrefix(prefix) {
-            guard var cache = caches[key] else { continue }
-            let matching = cache.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
+        for (key, box) in boxes where key.hasPrefix(prefix) {
+            let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
             guard !matching.isEmpty else { continue }
-            for id in matching { cache.itemsByID[id]?.assignees = assignees }
-            caches[key] = cache
-            save(cache, key: key)
+            box.editItems { items in
+                for id in matching { items[id]?.assignees = assignees }
+            }
+            save(box.value, key: key)
         }
     }
 
@@ -167,7 +208,7 @@ final class ProjectStore {
         if let projects = try? await chargingTo(.boards, { try await api.orgProjects(org: org) }) {
             allBoardLists[org] = projects
             if let data = try? Self.encoder.encode(projects) {
-                try? data.write(to: Self.boardListURL(org), options: .atomic)
+                try? data.write(to: boardListURL(org), options: .atomic)
             }
         }
     }
@@ -188,7 +229,7 @@ final class ProjectStore {
     /// as `loadBoards` is.
     func loadRepoBoards(org: String, repo: String, force: Bool = false) async {
         if allRepoBoardLists[repo] == nil,
-           let data = try? Data(contentsOf: Self.repoBoardListURL(repo)),
+           let data = try? Data(contentsOf: repoBoardListURL(repo)),
            let projects = try? Self.decoder.decode([OrgProject].self, from: data) {
             allRepoBoardLists[repo] = projects
         }
@@ -199,7 +240,7 @@ final class ProjectStore {
         if let projects = try? await chargingTo(.boards, { try await api.repoProjects(org: org, repo: repo) }) {
             allRepoBoardLists[repo] = projects
             if let data = try? Self.encoder.encode(projects) {
-                try? data.write(to: Self.repoBoardListURL(repo), options: .atomic)
+                try? data.write(to: repoBoardListURL(repo), options: .atomic)
             }
         }
     }
@@ -207,7 +248,7 @@ final class ProjectStore {
     /// Pulls the board list saved by a previous launch into memory.
     func loadCachedBoards(_ org: String) {
         guard allBoardLists[org] == nil,
-              let data = try? Data(contentsOf: Self.boardListURL(org)),
+              let data = try? Data(contentsOf: boardListURL(org)),
               let projects = try? Self.decoder.decode([OrgProject].self, from: data) else { return }
         allBoardLists[org] = projects
     }
@@ -227,17 +268,17 @@ final class ProjectStore {
             let projects = try await run.track("boards", count: { $0.count }) { _ in try await api.orgProjects(org: org) }
             allBoardLists[org] = projects
             if let data = try? Self.encoder.encode(projects) {
-                try? data.write(to: Self.boardListURL(org), options: .atomic)
+                try? data.write(to: boardListURL(org), options: .atomic)
             }
             for number in tracked {
                 let key = Self.key(org, number)
                 await loadCached(key)
                 let board = try await run.track("fields", count: { $0?.fields.count }) { _ in try await api.board(org: org, number: number) }
                 guard let board else { continue }
-                var cache = caches[key] ?? BoardCache(board: board, fetchedAt: .now)
+                var cache = boxes[key]?.value ?? BoardCache(board: board, fetchedAt: .now)
                 cache.board = board
                 cache.fetchedAt = .now
-                caches[key] = cache
+                setCache(cache, key: key)
                 save(cache, key: key)
             }
             run.finish()
@@ -254,17 +295,17 @@ final class ProjectStore {
         let key = Self.key(org, number)
         await loadCached(key)
         guard let api = auth.api else { return }
-        if !force, let cached = caches[key], Date.now.timeIntervalSince(cached.fetchedAt) < Self.maxAge { return }
+        if !force, let cached = boxes[key], Date.now.timeIntervalSince(cached.fetchedAt) < Self.maxAge { return }
         guard SyncSettings.isOn(.boards) else { return }
         do {
             guard let board = try await chargingTo(.boards, { try await api.board(org: org, number: number) }) else {
                 errors[key] = "Couldn't find project \(number)."
                 return
             }
-            var cache = caches[key] ?? BoardCache(board: board, fetchedAt: .now)
+            var cache = boxes[key]?.value ?? BoardCache(board: board, fetchedAt: .now)
             cache.board = board
             cache.fetchedAt = .now
-            caches[key] = cache
+            setCache(cache, key: key)
             errors[key] = nil
             save(cache, key: key)
         } catch is CancellationError {
@@ -281,7 +322,7 @@ final class ProjectStore {
         await loadCached(key)
         guard let api = auth.api, !loading.contains(loadKey), SyncSettings.isOn(.boards) else { return }
         let now = Date.now
-        let cached = caches[key]
+        let cached = boxes[key]?.value
         let boardStale = cached.map { now.timeIntervalSince($0.fetchedAt) >= Self.maxAge } ?? true
         let itemsStale = cached?.items[filter].map { now.timeIntervalSince($0.fetchedAt) >= Self.maxAge } ?? true
         guard force || boardStale || itemsStale else { return }
@@ -306,13 +347,13 @@ final class ProjectStore {
             if let board = try await boardTask {
                 // Written as soon as it's fetched, so the board's tabs can
                 // show while its items are still loading.
-                var cache = caches[key] ?? BoardCache(board: board, fetchedAt: now)
+                var cache = boxes[key]?.value ?? BoardCache(board: board, fetchedAt: now)
                 cache.board = board
                 cache.fetchedAt = now
-                caches[key] = cache
+                setCache(cache, key: key)
                 save(cache, key: key)
             }
-            guard caches[key] != nil else {
+            guard boxes[key] != nil else {
                 run.finish()
                 errors[key] = "Couldn't find project \(number)."
                 return
@@ -322,12 +363,12 @@ final class ProjectStore {
             // while this one awaited, so merge onto the cache as it is now
             // rather than the snapshot taken before those awaits, or its
             // write would be lost.
-            guard var cache = caches[key] else {
+            guard var cache = boxes[key]?.value else {
                 run.finish()
                 return
             }
             cache.merge(items, for: filter, at: now)
-            caches[key] = cache
+            setCache(cache, key: key)
             errors[key] = nil
             save(cache, key: key)
             run.finish()
@@ -339,31 +380,32 @@ final class ProjectStore {
         }
     }
 
-    static var cacheDirectory: URL { directory }
+    static var cacheDirectory: URL { defaultDirectory }
 
     func clear() {
         allBoardLists = [:]
         allRepoBoardLists = [:]
-        caches = [:]
+        boxes = [:]
+        cachedBoards = []
         errors = [:]
         // Writes still waiting or in flight belong to the folder removed here.
         pendingSaves = [:]
         inFlight = [:]
         writingKeys = []
-        files.reset(removing: Self.directory)
+        files.reset(removing: directory)
     }
 
     // MARK: Disk cache
 
     /// Reads and decodes the saved cache off the main actor. What it read is
     /// dropped if a cache arrived in memory meanwhile, or `clear` ran.
-    private func loadCached(_ key: String) async {
-        guard caches[key] == nil else { return }
-        let url = Self.fileURL(key)
+    func loadCached(_ key: String) async {
+        guard boxes[key] == nil else { return }
+        let url = fileURL(key)
         let generation = files.generation
         let cache = await Task.detached { BoardCacheFiles.read(url) }.value
-        guard let cache, caches[key] == nil, files.generation == generation else { return }
-        caches[key] = cache
+        guard let cache, boxes[key] == nil, files.generation == generation else { return }
+        setCache(cache, key: key)
     }
 
     /// Writes the cache off the main actor, newest snapshot last. A save made
@@ -374,7 +416,7 @@ final class ProjectStore {
         pendingSaves[key] = cache
         guard writingKeys.insert(key).inserted else { return }
         let generation = files.generation
-        let url = Self.fileURL(key)
+        let url = fileURL(key)
         Task {
             while files.generation == generation, let snapshot = pendingSaves.removeValue(forKey: key) {
                 inFlight[key] = snapshot
@@ -393,7 +435,7 @@ final class ProjectStore {
     /// the one mid-write for its board, so it's the one written.
     private func flushPendingSaves() {
         for (key, cache) in inFlight.merging(pendingSaves, uniquingKeysWith: { _, pending in pending }) {
-            files.write(cache, to: Self.fileURL(key), generation: files.generation)
+            files.write(cache, to: fileURL(key), generation: files.generation)
         }
         pendingSaves = [:]
         inFlight = [:]
@@ -402,19 +444,19 @@ final class ProjectStore {
     private static let encoder = BoardCacheFiles.makeEncoder()
     private static let decoder = BoardCacheFiles.makeDecoder()
 
-    private static var directory: URL {
+    static var defaultDirectory: URL {
         AppPaths.support.appending(path: "Projects", directoryHint: .isDirectory)
     }
 
-    private static func boardListURL(_ org: String) -> URL {
+    private func boardListURL(_ org: String) -> URL {
         fileURL("boards-\(org)")
     }
 
-    private static func repoBoardListURL(_ repo: String) -> URL {
+    private func repoBoardListURL(_ repo: String) -> URL {
         fileURL("repo-boards-\(repo.replacingOccurrences(of: "/", with: "~"))")
     }
 
-    private static func fileURL(_ key: String) -> URL {
+    private func fileURL(_ key: String) -> URL {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appending(path: "\(key.replacingOccurrences(of: "#", with: "-")).json")
     }
