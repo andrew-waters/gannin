@@ -7,7 +7,11 @@ import Observation
 final class IssueStore {
     private static let overlap: TimeInterval = 5 * 60
 
-    private(set) var histories: [String: IssueHistory] = [:]
+    /// The orgs that have a history. The only observed property of the
+    /// histories: it changes when an org is added or dropped, not when its
+    /// history does (that is the org's `IssueHistoryBox`).
+    private(set) var tracked: Set<String> = []
+    @ObservationIgnored private var boxes: [String: IssueHistoryBox] = [:]
     /// Orgs whose descriptions and comments are being fetched.
     private(set) var deepSyncing: Set<String> = []
     private(set) var syncing: Set<String> = []
@@ -37,7 +41,25 @@ final class IssueStore {
         self.directory = directory
     }
 
-    func history(for org: String) -> IssueHistory? { histories[org] }
+    /// The org's history. A reader depends on `tracked` (so it updates when
+    /// the history first arrives or is dropped) and on that org's box only,
+    /// so an edit to another org's issue doesn't invalidate it.
+    func history(for org: String) -> IssueHistory? {
+        _ = tracked
+        return boxes[org]?.value
+    }
+
+    /// Puts a fetched or loaded history in the org's box, so every reader
+    /// of the org updates. An org's box is never replaced by another: views
+    /// already reading it would stop seeing changes.
+    func setHistory(_ history: IssueHistory, for org: String) {
+        if let box = boxes[org] {
+            box.value = history
+        } else {
+            boxes[org] = IssueHistoryBox(history)
+            tracked.insert(org)
+        }
+    }
 
     /// When the org's first issue was opened, for All time; kept once found.
     func earliestIssue(_ org: String) -> Date? {
@@ -53,7 +75,10 @@ final class IssueStore {
         UserDefaults.standard.set(date.timeIntervalSince1970, forKey: "earliestIssue.\(org)")
     }
 
-    func isTracking(_ org: String) -> Bool { histories[org] != nil }
+    func isTracking(_ org: String) -> Bool {
+        _ = tracked
+        return boxes[org] != nil
+    }
 
     /// One of `sync`'s searches: `repos` is the outside batch it covers,
     /// nil for the account's own scope (andrew-waters/gannin#205).
@@ -83,7 +108,7 @@ final class IssueStore {
         defer { syncing.remove(org) }
         let now = Date.now
         let start = MetricsStore.coverageStart(windowDays: windowDays, now: now)
-        let history = histories[org]
+        let history = boxes[org]?.value
         let scope = "\(GitHubAccounts.scope(org)) archived:false is:issue"
 
         let outside = outsideRepos(org)
@@ -155,7 +180,7 @@ final class IssueStore {
             // from this cycle's own full search, known ones carried over,
             // kept current by their own changes search.
             updated.outsideReposFetched = searchableOutside
-            histories[org] = updated
+            setHistory(updated, for: org)
             errors[org] = nil
             writeFile(updated)
             run.finish()
@@ -317,15 +342,15 @@ final class IssueStore {
     /// Changes every stored issue's values on one board at once, after the
     /// board's fields change (a rename, an option renamed or removed).
     func rewriteFieldValues(org: String, projectNumber: Int, _ change: (inout [String: IssueFieldValue]) -> Void) {
-        guard var history = histories[org] else { return }
+        guard let box = boxes[org] else { return }
         var changed: [IssueRecord] = []
-        for (id, var record) in history.issues {
-            guard let index = record.projectFields.firstIndex(where: { $0.projectNumber == projectNumber }) else { continue }
-            change(&record.projectFields[index].values)
-            history.issues[id] = record
-            changed.append(record)
+        // The IDs are copied out first: iterating `issues` itself while
+        // editing it would copy the whole dictionary on the first edit.
+        for id in Array(box.value.issues.keys) {
+            guard let index = box.value.issues[id]?.projectFields.firstIndex(where: { $0.projectNumber == projectNumber }) else { continue }
+            change(&box.value.issues[id]!.projectFields[index].values)
+            changed.append(box.value.issues[id]!)
         }
-        histories[org] = history
         for record in changed { issueStore.update(record.id, org: org) { $0.applyHistoryEdits(of: record) } }
     }
 
@@ -336,10 +361,9 @@ final class IssueStore {
     /// refreshes more often, so any other edit would put the record's labels
     /// and assignees back over newer ones.
     private func change(org: String, issueID: String, labels: [String]? = nil, assignees: [Person]? = nil, _ edit: (inout IssueRecord) -> Void) {
-        guard var history = histories[org], var record = history.issues[issueID] else { return }
-        edit(&record)
-        history.issues[issueID] = record
-        histories[org] = history
+        guard let box = boxes[org], box.value.issues[issueID] != nil else { return }
+        edit(&box.value.issues[issueID]!)
+        let record = box.value.issues[issueID]!
         issueStore.update(issueID, org: org) { stored in
             stored.applyHistoryEdits(of: record)
             if let labels { stored.setLabels(labels) }
@@ -350,7 +374,8 @@ final class IssueStore {
     static var cacheDirectory: URL { defaultDirectory }
 
     func clear() {
-        histories = [:]
+        boxes = [:]
+        tracked = []
         errors = [:]
         try? FileManager.default.removeItem(at: directory)
         issueStore.clear(.history)
@@ -363,7 +388,7 @@ final class IssueStore {
     /// brings its issues along; one whose issues the store no longer holds is
     /// dropped, and fetched again.
     func loadCached(_ org: String) {
-        guard histories[org] == nil,
+        guard boxes[org] == nil,
               let data = try? Data(contentsOf: fileURL(org)),
               var history = try? Self.decoder.decode(IssueHistory.self, from: data),
               history.version == IssueHistory.currentVersion else {
@@ -383,7 +408,7 @@ final class IssueStore {
             records[id] = record
         }
         history.issues = records
-        histories[org] = history
+        setHistory(history, for: org)
         if migrated { writeFile(history) }
     }
 
@@ -442,7 +467,7 @@ extension IssueStore {
     /// Issues not yet indexed every time; the search for changed ones only
     /// once its interval (Settings › Sync) has passed since the last.
     func deepSync(_ org: String) async {
-        guard let api = auth.api, let history = histories[org], !deepSyncing.contains(org), !auth.shouldWaitForBudget(),
+        guard let api = auth.api, let history = boxes[org]?.value, !deepSyncing.contains(org), !auth.shouldWaitForBudget(),
               SyncSettings.isOn(.issueText) else { return }
         deepSyncing.insert(org)
         defer { deepSyncing.remove(org) }

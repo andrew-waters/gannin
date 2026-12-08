@@ -83,7 +83,7 @@ struct TriageWithClaudeSheet: View {
     @State private var writing = false
 
     private var board: Board? {
-        configs.config(for: org).workflow.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        configs.config(for: org).workflow.projectNumber.flatMap { projects.board(org: org, number: $0) }
     }
 
     /// Single-select fields claude may suggest: not Status, nor the field

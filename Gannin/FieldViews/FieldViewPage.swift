@@ -384,7 +384,7 @@ struct FieldViewPage: View {
     // MARK: Board
 
     private func board(_ view: FieldView) -> Board? {
-        view.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        view.projectNumber.flatMap { projects.board(org: org, number: $0) }
     }
 
     /// The view's own controls, across the top of it rather than in the

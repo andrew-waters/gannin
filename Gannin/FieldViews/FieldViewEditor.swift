@@ -146,7 +146,7 @@ struct FieldViewEditor: View {
     /// then the issue's own attributes.
     private var fieldKeys: [FieldKey] {
         guard let number = draft.projectNumber else { return [] }
-        let defined = (projects.cache(org: org, number: number)?.board.fields ?? [])
+        let defined = (projects.board(org: org, number: number)?.fields ?? [])
             .filter { ["SINGLE_SELECT", "ITERATION", "NUMBER", "DATE", "TEXT"].contains($0.dataType) }
             .map(\.name)
             .filter { $0 != "Title" }
