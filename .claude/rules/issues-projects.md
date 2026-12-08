@@ -19,7 +19,8 @@ paths:
 - Refetch open issues in full hourly or on Full Refresh only (`refetchOpen`): board moves don't touch `updatedAt`. Reading boards needs the `project` scope.
 - Unreadable outside repos come from the workload snapshot (`unreadableRepos`), never a fresh GitHub call. Until it has loaded, treat readability as unknown and skip the repo that round (`outsideRepoPlan`), so nothing is pruned on a guess.
 - Pages that let outside repos through use `repoExclusion`; Issue flow, Investments, Recap, Scorecards, Standup and the Weekly Digest call `excludesForIssueHistoryPages` so `outsideReposNotice` stays accurate. Keep new pages on the right side of that split.
-- Each org's `IssueHistory` lives in its own `IssueHistoryBox`, outside observation, with `tracked` the only observed property. Edit it in place through the box (`change`, `rewriteFieldValues`) and assign a fetched or loaded history through `setHistory`: copying the history out and writing it back invalidates every reader of every org.- `PullRequest.changedFiles` stays optional so old caches load (`lacksFileCounts`, `filledChangedFiles` backfill them).
+- Never copy an org's `IssueHistory` out of its `IssueHistoryBox` and write it back, or put a new box in for an org that already has one: the copy-out invalidates every reader of every org, and a new box leaves views reading the old one stale. Edit in place (`change`, `rewriteFieldValues`) and assign a fetched or loaded history through `setHistory`.
+- `PullRequest.changedFiles` stays optional so old caches load (`lacksFileCounts`, `filledChangedFiles` backfill them).
 
 ## Images on issues
 - GitHub has no attachment upload, so images are committed to `harness(covering:)` at `attachments/issues/<owner>/<name>/<date>-<id>/<file>` and linked `?raw=true`. Commit them before creating the issue, in one commit; the Create button naming them is the confirmation.
