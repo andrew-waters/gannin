@@ -632,10 +632,9 @@ private struct AgentStepInspector: View {
     @ViewBuilder
     private func timingSection(_ stage: Int) -> some View {
         let offered = workflow.timingChoices(forStageAt: stage, activity: activity)
-        // A timing written by hand that this activity doesn't offer stays visible and selectable.
-        let extra = workflow.timing(ofStageAt: stage).map { [$0] } ?? []
-        let choices = offered.isEmpty ? [] : offered + extra.filter { !offered.contains($0) }
-        if !choices.isEmpty, let current = workflow.timing(ofStageAt: stage), let positional = workflow.defaultTiming(ofStageAt: stage) {
+        if !offered.isEmpty, let current = workflow.timing(ofStageAt: stage), let positional = workflow.defaultTiming(ofStageAt: stage) {
+            // A timing written by hand that this activity doesn't offer stays visible and selectable.
+            let choices = offered + (offered.contains(current) ? [] : [current])
             Section {
                 Picker("When", selection: Binding(
                     get: { workflow.stages[stage].when.flatMap(AgentWorkflow.StageTiming.init(rawValue:)).flatMap { $0 == .session ? nil : $0 } },
@@ -650,7 +649,7 @@ private struct AgentStepInspector: View {
             } header: {
                 Text("This stage")
             } footer: {
-                Text("Applies to every step in the stage. By default a stage runs before the session if it sits above it, and after the PR opens if it sits below.")
+                Text("Applies to every step in the stage, and stays with the stage: a step moved into another stage takes that stage's timing. By default a stage runs before the session if it sits above it, and after the PR opens if it sits below.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
