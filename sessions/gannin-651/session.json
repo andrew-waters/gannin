@@ -1,6 +1,7 @@
 {
   "box" : "Anius",
   "branch" : "651-workflow-editor-has-no-control-for-when",
+  "finishedAt" : "2026-12-08T23:03:22Z",
   "issue" : "andrew-waters/gannin#651",
   "pullRequests" : [
 
