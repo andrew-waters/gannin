@@ -41,9 +41,9 @@ final class IssueStore {
         self.directory = directory
     }
 
-    /// The org's history. A reader depends on `tracked` (so it updates when
-    /// the history first arrives or is dropped) and on that org's box only,
-    /// so an edit to another org's issue doesn't invalidate it.
+    /// The org's history. A reader depends on `tracked` and on that org's
+    /// box. An edit to another org's issue doesn't invalidate it, but any
+    /// org's history arriving for the first time, or `clear`, does.
     func history(for org: String) -> IssueHistory? {
         _ = tracked
         return boxes[org]?.value
@@ -346,10 +346,13 @@ final class IssueStore {
         var changed: [IssueRecord] = []
         // The IDs are copied out first: iterating `issues` itself while
         // editing it would copy the whole dictionary on the first edit.
-        for id in Array(box.value.issues.keys) {
-            guard let index = box.value.issues[id]?.projectFields.firstIndex(where: { $0.projectNumber == projectNumber }) else { continue }
-            change(&box.value.issues[id]!.projectFields[index].values)
-            changed.append(box.value.issues[id]!)
+        // One edit of the box, so readers are told once rather than per issue.
+        box.edit { history in
+            for id in Array(history.issues.keys) {
+                guard let index = history.issues[id]?.projectFields.firstIndex(where: { $0.projectNumber == projectNumber }) else { continue }
+                change(&history.issues[id]!.projectFields[index].values)
+                changed.append(history.issues[id]!)
+            }
         }
         for record in changed { issueStore.update(record.id, org: org) { $0.applyHistoryEdits(of: record) } }
     }

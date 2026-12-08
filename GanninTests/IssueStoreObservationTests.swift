@@ -82,6 +82,37 @@ struct IssueStoreObservationTests {
         #expect(store.history(for: "acme")?.issues["b"]?.projectFields.first?.values["Status"] == .text("Ready"))
     }
 
+    @Test func rewritingABoardsFieldValuesInvalidatesOnlyThatOrgsReadersAndCoversEveryIssueOnIt() {
+        let (shared, directory) = scratch()
+        defer { try? FileManager.default.removeItem(at: directory); shared.clear() }
+        let store = loadedStore(shared, directory)
+        for id in ["a", "b"] {
+            store.recordFieldValue(org: "acme", issueID: id, projectNumber: 1, projectTitle: "Board", field: "Status", value: .text("Todo"))
+        }
+        store.recordFieldValue(org: "beta", issueID: "x", projectNumber: 1, projectTitle: "Board", field: "Status", value: .text("Todo"))
+
+        let rewritten = watch { _ = store.history(for: "acme") }
+        let otherOrg = watch { _ = store.history(for: "beta") }
+        store.rewriteFieldValues(org: "acme", projectNumber: 1) { $0["Status"] = .text("Ready") }
+
+        #expect(rewritten.fired)
+        #expect(!otherOrg.fired)
+        for id in ["a", "b"] {
+            #expect(store.history(for: "acme")?.issues[id]?.projectFields.first?.values["Status"] == .text("Ready"))
+        }
+        #expect(store.history(for: "beta")?.issues["x"]?.projectFields.first?.values["Status"] == .text("Todo"))
+    }
+
+    @Test func anotherOrgsHistoryArrivingFirstTimeInvalidatesEveryHistoryReader() {
+        let (shared, directory) = scratch()
+        defer { try? FileManager.default.removeItem(at: directory); shared.clear() }
+        let store = loadedStore(shared, directory)
+
+        let reader = watch { _ = store.history(for: "acme") }
+        store.setHistory(history("gamma", ["g"]), for: "gamma")
+        #expect(reader.fired)
+    }
+
     @Test func anEditToAnOrgWithNoHistoryChangesNothing() {
         let (shared, directory) = scratch()
         defer { try? FileManager.default.removeItem(at: directory); shared.clear() }

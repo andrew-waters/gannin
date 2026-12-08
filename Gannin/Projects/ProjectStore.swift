@@ -66,11 +66,13 @@ final class ProjectStore {
 
     // MARK: Reading caches
     //
-    // Each read depends on `cachedBoards` (so it updates when the board's
-    // cache first arrives or is dropped) and on the part of the board's box
-    // it reads. Use `board(org:number:)` when only the definition is shown:
-    // `cache(org:number:)` and `items(org:number:filter:)` read the items, so
-    // their readers update on every item edit.
+    // Each read depends on `cachedBoards` and on the part of the board's box
+    // it reads. An item edit invalidates only readers of that board's items,
+    // but any board's cache arriving for the first time, or `clear`, changes
+    // `cachedBoards` and so invalidates every reader. Use `board(org:number:)`
+    // when only the definition is shown: `cache(org:number:)` and
+    // `items(org:number:filter:)` read the items, so their readers update on
+    // every item edit.
 
     private func box(_ key: String) -> BoardCacheBox? {
         _ = cachedBoards
@@ -106,7 +108,7 @@ final class ProjectStore {
     func recordFieldValue(org: String, number: Int, itemID: String, field: String, value: IssueFieldValue?) {
         let key = Self.key(org, number)
         guard let box = boxes[key], box.itemsByID[itemID] != nil else { return }
-        box.itemsByID[itemID]?.values[field] = value
+        box.editItems { $0[itemID]?.values[field] = value }
         save(box.value, key: key)
     }
 
@@ -118,7 +120,9 @@ final class ProjectStore {
         guard let box = boxes[key] else { return }
         let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
         guard !matching.isEmpty else { return }
-        for id in matching { box.itemsByID[id]?.state = closed ? "CLOSED" : "OPEN" }
+        box.editItems { items in
+            for id in matching { items[id]?.state = closed ? "CLOSED" : "OPEN" }
+        }
         save(box.value, key: key)
     }
 
@@ -127,7 +131,7 @@ final class ProjectStore {
     func recordRemoved(org: String, number: Int, itemID: String) {
         let key = Self.key(org, number)
         guard let box = boxes[key], box.itemsByID[itemID] != nil else { return }
-        box.itemsByID[itemID] = nil
+        box.editItems { $0[itemID] = nil }
         save(box.value, key: key)
     }
 
@@ -150,7 +154,9 @@ final class ProjectStore {
         for (key, box) in boxes where key.hasPrefix(prefix) {
             let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
             guard !matching.isEmpty else { continue }
-            for id in matching { box.itemsByID[id]?.labels = resolved }
+            box.editItems { items in
+                for id in matching { items[id]?.labels = resolved }
+            }
             save(box.value, key: key)
         }
     }
@@ -175,7 +181,9 @@ final class ProjectStore {
         for (key, box) in boxes where key.hasPrefix(prefix) {
             let matching = box.itemsByID.values.filter { $0.contentID == contentID }.map(\.id)
             guard !matching.isEmpty else { continue }
-            for id in matching { box.itemsByID[id]?.assignees = assignees }
+            box.editItems { items in
+                for id in matching { items[id]?.assignees = assignees }
+            }
             save(box.value, key: key)
         }
     }

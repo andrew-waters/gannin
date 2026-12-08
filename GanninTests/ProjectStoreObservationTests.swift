@@ -108,6 +108,18 @@ struct ProjectStoreObservationTests {
         #expect(store.cache(org: "acme", number: 1)?.itemsByID["i2"] == nil)
     }
 
+    @Test func anotherBoardsCacheArrivingForTheFirstTimeInvalidatesEveryBoardReader() {
+        let directory = scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = loadedStore(directory)
+
+        let definition = watch { _ = store.board(org: "acme", number: 1) }
+        let items = watch { _ = store.items(org: "acme", number: 2, filter: "") }
+        store.setCache(cache(3, items: []), key: ProjectStore.key("acme", 3))
+        #expect(definition.fired)
+        #expect(items.fired)
+    }
+
     @Test func anEditToAMissingBoardOrItemChangesNothing() {
         let directory = scratch()
         defer { try? FileManager.default.removeItem(at: directory) }

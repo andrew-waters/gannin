@@ -12,4 +12,10 @@ final class IssueHistoryBox {
     init(_ value: IssueHistory) {
         self.value = value
     }
+
+    /// Changes the history in place. Readers are told once, however many
+    /// issues `body` touches.
+    func edit(_ body: (inout IssueHistory) -> Void) {
+        body(&value)
+    }
 }
