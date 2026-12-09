@@ -1,7 +1,7 @@
 import Foundation
 
 /// What every store that fetches a PR shares, so a PR is kept once.
-struct PullRequestCore: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct PullRequestCore: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -44,7 +44,7 @@ struct PullRequestCore: Codable, Hashable, Identifiable, Sendable {
 }
 
 /// What only the metrics fetch reads, kept beside the core.
-struct MetricsExtras: Codable, Hashable, Sendable {
+nonisolated struct MetricsExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched. The core's is the newest
     /// any store has seen, so it can't say whether these are current.
     var updatedAt: Date?
@@ -57,7 +57,7 @@ struct MetricsExtras: Codable, Hashable, Sendable {
 }
 
 /// What only the work log fetch reads, kept beside the core.
-struct WorkLogExtras: Codable, Hashable, Sendable {
+nonisolated struct WorkLogExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched (see `MetricsExtras`).
     var updatedAt: Date?
     let closedAt: Date?
@@ -69,7 +69,7 @@ struct WorkLogExtras: Codable, Hashable, Sendable {
 }
 
 /// What only the workload fetch reads, kept beside the core.
-struct WorkloadExtras: Codable, Hashable, Sendable {
+nonisolated struct WorkloadExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched. Open PRs are fetched again
     /// at the same `updatedAt` (their checks change without it moving), and
     /// the newer fetch wins.
@@ -90,7 +90,7 @@ struct WorkloadExtras: Codable, Hashable, Sendable {
     var requestedTeams: [String]?
 }
 
-struct StoredPullRequest: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct StoredPullRequest: Codable, Hashable, Identifiable, Sendable {
     /// The part of a stored PR one store owns.
     enum Slot { case metrics, workLog, workload }
 
@@ -103,6 +103,48 @@ struct StoredPullRequest: Codable, Hashable, Identifiable, Sendable {
     var workload: WorkloadExtras?
 
     var id: String { core.id }
+}
+
+/// What a workload save changes among an org's stored PRs, worked out away
+/// from the main actor against the PRs held when the save began.
+nonisolated struct PullRequestWorkloadDelta: Sendable {
+    struct Entry: Sendable {
+        let id: String
+        /// The PR as held when the delta was worked out; nil if none was.
+        let base: StoredPullRequest?
+        /// The fetched PR to merge in; nil when the entry only removes the
+        /// workload's part of a PR that left the snapshot.
+        let incoming: StoredPullRequest?
+        /// What the PR becomes on top of `base`; nil removes it.
+        let result: StoredPullRequest?
+    }
+
+    var entries: [Entry] = []
+
+    /// The merge of `incoming` into `base` and the prune of what `incoming`
+    /// leaves out, as `PullRequestStore.merge` and `prune(.workload)` would
+    /// do them, but only for the PRs they would change.
+    static func make(base: [String: StoredPullRequest], incoming: [StoredPullRequest]) -> Self {
+        var merged: [String: Entry] = [:]
+        var order: [String] = []
+        for pr in incoming {
+            // A PR listed twice merges onto its own earlier merge.
+            let existing = merged[pr.id]?.result ?? base[pr.id]
+            let next = existing.map { $0.merged(with: pr) } ?? pr
+            guard next != existing else { continue }
+            if merged[pr.id] == nil { order.append(pr.id) }
+            merged[pr.id] = Entry(id: pr.id, base: base[pr.id], incoming: pr, result: next)
+        }
+        var delta = Self(entries: order.compactMap { merged[$0] })
+        let kept = Set(incoming.map(\.id))
+        for (id, pr) in base where !kept.contains(id) {
+            var next = pr
+            next.remove(.workload)
+            guard next != pr else { continue }
+            delta.entries.append(Entry(id: id, base: pr, incoming: nil, result: next.isEmpty ? nil : next))
+        }
+        return delta
+    }
 }
 
 /// Every PR the app has fetched, per org and keyed by node ID, in one file
@@ -125,8 +167,8 @@ final class PullRequestStore {
     /// one, never from a placeholder: a store that held an empty copy and then
     /// saved would overwrite the file with less than it held.
     private var loaded: [String: [String: StoredPullRequest]] = [:]
-    /// Bumped by `clear()`, so a `prepare` that began before it can't bring
-    /// back what was cleared.
+    /// Bumped by `clear()` and `clear(_:)`, so a `prepare` or a save's `apply`
+    /// that began before it can't bring back what was cleared.
     private var epoch = 0
     /// Saves waiting for a burst of writes to end, by org.
     private var delayedSaves: [String: SaveCoalescer] = [:]
@@ -178,6 +220,52 @@ final class PullRequestStore {
         save(org)
     }
 
+    /// The org's PRs and the store's epoch, for working out a change away from
+    /// the main actor that `apply` then installs. Hold the dictionary only
+    /// until the work is done: while a copy is alive, `apply`'s first write
+    /// copies the whole dictionary on the main actor.
+    func capture(org: String) -> (held: [String: StoredPullRequest], epoch: Int) {
+        (load(org), epoch)
+    }
+
+    /// Installs what a workload save worked out against the PRs `capture`
+    /// returned, PR by PR. A PR that has changed since, by an edit or another
+    /// store's merge, is merged afresh with what's held now, keeping its core
+    /// and workload part if they are the ones that changed, so an edit made
+    /// meanwhile isn't overwritten by the older fetch. Does nothing and
+    /// returns false when the store was cleared since `epoch`.
+    @discardableResult
+    func apply(_ delta: PullRequestWorkloadDelta, org: String, epoch started: Int) -> Bool {
+        guard epoch == started else { return false }
+        guard !delta.entries.isEmpty else { return true }
+        _ = load(org)
+        var changed = false
+        for entry in delta.entries {
+            let current = loaded[org]?[entry.id]
+            var next = entry.result
+            if current != entry.base {
+                if let incoming = entry.incoming {
+                    var redone = current.map { $0.merged(with: incoming) } ?? incoming
+                    if let current {
+                        if current.core != entry.base?.core { redone.core = current.core }
+                        if current.workload != entry.base?.workload { redone.workload = current.workload }
+                    }
+                    next = redone
+                } else if var pruned = current {
+                    pruned.remove(.workload)
+                    next = pruned.isEmpty ? nil : pruned
+                } else {
+                    next = nil
+                }
+            }
+            guard next != current else { continue }
+            loaded[org]?[entry.id] = next
+            changed = true
+        }
+        if changed { save(org) }
+        return true
+    }
+
     /// Hands any save still waiting to the writer and blocks until it has
     /// written everything handed over; at quit, where nothing can await.
     func flush() {
@@ -224,6 +312,9 @@ final class PullRequestStore {
     /// Removes what one store fetched, in every org, and any PR left with
     /// nothing from a store. The other stores' parts stay.
     func clear(_ slot: StoredPullRequest.Slot) {
+        // A workload save working out its change against what was held before
+        // this must not install it over the cleared part.
+        epoch += 1
         // Orgs held but not yet written have no file to list.
         for org in Set(cache.orgs()).union(loaded.keys) {
             var held = load(org)
@@ -263,7 +354,7 @@ final class PullRequestStore {
     }
 }
 
-extension StoredPullRequest {
+nonisolated extension StoredPullRequest {
     mutating func remove(_ slot: Slot) {
         switch slot {
         case .metrics: metrics = nil

@@ -72,17 +72,17 @@ struct OrgSnapshotCacheTests {
         var warnings: [String] = []
     }
 
-    @Test func everyWorkloadFieldOfAPullRequestRoundTripsThroughTheStore() {
+    @Test func everyWorkloadFieldOfAPullRequestRoundTripsThroughTheStore() async {
         let original = pr("a", state: "MERGED")
         #expect(StoredPullRequest(workload: original).workloadPullRequest == original)
     }
 
-    @Test func aSavedSnapshotLoadsWithItsPullRequestsInOrderAndHoldsNoneInItsFile() {
+    @Test func aSavedSnapshotLoadsWithItsPullRequestsInOrderAndHoldsNoneInItsFile() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let saved = snapshot(open: [pr("b"), pr("a")], merged: [pr("m", state: "MERGED")])
-        cache(dir, store).save(saved)
+        await cache(dir, store).save(saved)
 
         let loaded = cache(dir, store).load("acme")
         #expect(loaded?.openPullRequests.map(\.id) == ["b", "a"])
@@ -94,7 +94,7 @@ struct OrgSnapshotCacheTests {
         #expect(file["mergedPullRequests"] == nil)
     }
 
-    @Test func aSnapshotFromBeforeTheStoreMovesItsPullRequestsIntoIt() throws {
+    @Test func aSnapshotFromBeforeTheStoreMovesItsPullRequestsIntoIt() async throws {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
@@ -114,53 +114,53 @@ struct OrgSnapshotCacheTests {
         #expect(cache(dir, store).load("acme")?.openPullRequests == open)
     }
 
-    @Test func aSnapshotWhoseStoreWasClearedIsDropped() {
+    @Test func aSnapshotWhoseStoreWasClearedIsDropped() async {
         let dir = directory()
         let folder = uniqueFolder()
         let store = PullRequestStore(folder: folder)
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
-        cache(dir, store).save(snapshot(open: [pr("a")]))
+        await cache(dir, store).save(snapshot(open: [pr("a")]))
         store.clear()
         // The folder goes on the writer's queue; a second store reads it.
         store.flush()
         #expect(cache(dir, PullRequestStore(folder: folder)).load("acme") == nil)
     }
 
-    @Test func aPullRequestThatLeavesTheSnapshotLosesOnlyTheWorkloadsPart() {
+    @Test func aPullRequestThatLeavesTheSnapshotLosesOnlyTheWorkloadsPart() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let cache = cache(dir, store)
-        cache.save(snapshot(open: [pr("a"), pr("b")]))
+        await cache.save(snapshot(open: [pr("a"), pr("b")]))
         var withMetrics = store.pullRequests(org: "acme")["a"]!
         withMetrics.metrics = MetricsExtras(updatedAt: nil, firstCommitAt: nil, readyAt: nil, reviews: [], reviewRequests: [])
         store.merge([withMetrics], org: "acme")
 
-        cache.save(snapshot(open: []))
+        await cache.save(snapshot(open: []))
         let held = store.pullRequests(org: "acme")
         #expect(held["a"]?.workload == nil)
         #expect(held["a"]?.metrics != nil)
         #expect(held["b"] == nil)
     }
 
-    @Test func aFetchAtTheSameUpdatedAtReplacesTheHeldChecks() {
+    @Test func aFetchAtTheSameUpdatedAtReplacesTheHeldChecks() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let cache = cache(dir, store)
-        cache.save(snapshot(open: [pr("a", checks: .pending)]))
-        cache.save(snapshot(open: [pr("a", checks: .success)]))
+        await cache.save(snapshot(open: [pr("a", checks: .pending)]))
+        await cache.save(snapshot(open: [pr("a", checks: .success)]))
         #expect(store.pullRequests(org: "acme")["a"]?.workloadPullRequest?.checks == .success)
     }
 
-    @Test func anOptimisticUpdateIsWrittenThroughToTheStore() {
+    @Test func anOptimisticUpdateIsWrittenThroughToTheStore() async {
         let dir = directory()
         let folder = uniqueFolder()
         let store = PullRequestStore(folder: folder)
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let cache = cache(dir, store)
         var changed = pr("a")
-        cache.save(snapshot(open: [changed]))
+        await cache.save(snapshot(open: [changed]))
         changed.requestedReviewers.append(Person(login: "new", name: nil, avatarUrl: nil))
         changed.reviewRequestedAt["new"] = at(20)
         cache.update(changed, org: "acme")
@@ -171,12 +171,12 @@ struct OrgSnapshotCacheTests {
         #expect(reloaded?.reviewRequestedAt["new"] == at(20))
     }
 
-    @Test func clearingTheSnapshotsKeepsWhatTheOtherStoresFetched() {
+    @Test func clearingTheSnapshotsKeepsWhatTheOtherStoresFetched() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let cache = cache(dir, store)
-        cache.save(snapshot(open: [pr("a")]))
+        await cache.save(snapshot(open: [pr("a")]))
         var shared = store.pullRequests(org: "acme")["a"]!
         shared.workLog = WorkLogExtras(updatedAt: nil, closedAt: nil, mergedBy: nil, commits: [], reviews: [], isDraft: nil, closingIssues: [])
         store.merge([shared], org: "acme")
@@ -189,18 +189,18 @@ struct OrgSnapshotCacheTests {
 
     // MARK: Issues
 
-    @Test func everyWorkloadFieldOfAnIssueRoundTripsThroughTheStore() {
+    @Test func everyWorkloadFieldOfAnIssueRoundTripsThroughTheStore() async {
         let original = issue("a")
         #expect(StoredIssue(workload: original).workloadIssue == original)
     }
 
-    @Test func aSavedSnapshotLoadsItsIssuesInOrderAndHoldsNoneInItsFile() {
+    @Test func aSavedSnapshotLoadsItsIssuesInOrderAndHoldsNoneInItsFile() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let saved = snapshot(issues: [issue("b"), issue("a")])
         let writer = cache(dir, store)
-        writer.save(saved)
+        await writer.save(saved)
         // `cache` makes a store per call, and a second one reads the file.
         writer.issues.flush()
 
@@ -210,7 +210,7 @@ struct OrgSnapshotCacheTests {
         #expect(json(dir.appending(path: "acme.json"))["storedIssueIDs"] as? [String] == ["b", "a"])
     }
 
-    @Test func aSnapshotFromBeforeTheStoreMovesItsIssuesIntoIt() throws {
+    @Test func aSnapshotFromBeforeTheStoreMovesItsIssuesIntoIt() async throws {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
@@ -230,12 +230,12 @@ struct OrgSnapshotCacheTests {
         #expect(cache(dir, store).load("acme")?.issues == issues)
     }
 
-    @Test func aSnapshotWhoseIssueStoreWasClearedIsDropped() {
+    @Test func aSnapshotWhoseIssueStoreWasClearedIsDropped() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let writer = cache(dir, store)
-        writer.save(snapshot(issues: [issue("a")]))
+        await writer.save(snapshot(issues: [issue("a")]))
         writer.issues.flush()
         let cleared = SharedIssueStore(folder: issueFolder)
         cleared.clear()
@@ -243,12 +243,12 @@ struct OrgSnapshotCacheTests {
         #expect(cache(dir, store).load("acme") == nil)
     }
 
-    @Test func anIssueTheHistorySawClosedIsLeftOutOfTheWorkloadNotTreatedAsMissing() {
+    @Test func anIssueTheHistorySawClosedIsLeftOutOfTheWorkloadNotTreatedAsMissing() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let writer = cache(dir, store)
-        writer.save(snapshot(issues: [issue("a"), issue("b")]))
+        await writer.save(snapshot(issues: [issue("a"), issue("b")]))
         writer.issues.flush()
 
         let issues = SharedIssueStore(folder: issueFolder)
@@ -263,13 +263,13 @@ struct OrgSnapshotCacheTests {
         #expect(cache(dir, store).load("acme")?.issues.map(\.id) == ["b"])
     }
 
-    @Test func anIssueThatLeavesTheSnapshotLosesOnlyTheWorkloadsPart() {
+    @Test func anIssueThatLeavesTheSnapshotLosesOnlyTheWorkloadsPart() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let issues = SharedIssueStore(folder: issueFolder)
         let c = OrgSnapshotCache(directory: dir, pullRequests: store, issues: issues)
-        c.save(snapshot(issues: [issue("a"), issue("b")]))
+        await c.save(snapshot(issues: [issue("a"), issue("b")]))
         var withHistory = issues.issues(org: "acme")["a"]!
         withHistory.history = HistoryIssueExtras(
             updatedAt: at(10), issueType: nil, milestone: nil, parentID: nil, stateReason: nil, statusChanges: [], assignedAt: [],
@@ -277,46 +277,46 @@ struct OrgSnapshotCacheTests {
         )
         issues.merge([withHistory], org: "acme")
 
-        c.save(snapshot(issues: []))
+        await c.save(snapshot(issues: []))
         let held = issues.issues(org: "acme")
         #expect(held["a"]?.workload == nil)
         #expect(held["a"]?.history != nil)
         #expect(held["b"] == nil)
     }
 
-    @Test func anIssueCarriedOverUnchangedDoesNotUndoALabelEditMadeSinceTheLastFetch() {
+    @Test func anIssueCarriedOverUnchangedDoesNotUndoALabelEditMadeSinceTheLastFetch() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let issues = SharedIssueStore(folder: issueFolder)
         let c = OrgSnapshotCache(directory: dir, pullRequests: store, issues: issues)
         let carried = snapshot(issues: [issue("a")])
-        c.save(carried)
+        await c.save(carried)
         issues.update("a", org: "acme") { $0.setLabels(["bug", "edited"]) }
 
         // A changes-only refresh that didn't fetch the issue saves it as it was.
-        c.save(carried)
+        await c.save(carried)
         #expect(issues.issues(org: "acme")["a"]?.core.labels.map(\.name) == ["bug", "edited"])
 
         // One that fetched it at a new updatedAt replaces the edit.
-        c.save(snapshot(issues: [issue("a", updated: 20)]))
+        await c.save(snapshot(issues: [issue("a", updated: 20)]))
         #expect(issues.issues(org: "acme")["a"]?.core.labels.map(\.name) == ["bug"])
     }
 
-    @Test func anIssueCarriedOverUnchangedDoesNotUndoAnAssigneeEditMadeSinceTheLastFetch() {
+    @Test func anIssueCarriedOverUnchangedDoesNotUndoAnAssigneeEditMadeSinceTheLastFetch() async {
         let dir = directory()
         let store = PullRequestStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: dir); store.clear(); SharedIssueStore(folder: issueFolder).clear() }
         let issues = SharedIssueStore(folder: issueFolder)
         let c = OrgSnapshotCache(directory: dir, pullRequests: store, issues: issues)
         let carried = snapshot(issues: [issue("a")])
-        c.save(carried)
+        await c.save(carried)
         issues.update("a", org: "acme") { $0.setAssignees([Person(login: "sam", name: nil, avatarUrl: nil)]) }
 
-        c.save(carried)
+        await c.save(carried)
         #expect(issues.issues(org: "acme")["a"]?.core.assignees.map(\.login) == ["sam"])
 
-        c.save(snapshot(issues: [issue("a", updated: 20)]))
+        await c.save(snapshot(issues: [issue("a", updated: 20)]))
         #expect(issues.issues(org: "acme")["a"]?.core.assignees.map(\.login) == ["kim"])
     }
 }

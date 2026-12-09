@@ -48,22 +48,22 @@ struct OrgStoreObservationTests {
         return probe
     }
 
-    private func loadedStore(_ directory: URL, pullRequests: PullRequestStore, issues: SharedIssueStore) -> OrgStore {
+    private func loadedStore(_ directory: URL, pullRequests: PullRequestStore, issues: SharedIssueStore) async -> OrgStore {
         let cache = OrgSnapshotCache(directory: directory, pullRequests: pullRequests, issues: issues)
-        cache.save(snapshot("acme", pullRequests: ["a", "b"], issues: ["i"]))
-        cache.save(snapshot("beta", pullRequests: ["x"]))
+        await cache.save(snapshot("acme", pullRequests: ["a", "b"], issues: ["i"]))
+        await cache.save(snapshot("beta", pullRequests: ["x"]))
         let store = OrgStore(auth: AuthStore(), activity: SyncActivity(), database: UserDatabase(), cache: cache)
         store.loadCached("acme")
         store.loadCached("beta")
         return store
     }
 
-    @Test func editingOnePRInvalidatesOnlyItsReadersAndItsOrgsWholeOrgReaders() {
+    @Test func editingOnePRInvalidatesOnlyItsReadersAndItsOrgsWholeOrgReaders() async {
         let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
         let pullRequests = PullRequestStore(folder: uniqueFolder())
         let issues = SharedIssueStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
-        let store = loadedStore(directory, pullRequests: pullRequests, issues: issues)
+        let store = await loadedStore(directory, pullRequests: pullRequests, issues: issues)
 
         let edited = watch { _ = store.pullRequest(id: "a", org: "acme") }
         let sibling = watch { _ = store.pullRequest(id: "b", org: "acme") }
@@ -90,12 +90,12 @@ struct OrgStoreObservationTests {
         #expect(store.pullRequest(id: "b", org: "acme")?.requestedReviewers.isEmpty == true)
     }
 
-    @Test func editingAnIssuesAssigneesLeavesPRAndMemberReadersAlone() {
+    @Test func editingAnIssuesAssigneesLeavesPRAndMemberReadersAlone() async {
         let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
         let pullRequests = PullRequestStore(folder: uniqueFolder())
         let issues = SharedIssueStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
-        let store = loadedStore(directory, pullRequests: pullRequests, issues: issues)
+        let store = await loadedStore(directory, pullRequests: pullRequests, issues: issues)
 
         let single = watch { _ = store.pullRequest(id: "a", org: "acme") }
         let list = watch { _ = store.openPullRequests(for: "acme") }
@@ -117,12 +117,12 @@ struct OrgStoreObservationTests {
         #expect(store.revision(for: "beta") == otherRevision)
     }
 
-    @Test func anEditStillReachesTheSharedPullRequestStore() {
+    @Test func anEditStillReachesTheSharedPullRequestStore() async {
         let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
         let pullRequests = PullRequestStore(folder: uniqueFolder())
         let issues = SharedIssueStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
-        let store = loadedStore(directory, pullRequests: pullRequests, issues: issues)
+        let store = await loadedStore(directory, pullRequests: pullRequests, issues: issues)
 
         store.updatePullRequest("a", org: "acme") { $0.requestedReviewers = [person("lee")] }
 
@@ -150,13 +150,13 @@ struct OrgStoreObservationTests {
         #expect(box.pullRequest(id: "b") == nil)
     }
 
-    @Test func addingAnOrgInvalidatesAReaderWaitingForIt() {
+    @Test func addingAnOrgInvalidatesAReaderWaitingForIt() async {
         let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
         let pullRequests = PullRequestStore(folder: uniqueFolder())
         let issues = SharedIssueStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
         let cache = OrgSnapshotCache(directory: directory, pullRequests: pullRequests, issues: issues)
-        cache.save(snapshot("acme", pullRequests: ["a"]))
+        await cache.save(snapshot("acme", pullRequests: ["a"]))
         let store = OrgStore(auth: AuthStore(), activity: SyncActivity(), database: UserDatabase(), cache: cache)
 
         let waiting = watch { _ = store.pullRequest(id: "a", org: "acme") }

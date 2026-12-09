@@ -37,7 +37,7 @@ struct Organisation: Codable, Hashable, Identifiable {
     }
 }
 
-struct Team: Codable, Hashable, Identifiable {
+nonisolated struct Team: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let slug: String
     let name: String
@@ -50,7 +50,7 @@ nonisolated struct IssueLabel: Codable, Hashable {
 }
 
 /// Lightweight pointer from a PR to an issue it closes, or the reverse.
-struct LinkedItem: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct LinkedItem: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -60,7 +60,7 @@ struct LinkedItem: Codable, Hashable, Identifiable, Sendable {
 }
 
 /// One reviewer on a PR and where their review stands.
-struct ReviewerEntry: Hashable, Identifiable {
+nonisolated struct ReviewerEntry: Hashable, Identifiable {
     enum Standing: Hashable {
         /// Asked, and hasn't reviewed since.
         case waiting
@@ -96,7 +96,7 @@ struct ReviewerEntry: Hashable, Identifiable {
     var id: String { person.login }
 }
 
-struct PullRequest: Codable, Hashable, Identifiable {
+nonisolated struct PullRequest: Codable, Hashable, Identifiable, Sendable {
     enum ReviewState: String, Codable, Sendable {
         case approved = "APPROVED"
         case changesRequested = "CHANGES_REQUESTED"
@@ -180,7 +180,7 @@ struct PullRequest: Codable, Hashable, Identifiable {
     }
 }
 
-struct Issue: Codable, Hashable, Identifiable {
+nonisolated struct Issue: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -199,7 +199,7 @@ struct Issue: Codable, Hashable, Identifiable {
 
 /// Everything fetched for one org. Persisted to disk so the last view is
 /// available instantly on launch, and so refreshes only fetch what changed.
-struct OrgSnapshot: Codable {
+nonisolated struct OrgSnapshot: Codable, Sendable {
     let orgLogin: String
     /// When the latest refresh started; the next one fetches changes since.
     let fetchedAt: Date
@@ -263,7 +263,7 @@ struct OrgSnapshot: Codable {
     }
 }
 
-struct Comment: Codable, Hashable, Identifiable {
+nonisolated struct Comment: Codable, Hashable, Identifiable, Sendable {
     let url: URL
     let author: Person?
     let body: String
@@ -274,7 +274,7 @@ struct Comment: Codable, Hashable, Identifiable {
 
 /// The heavier fields of an issue or PR, fetched when it is opened rather
 /// than for every item in a snapshot.
-struct ItemDetail: Codable, Hashable {
+nonisolated struct ItemDetail: Codable, Hashable, Sendable {
     enum CheckState: String, Codable, Sendable {
         case success = "SUCCESS"
         case failure = "FAILURE"

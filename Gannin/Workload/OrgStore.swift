@@ -30,7 +30,7 @@ final class OrgStore {
     @ObservationIgnored var outsideRepos: (_ org: String) -> Set<String> = { _ in [] }
 
     /// Stars are kept in the synced `UserDatabase`.
-    init(auth: AuthStore, activity: SyncActivity, database: UserDatabase, cache: OrgSnapshotCache = OrgSnapshotCache()) {
+    init(auth: AuthStore, activity: SyncActivity, database: UserDatabase, cache: OrgSnapshotCache = .shared) {
         self.auth = auth
         self.activity = activity
         self.database = database
@@ -225,7 +225,9 @@ final class OrgStore {
             )
             setSnapshot(snapshot, for: login)
             errors[login] = nil
-            cache.save(snapshot)
+            // Suspends while the save works off the main actor; `refreshing`
+            // stays set, so no second refresh of this org starts meanwhile.
+            await cache.save(snapshot)
             run.finish()
         } catch is CancellationError {
             run.finish()
