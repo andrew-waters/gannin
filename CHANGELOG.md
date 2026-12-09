@@ -9,10 +9,6 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ## [Unreleased]
 
-### Fixed
-- Finishing a review now also ends the specialists its workflow still had running, and a workflow finished part-way starts no more steps. They kept running unseen, as finishing closed the tab they show in
-- Gannin Remote stays connected when opening a session, fits session snapshots within the frame limit, refreshes permission choices as they draw, and prevents queued actions after a phone is revoked or disconnected
-
 ### Added
 - The Inbox marks a PR that is stacked with another PR in it with a stack icon after its title; hover it for the PRs it merges after and the ones that merge after it. It reads the PR's branches and its "Depends on", "Blocked by" or "Needs" lines, and leaves out a PR it names that isn't in the Inbox, since that one may have merged. The Inbox now asks GitHub for each of its PRs' branches and description once, as it does for their checks
 - A review's button row has **Review Stack**, beside Explain, so a PR already being reviewed can be reviewed with the PRs it's stacked with without going back to its drawer. The review that's open is kept as it is
@@ -41,6 +37,8 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - The Overview's attention list (Act now, Today, Keep an eye on) finds the workflows that are red on their default branch without working out every Actions insight each time the page redraws, which shortens the pause when its rows change.
 - The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
 - A comment you add to a PR review on a line that a later push removes from the diff no longer blocks posting. It's shown at the top of its file as one that won't be posted, with the button to remove it, and is left out of what Post Review sends
+- Finishing a review now also ends the specialists its workflow still had running, and a workflow finished part-way starts no more steps. Until now they kept running after the review was finished
+- Gannin Remote stays connected when opening a session, fits session snapshots within the frame limit, refreshes permission choices as they draw, and prevents queued actions after a phone is revoked or disconnected
 
 ## [0.0.7] - 2026-12-02
 
