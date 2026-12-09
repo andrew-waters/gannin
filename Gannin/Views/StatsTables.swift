@@ -77,108 +77,94 @@ struct PeopleStatsTable: View {
                 id: "person", title: "Person", help: "Org members with PRs or review requests in the window",
                 width: nil, minWidth: 180,
                 sortKey: { .text($0.name.lowercased()) },
-                cell: { row in
-                    AnyView(HStack(spacing: 8) {
-                        Avatar(url: row.person.avatarUrl, size: 22)
-                        Text(row.person.displayName).lineLimit(1)
-                        if row.reviewer?.needsAttention == true {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                                .help("Answers under half their review requests, or takes over a day at the median")
-                                .accessibilityLabel("Slow or unresponsive reviewer")
-                        }
-                    })
+                content: { row in
+                    .person(avatar: row.person.avatarUrl, name: row.person.displayName, needsAttention: row.reviewer?.needsAttention == true)
                 }
             ),
             StatsColumn(
                 id: "merged", title: "Merged", help: "PRs they authored that merged in the window",
                 width: 76, group: "Authoring",
                 sortKey: { .number(Double($0.merged)) },
-                cell: { row in
-                    AnyView(NumberCell(text: "\(row.merged)", dimmed: row.merged == 0)
-                        .help("\(row.merged) PRs they authored were merged in the last \(days) days"))
+                content: { row in
+                    .number("\(row.merged)", dimmed: row.merged == 0, help: "\(row.merged) PRs they authored were merged in the last \(days) days")
                 }
             ),
             StatsColumn(
                 id: "cycle", title: "Cycle", help: "Median first commit to merge on their PRs",
                 width: 140, group: "Authoring",
                 sortKey: { .number($0.cycle) },
-                cell: { row in
-                    AnyView(BarCell(value: row.author?.cycleTime.median, scale: cycleScale)
-                        .help(Self.durationHelp("Median cycle time (first commit to merge) of their PRs", row.author?.cycleTime)))
+                content: { row in
+                    .bar(row.author?.cycleTime.median, full: cycleScale.full,
+                         help: Self.durationHelp("Median cycle time (first commit to merge) of their PRs", row.author?.cycleTime))
                 }
             ),
             StatsColumn(
                 id: "ttfr", title: "TTFR", help: "Median time their PRs waited for a first review",
                 width: 140, group: "Authoring",
                 sortKey: { .number($0.ttfr) },
-                cell: { row in
-                    AnyView(BarCell(value: row.author?.timeToFirstReview.median, scale: ttfrScale)
-                        .help(Self.durationHelp("Median time their PRs waited for a first review", row.author?.timeToFirstReview)))
+                content: { row in
+                    .bar(row.author?.timeToFirstReview.median, full: ttfrScale.full,
+                         help: Self.durationHelp("Median time their PRs waited for a first review", row.author?.timeToFirstReview))
                 }
             ),
             StatsColumn(
                 id: "size", title: "Size", help: "Median lines changed (added plus removed) per merged PR",
                 width: 130, group: "Authoring",
                 sortKey: { .number($0.lines) },
-                cell: { row in
-                    AnyView(BarCell(value: row.author?.size.medianLines.map(Double.init), scale: sizeScale, format: { Int($0).formatted() })
-                        .help(Self.sizeHelp(row.author)))
+                content: { row in
+                    .bar(row.author?.size.medianLines.map(Double.init), full: sizeScale.full, format: .count, help: Self.sizeHelp(row.author))
                 }
             ),
             StatsColumn(
                 id: "files", title: "Files", help: "Median files changed per merged PR",
                 width: 60, group: "Authoring",
                 sortKey: { .number($0.files) },
-                cell: { row in
-                    AnyView(NumberCell(text: row.author?.size.medianFiles.map { $0.formatted() } ?? "-", dimmed: row.author?.size.medianFiles == nil)
-                        .help(Self.filesHelp(row.author)))
+                content: { row in
+                    .number(row.author?.size.medianFiles.map { $0.formatted() } ?? "-", dimmed: row.author?.size.medianFiles == nil, help: Self.filesHelp(row.author))
                 }
             ),
             StatsColumn(
                 id: "reviewed", title: "Reviewed", help: "Other people's merged PRs they reviewed",
                 width: 88, group: "Reviewing",
                 sortKey: { .number(Double($0.reviewed)) },
-                cell: { row in
-                    AnyView(NumberCell(text: "\(row.reviewed)", dimmed: row.reviewed == 0)
-                        .help("They reviewed \(row.reviewed) of other people's PRs merged in the last \(days) days"))
+                content: { row in
+                    .number("\(row.reviewed)", dimmed: row.reviewed == 0, help: "They reviewed \(row.reviewed) of other people's PRs merged in the last \(days) days")
                 }
             ),
             StatsColumn(
                 id: "asked", title: "Asked", help: "Review requests on PRs merged in the window, withdrawn ones excluded",
                 width: 72, group: "Reviewing",
                 sortKey: { .number(Double($0.asked)) },
-                cell: { row in
-                    AnyView(NumberCell(text: "\(row.asked)", dimmed: row.asked == 0)
-                        .help("Asked to review \(row.asked) times on PRs merged in the last \(days) days (withdrawn requests not counted)"))
+                content: { row in
+                    .number("\(row.asked)", dimmed: row.asked == 0, help: "Asked to review \(row.asked) times on PRs merged in the last \(days) days (withdrawn requests not counted)")
                 }
             ),
             StatsColumn(
                 id: "answered", title: "Answered", help: "Share of their requests reviewed before the PR merged",
                 width: 90, group: "Reviewing",
                 sortKey: { .number($0.answered) },
-                cell: { row in
-                    AnyView(NumberCell(
-                        text: row.reviewer?.responseRate.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "-",
-                        dimmed: row.reviewer?.responseRate == nil
+                content: { row in
+                    .number(
+                        row.reviewer?.responseRate.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "-",
+                        dimmed: row.reviewer?.responseRate == nil,
+                        help: row.reviewer.map { "Reviewed \($0.answered) of \($0.requested) requests before the PR merged" } ?? "Not asked to review"
                     )
-                    .help(row.reviewer.map { "Reviewed \($0.answered) of \($0.requested) requests before the PR merged" } ?? "Not asked to review"))
                 }
             ),
             StatsColumn(
                 id: "response", title: "Response", help: "Median time from being asked to their review",
                 width: 140, group: "Reviewing",
                 sortKey: { .number($0.response) },
-                cell: { row in
-                    AnyView(BarCell(value: row.reviewer?.responseTime.median, scale: responseScale)
-                        .help(Self.durationHelp("Median time from being asked to their review", row.reviewer?.responseTime)))
+                content: { row in
+                    .bar(row.reviewer?.responseTime.median, full: responseScale.full,
+                         help: Self.durationHelp("Median time from being asked to their review", row.reviewer?.responseTime))
                 }
             ),
             StatsColumn(
                 id: "waiting", title: "Waiting", help: "Open PRs waiting on their review now, and the oldest wait",
                 width: 130, group: "Reviewing",
                 sortKey: { .number($0.waiting) },
-                cell: { row in AnyView(WaitingCell(reviewer: row.reviewer)) }
+                content: { row in .waiting(pending: row.reviewer?.pending ?? 0, oldestSince: row.reviewer?.oldestPendingSince) }
             ),
         ]
     }
@@ -223,6 +209,11 @@ struct BarScale {
         let sorted = values.sorted()
         let index = Int((Double(max(sorted.count - 1, 0)) * 0.9).rounded())
         full = max(sorted.isEmpty ? 1 : sorted[index], 1)
+    }
+
+    /// A scale whose full width is already known, as a cell's values carry it.
+    init(full: TimeInterval) {
+        self.full = full
     }
 
     func fraction(_ value: TimeInterval) -> Double {
@@ -276,15 +267,15 @@ struct NumberCell: View {
 }
 
 struct WaitingCell: View {
-    let reviewer: ReviewerMetrics?
+    let pending: Int
+    let oldestSince: Date?
 
     var body: some View {
-        let pending = reviewer?.pending ?? 0
         HStack(spacing: 4) {
             Text("\(pending)")
                 .foregroundStyle(pending == 0 ? .tertiary : .primary)
-            if let since = reviewer?.oldestPendingSince {
-                Text("· oldest \(Date.now.timeIntervalSince(since).compactDuration)")
+            if let oldestSince {
+                Text("· oldest \(Date.now.timeIntervalSince(oldestSince).compactDuration)")
                     .foregroundStyle(.secondary)
             }
         }
@@ -294,10 +285,10 @@ struct WaitingCell: View {
     }
 
     private var help: String {
-        guard let reviewer, reviewer.pending > 0, let since = reviewer.oldestPendingSince else {
+        guard pending > 0, let oldestSince else {
             return "No open PRs waiting on their review"
         }
-        return "\(reviewer.pending) open PR\(reviewer.pending == 1 ? "" : "s") waiting on their review. The oldest asked them \(since.formatted(.relative(presentation: .named)))."
+        return "\(pending) open PR\(pending == 1 ? "" : "s") waiting on their review. The oldest asked them \(oldestSince.formatted(.relative(presentation: .named)))."
     }
 }
 

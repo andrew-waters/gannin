@@ -18,7 +18,55 @@ struct StatsColumn<Row> {
     /// Consecutive columns with the same group share a header above them.
     var group: String?
     let sortKey: (Row) -> StatsSortKey
-    let cell: (Row) -> AnyView
+    let cell: Cell
+
+    /// How a column draws a row's cell: as comparable values, which lets the
+    /// table skip unchanged rows, or as a view it can't compare.
+    enum Cell {
+        case content((Row) -> StatsCellContent)
+        case view((Row) -> AnyView)
+    }
+
+    /// A column whose cell is an opaque view. Prefer the `content` form.
+    init(
+        id: String, title: String, help: String, width: CGFloat? = nil, minWidth: CGFloat = 0,
+        alignment: Alignment = .leading, group: String? = nil,
+        sortKey: @escaping (Row) -> StatsSortKey, cell: @escaping (Row) -> AnyView
+    ) {
+        self.init(id: id, title: title, help: help, width: width, minWidth: minWidth, alignment: alignment, group: group, sortKey: sortKey, source: .view(cell))
+    }
+
+    /// A column whose cell is plain values, so rows can be compared.
+    init(
+        id: String, title: String, help: String, width: CGFloat? = nil, minWidth: CGFloat = 0,
+        alignment: Alignment = .leading, group: String? = nil,
+        sortKey: @escaping (Row) -> StatsSortKey, content: @escaping (Row) -> StatsCellContent
+    ) {
+        self.init(id: id, title: title, help: help, width: width, minWidth: minWidth, alignment: alignment, group: group, sortKey: sortKey, source: .content(content))
+    }
+
+    private init(
+        id: String, title: String, help: String, width: CGFloat?, minWidth: CGFloat,
+        alignment: Alignment, group: String?, sortKey: @escaping (Row) -> StatsSortKey, source: Cell
+    ) {
+        self.id = id
+        self.title = title
+        self.help = help
+        self.width = width
+        self.minWidth = minWidth
+        self.alignment = alignment
+        self.group = group
+        self.sortKey = sortKey
+        self.cell = source
+    }
+
+    /// The cell as a view, for rows that aren't compared.
+    func view(_ row: Row) -> AnyView {
+        switch cell {
+        case .view(let make): make(row)
+        case .content(let make): AnyView(StatsCellView(content: make(row)))
+        }
+    }
 }
 
 struct StatsSort: Equatable {
@@ -55,7 +103,23 @@ struct StatsTable<Row: Identifiable>: View {
                 columnHeader
                 Divider()
                 ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
-                    rowView(row, striped: index.isMultiple(of: 2) == false)
+                    let striped = index.isMultiple(of: 2) == false
+                    if let contents = cellContents(row) {
+                        StatsCellRow(
+                            layout: columnLayout, cells: contents, striped: striped, isSelected: row.id == selectedID,
+                            rowHeight: rowHeight, cellPadding: cellPadding, sortSlot: sortSlot, groupGap: groupGap,
+                            onSelect: { onSelect(row) },
+                            menu: {
+                                AnyView(Group {
+                                    if let page = destination?(row) { OpenElsewhereItems(page) }
+                                    contextMenu?(row)
+                                })
+                            }
+                        )
+                        .equatable()
+                    } else {
+                        rowView(row, striped: striped)
+                    }
                 }
             }
             .containerRelativeFrame(.horizontal) { visible, _ in max(visible, minimumWidth) }
@@ -206,6 +270,24 @@ struct StatsTable<Row: Identifiable>: View {
             .map(\.element)
     }
 
+    private var columnLayout: [StatsColumnLayout] {
+        columns.enumerated().map { index, column in
+            StatsColumnLayout(id: column.id, width: column.width, minWidth: column.minWidth, alignment: column.alignment, startsGroup: startsGroup(index))
+        }
+    }
+
+    /// The row's cells as values, or nil when any column draws a view, which
+    /// can't be compared and so keeps the row on `rowView`.
+    private func cellContents(_ row: Row) -> [StatsCellContent]? {
+        var contents: [StatsCellContent] = []
+        contents.reserveCapacity(columns.count)
+        for column in columns {
+            guard case .content(let make) = column.cell else { return nil }
+            contents.append(make(row))
+        }
+        return contents
+    }
+
     private func rowView(_ row: Row, striped: Bool) -> some View {
         let isSelected = row.id == selectedID
         return Button {
@@ -220,7 +302,7 @@ struct StatsTable<Row: Identifiable>: View {
                         // otherwise drop, frame and all, shifting the rest.
                         ZStack(alignment: column.alignment) {
                             Color.clear
-                            column.cell(row)
+                            column.view(row)
                                 .padding(.horizontal, cellPadding)
                         }
                     }

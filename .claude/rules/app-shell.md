@@ -26,6 +26,10 @@ paths:
 - Read an org's snapshot through the narrowest `OrgStore` read that has what the view shows (`members(for:)`, `teams(for:)`, `pullRequest(id:org:)`). `snapshot(for:)` and `openPullRequests(for:)` read every open PR, so a view that only needs people would redraw on each review.
 - Hidden keys are PR/issue node IDs; old `person:<login>` keys must keep working as org exclusions.
 
+## Stats tables
+- Give a `StatsTable` column `content:` (`StatsCellContent` values) rather than `cell:` (an `AnyView`) where you can: when every column does, rows are `StatsCellRow`s marked `.equatable()` and skip redrawing unless their values change. One `cell:` column puts the whole table back on the uncompared path.
+- Never read state in a row's `onSelect`, context menu or a cell's values that isn't in the row's `StatsCellContent`, `striped` or `isSelected`: `StatsCellRow`'s `==` leaves the closures out, so a change to that state wouldn't redraw it.
+
 ## Drawers
 - Drawers beneath the top one must stay disabled so their shortcuts don't fire.
 
