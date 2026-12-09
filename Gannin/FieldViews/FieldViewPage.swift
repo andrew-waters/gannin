@@ -99,7 +99,7 @@ struct FieldViewPage: View {
         let definition = board(view)
         let actions = FieldActions(
             open: open,
-            setMenu: { AnyView(setMenu($0, view: view, definition: definition)) },
+            setMenu: { setMenu($0, view: view, definition: definition) },
             propose: { writing = PendingFieldChanges(changes: $0) }
         )
         if view.dimensions.isEmpty {
@@ -237,7 +237,10 @@ struct FieldViewPage: View {
                     }
                 } else {
                     ForEach(groups) { group in
-                        groupView(group, dimensions: dimensions, total: issues.count, view: view, context: context, definition: definition)
+                        FieldGroupNode(
+                            group: group, dimensions: dimensions, total: issues.count, view: view, context: context, definition: definition,
+                            expanded: $expanded, selected: $selected, fillIn: $fillIn
+                        )
                     }
                 }
             } header: {
@@ -274,49 +277,6 @@ struct FieldViewPage: View {
         groups.flatMap { [$0.id] + allIDs($0.children) }
     }
 
-    /// A group's row, opening to the next level's groups or, at the last
-    /// level, its issues.
-    private func groupView(_ group: FieldGroup, dimensions: [FieldKey], total: Int, view: FieldView, context: FieldContext, definition: Board?) -> AnyView {
-        // A group's path holds one value per level of this list's dimensions.
-        let key = dimensions[group.path.count - 1]
-        let isOpen = Binding(
-            get: { expanded.contains(group.id) },
-            set: { if $0 { expanded.insert(group.id) } else { expanded.remove(group.id) } }
-        )
-        return AnyView(
-            DisclosureGroup(isExpanded: isOpen) {
-                if group.children.isEmpty {
-                    ForEach(group.issues) { issue in
-                        FieldIssueRow(issue: issue, signals: context.signals(issue), shown: FieldChips.values(issue, keys: view.shownFields, context: context), definition: definition).tag(issue.id)
-                    }
-                } else {
-                    ForEach(group.children) { child in
-                        groupView(child, dimensions: dimensions, total: group.issues.count, view: view, context: context, definition: definition)
-                    }
-                }
-            } label: {
-                FieldGroupLabel(
-                    value: group.value,
-                    key: key,
-                    count: group.issues.count,
-                    total: total,
-                    measure: view.measure == .count ? nil : view.measure.format(view.measure.value(group.issues, context: context)),
-                    color: FieldColors.color(group.value, key: key, definition: definition)
-                )
-                .contextMenu {
-                    Button(group.issues.count == 1 ? "Select Issue" : "Select \(group.issues.count) Issues") {
-                        selected.formUnion(group.issues.map(\.id))
-                    }
-                    if group.value == .none, let field = key.fieldName, definition?.field(named: field) != nil {
-                        Button("Fill In \(field)") {
-                            fillIn = FieldFillIn.Request(field: field, issues: group.issues)
-                        }
-                    }
-                }
-            }
-        )
-    }
-
     // MARK: Acting on issues
 
     private func selectionBar(_ issues: [IssueRecord], view: FieldView, definition: Board?) -> some View {
@@ -343,34 +303,10 @@ struct FieldViewPage: View {
         .background(.bar)
     }
 
-    /// Each field on the board that takes an option or iteration, opening
-    /// to its values and Clear.
-    @ViewBuilder
-    private func setMenu(_ issues: [IssueRecord], view: FieldView, definition: Board?) -> some View {
-        if let definition, !issues.isEmpty {
-            ForEach(FieldColors.settableFields(definition)) { field in
-                Menu(field.name) {
-                    ForEach(field.options) { option in
-                        Button(option.name) { propose(issues, field: field.name, value: option.name, view: view) }
-                    }
-                    Divider()
-                    Button("Clear \(field.name)") { propose(issues, field: field.name, value: nil, view: view) }
-                }
-            }
-        } else if !issues.isEmpty {
-            Text(view.projectNumber == nil ? "Pick a board in Edit View to set its fields" : "Loading the board's fields")
+    private func setMenu(_ issues: [IssueRecord], view: FieldView, definition: Board?) -> FieldSetMenu {
+        FieldSetMenu(issues: issues, definition: definition, projectNumber: view.projectNumber) {
+            writing = PendingFieldChanges(changes: $0)
         }
-        if issues.count == 1, let issue = issues.first {
-            Divider()
-            Link("Open on GitHub", destination: issue.url)
-        }
-    }
-
-    /// The changes, leaving out issues that already have the value.
-    private func propose(_ issues: [IssueRecord], field: String, value: String?, view: FieldView) {
-        let changes = FieldChange.plan(issues, field: field, value: value, board: view.projectNumber)
-        guard !changes.isEmpty else { return }
-        writing = PendingFieldChanges(changes: changes)
     }
 
     /// The board's fields and the rest, for ordering by.
@@ -631,9 +567,46 @@ struct FieldViewPage: View {
 struct FieldActions {
     let open: (IssueRecord) -> Void
     /// The Set Field menu for these issues.
-    let setMenu: ([IssueRecord]) -> AnyView
+    let setMenu: ([IssueRecord]) -> FieldSetMenu
     /// Confirms and writes changes.
     let propose: ([FieldChange]) -> Void
+}
+
+/// Each field on the board that takes an option or iteration, opening to its
+/// values and Clear, then Open on GitHub for a single issue.
+struct FieldSetMenu: View {
+    let issues: [IssueRecord]
+    let definition: Board?
+    let projectNumber: Int?
+    /// Confirms and writes the changes it is given.
+    let propose: ([FieldChange]) -> Void
+
+    var body: some View {
+        if let definition, !issues.isEmpty {
+            ForEach(FieldColors.settableFields(definition)) { field in
+                Menu(field.name) {
+                    ForEach(field.options) { option in
+                        Button(option.name) { set(field.name, to: option.name) }
+                    }
+                    Divider()
+                    Button("Clear \(field.name)") { set(field.name, to: nil) }
+                }
+            }
+        } else if !issues.isEmpty {
+            Text(projectNumber == nil ? "Pick a board in Edit View to set its fields" : "Loading the board's fields")
+        }
+        if issues.count == 1, let issue = issues.first {
+            Divider()
+            Link("Open on GitHub", destination: issue.url)
+        }
+    }
+
+    /// Proposes setting `field` to `value` on the issues that don't have it.
+    private func set(_ field: String, to value: String?) {
+        let changes = FieldChange.plan(issues, field: field, value: value, board: projectNumber)
+        guard !changes.isEmpty else { return }
+        propose(changes)
+    }
 }
 
 extension FieldChange {
@@ -673,6 +646,63 @@ enum FieldColors {
 
 /// A group's label: its value (in the option's colour), a share bar, the
 /// view's measure when it isn't the count, and the count.
+/// A group's row, opening to the next level's groups or, at the last level,
+/// its issues. A view of its own, not a method returning `AnyView`, so
+/// calling itself for the child groups keeps the type.
+struct FieldGroupNode: View {
+    let group: FieldGroup
+    let dimensions: [FieldKey]
+    let total: Int
+    let view: FieldView
+    let context: FieldContext
+    let definition: Board?
+    @Binding var expanded: Set<String>
+    @Binding var selected: Set<String>
+    @Binding var fillIn: FieldFillIn.Request?
+
+    var body: some View {
+        // A group's path holds one value per level of this list's dimensions.
+        let key = dimensions[group.path.count - 1]
+        let isOpen = Binding(
+            get: { expanded.contains(group.id) },
+            set: { if $0 { expanded.insert(group.id) } else { expanded.remove(group.id) } }
+        )
+        DisclosureGroup(isExpanded: isOpen) {
+            if group.children.isEmpty {
+                ForEach(group.issues) { issue in
+                    FieldIssueRow(issue: issue, signals: context.signals(issue), shown: FieldChips.values(issue, keys: view.shownFields, context: context), definition: definition).tag(issue.id)
+                }
+            } else {
+                ForEach(group.children) { child in
+                    FieldGroupNode(
+                        group: child, dimensions: dimensions, total: group.issues.count, view: view, context: context, definition: definition,
+                        expanded: $expanded, selected: $selected, fillIn: $fillIn
+                    )
+                }
+            }
+        } label: {
+            FieldGroupLabel(
+                value: group.value,
+                key: key,
+                count: group.issues.count,
+                total: total,
+                measure: view.measure == .count ? nil : view.measure.format(view.measure.value(group.issues, context: context)),
+                color: FieldColors.color(group.value, key: key, definition: definition)
+            )
+            .contextMenu {
+                Button(group.issues.count == 1 ? "Select Issue" : "Select \(group.issues.count) Issues") {
+                    selected.formUnion(group.issues.map(\.id))
+                }
+                if group.value == .none, let field = key.fieldName, definition?.field(named: field) != nil {
+                    Button("Fill In \(field)") {
+                        fillIn = FieldFillIn.Request(field: field, issues: group.issues)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct FieldGroupLabel: View {
     let value: FieldValue
     let key: FieldKey
