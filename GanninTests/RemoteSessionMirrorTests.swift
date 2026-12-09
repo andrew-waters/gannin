@@ -112,13 +112,15 @@ struct RemoteSessionMirrorTests {
         #expect(live.sessions[work.id] != nil)
     }
 
-    @Test func aPullRequestReviewsStepsAreListed() {
+    @Test func aPullRequestReviewsSpecialistsAreListedOnlyWhileOneNeedsYou() {
         defer { clean() }
         let live = store()
         let review = session(reviewer: true, reviewOf: 7)
-        let step = session(parent: review.id, reviewer: true, reviewOf: 7)
+        // As `startStep` makes it: a reviewer helper of the review, with no `reviewOf` of its own.
+        let step = session(parent: review.id, reviewer: true)
         for made in [review, step] { live.add(made) }
         #expect(RemoteSessionMirror.isListed(review, state: .working, in: live))
-        #expect(RemoteSessionMirror.isListed(step, state: .working, in: live))
+        #expect(!RemoteSessionMirror.isListed(step, state: .working, in: live))
+        #expect(RemoteSessionMirror.isListed(step, state: .needsYou, in: live))
     }
 }
