@@ -105,49 +105,11 @@ nonisolated struct StoredIssue: Codable, Hashable, Identifiable, Sendable {
     var id: String { core.id }
 }
 
-/// What a workload save changes among an org's stored issues, worked out away
-/// from the main actor against the issues held when the save began.
-nonisolated struct IssueWorkloadDelta: Sendable {
-    struct Entry: Sendable {
-        let id: String
-        /// The issue as held when the delta was worked out; nil if none was.
-        let base: StoredIssue?
-        /// The fetched issue to merge in; nil when the entry only removes the
-        /// workload's part of an issue that left the snapshot.
-        let incoming: StoredIssue?
-        /// What the issue becomes on top of `base`; nil removes it.
-        let result: StoredIssue?
-    }
+typealias IssueWorkloadDelta = WorkloadDelta<StoredIssue>
 
-    var entries: [Entry] = []
-
-    /// The merge of `incoming` into `base` and the prune of what `incoming`
-    /// leaves out, as `SharedIssueStore.merge` and `prune(.workload)` would do
-    /// them, but only for the issues they would change.
-    ///
-    /// A changes-only refresh carries the issues it didn't fetch over as they
-    /// were. Merging one back would put its older labels over a label edit made
-    /// since, at the same `updatedAt`, so only issues whose workload part
-    /// differs from the held one are merged.
-    static func make(base: [String: StoredIssue], incoming: [StoredIssue]) -> Self {
-        var merged: [String: Entry] = [:]
-        var order: [String] = []
-        for issue in incoming where base[issue.id]?.workload != issue.workload {
-            let existing = merged[issue.id]?.result ?? base[issue.id]
-            let next = existing.map { $0.merged(with: issue) } ?? issue
-            guard next != existing else { continue }
-            if merged[issue.id] == nil { order.append(issue.id) }
-            merged[issue.id] = Entry(id: issue.id, base: base[issue.id], incoming: issue, result: next)
-        }
-        var delta = Self(entries: order.compactMap { merged[$0] })
-        let kept = Set(incoming.map(\.id))
-        for (id, issue) in base where !kept.contains(id) && issue.has(.workload) {
-            var next = issue
-            next.remove(.workload)
-            delta.entries.append(Entry(id: id, base: issue, incoming: nil, result: next.isEmpty ? nil : next))
-        }
-        return delta
-    }
+nonisolated extension StoredIssue: WorkloadStoredValue {
+    var coreUpdatedAt: Date? { core.updatedAt }
+    var workloadUpdatedAt: Date? { workload?.updatedAt }
 }
 
 /// Every issue the app has fetched, per org and keyed by node ID, in one file
@@ -169,8 +131,9 @@ final class SharedIssueStore {
     /// one, never from a placeholder: a store that held an empty copy and then
     /// saved would overwrite the file with less than it held.
     private var loaded: [String: [String: StoredIssue]] = [:]
-    /// Bumped by `clear()` and `clear(_:)`, so a `prepare` or a save's `apply`
-    /// that began before it can't bring back what was cleared.
+    /// Bumped by `clear()` and by clearing the workload's part, so a `prepare`
+    /// or a save's `apply` that began before it can't bring back what was
+    /// cleared.
     private var epoch = 0
     /// Saves waiting for a burst of edits to end, by org.
     private var delayedSaves: [String: SaveCoalescer] = [:]
@@ -267,41 +230,15 @@ final class SharedIssueStore {
     }
 
     /// Installs what a workload save worked out against the issues `capture`
-    /// returned, issue by issue. An issue that has changed since, by an edit
-    /// or another store's merge, is merged afresh with what's held now,
-    /// keeping its core and workload part if they are the ones that changed,
-    /// so a label or assignee edit made meanwhile isn't overwritten by the
-    /// older fetch. Does nothing and returns false when the store was cleared
-    /// since `epoch`.
+    /// returned (see `WorkloadDelta.apply(to:)` for an issue that has changed
+    /// since). Does nothing and returns false when the workload's part or the
+    /// whole store was cleared since `epoch`.
     @discardableResult
     func apply(_ delta: IssueWorkloadDelta, org: String, epoch started: Int) -> Bool {
         guard epoch == started else { return false }
         guard !delta.entries.isEmpty else { return true }
         _ = load(org)
-        var changed = false
-        for entry in delta.entries {
-            let current = loaded[org]?[entry.id]
-            var next = entry.result
-            if current != entry.base {
-                if let incoming = entry.incoming {
-                    var redone = current.map { $0.merged(with: incoming) } ?? incoming
-                    if let current {
-                        if current.core != entry.base?.core { redone.core = current.core }
-                        if current.workload != entry.base?.workload { redone.workload = current.workload }
-                    }
-                    next = redone
-                } else if var pruned = current {
-                    pruned.remove(.workload)
-                    next = pruned.isEmpty ? nil : pruned
-                } else {
-                    next = nil
-                }
-            }
-            guard next != current else { continue }
-            loaded[org]?[entry.id] = next
-            changed = true
-        }
-        if changed { save(org) }
+        if delta.apply(to: &loaded[org, default: [:]]) { save(org) }
         return true
     }
 
@@ -341,8 +278,9 @@ final class SharedIssueStore {
     /// nothing from a store. The other store's part stays.
     func clear(_ slot: StoredIssue.Slot) {
         // A workload save working out its change against what was held before
-        // this must not install it over the cleared part.
-        epoch += 1
+        // this must not install it over the cleared part. The other slots'
+        // clears leave the workload's part alone, so they don't concern it.
+        if slot == .workload { epoch += 1 }
         // Orgs held but not yet written have no file to list.
         for org in Set(cache.orgs()).union(loaded.keys) {
             var held = load(org)

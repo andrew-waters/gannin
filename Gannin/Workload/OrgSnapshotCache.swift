@@ -66,9 +66,12 @@ struct OrgSnapshotCache {
     ///
     /// Building the stored values, comparing them with what's held and
     /// encoding the file run off the main actor; only installing the result
-    /// in the stores runs on it. Returns once the file is written. If either
-    /// store was cleared meanwhile, nothing is installed or written, so the
-    /// clear isn't undone.
+    /// in the stores runs on it. Returns once the file is written.
+    ///
+    /// A store whose workload part was cleared meanwhile installs nothing, so
+    /// the clear isn't undone, and the snapshot file isn't written. The other
+    /// store still installs its change when only one was cleared, so the
+    /// stores can then disagree until the next refresh saves again.
     func save(_ snapshot: OrgSnapshot) async {
         let org = snapshot.orgLogin
         let work = await prepareSave(snapshot)
@@ -98,9 +101,9 @@ struct OrgSnapshotCache {
         return await Task.detached {
             let all = snapshot.openPullRequests + snapshot.mergedPullRequests
             return PreparedSave(
-                pullRequests: .make(base: heldPullRequests, incoming: all.map { StoredPullRequest(workload: $0) }),
+                pullRequests: .make(base: heldPullRequests, incoming: all.map { StoredPullRequest(workload: $0) }, onlyChangedWorkload: false),
                 pullRequestEpoch: pullRequestEpoch,
-                issues: .make(base: heldIssues, incoming: snapshot.issues.map { StoredIssue(workload: $0) }),
+                issues: .make(base: heldIssues, incoming: snapshot.issues.map { StoredIssue(workload: $0) }, onlyChangedWorkload: true),
                 issueEpoch: issueEpoch,
                 file: Self.encoded(snapshot)
             )
