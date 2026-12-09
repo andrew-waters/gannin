@@ -34,7 +34,7 @@ An iPhone app that answers Claude Code sessions on this Mac over the local netwo
 
 ## Wire
 - Changing a message's shape changes what an older phone or Mac can read: bump `RemoteProtocol.version`. The version is checked before the message, so the other side says "update" rather than misparsing.
-- Never leave a session out of the snapshot while it needs you (`RemoteSessionMirror.isListed` hides a work session's reviewer otherwise): its prompt could then be answered only on the Mac. The exception is a finished review or ended plan and its helpers (`archivedAt` on the session or its tab's owner): the Mac closes their tab too.
+- Never leave a session out of the snapshot while it needs you (`RemoteSessionMirror.isListed` hides reviewer helpers otherwise, a work session's and a PR review's specialists alike): its prompt could then be answered only on the Mac. The exception is a finished review or ended plan and its helpers (`archivedAt` on the session or its tab's owner): finishing ends them, so there's nothing left to answer.
 - A snapshot must fit one frame (256 KB): `RemoteSessionMirror` caps sessions and text. Raise a limit only after checking the frame still fits.
 - Keep the package free of app and UIKit/AppKit dependencies: it is built for macOS and iOS and tested with `swift test --package-path Packages/GanninRemote`.
 
