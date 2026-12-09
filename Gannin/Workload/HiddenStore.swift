@@ -48,8 +48,6 @@ struct HideableRow: ViewModifier {
     let url: URL?
     /// The page the row opens, for Open in New Tab and Window.
     var opens: DetailSelection?
-    /// More context menu items, between Hide and Open on GitHub.
-    var extra: AnyView?
 
     func body(content: Content) -> some View {
         let isHidden = hidden.isHidden(key)
@@ -67,7 +65,6 @@ struct HideableRow: ViewModifier {
                 if let opens { OpenElsewhereItems(opens) }
                 Button(isHidden ? "Unhide" : "Hide") { hidden.toggle(key) }
                 if let parent { NewSubIssueItem(parent: parent) }
-                if let extra { extra }
                 if let url {
                     Button("Open on GitHub") { openURL(url) }
                 }
@@ -91,9 +88,5 @@ struct HideableRow: ViewModifier {
 extension View {
     func hideable(_ key: String, url: URL? = nil, opens: DetailSelection? = nil) -> some View {
         modifier(HideableRow(key: key, url: url, opens: opens))
-    }
-
-    func hideable<Menu: View>(_ key: String, url: URL? = nil, opens: DetailSelection? = nil, @ViewBuilder menu: () -> Menu) -> some View {
-        modifier(HideableRow(key: key, url: url, opens: opens, extra: AnyView(menu())))
     }
 }

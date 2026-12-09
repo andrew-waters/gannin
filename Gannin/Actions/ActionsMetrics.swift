@@ -116,6 +116,18 @@ nonisolated struct BranchHealth: Hashable {
     var timeToGreen: TimeInterval? { PercentileStat(recoveries).median }
 }
 
+/// A workflow whose latest decided run on the default branch failed.
+nonisolated struct RedWorkflow: Identifiable, Hashable {
+    /// `WorkflowRun.workflowKey`.
+    let id: String
+    let repo: String
+    let name: String
+    /// The first failure of the current red streak.
+    let redSince: Date?
+
+    var shortRepo: String { repo.split(separator: "/").last.map(String.init) ?? repo }
+}
+
 /// One workflow's runs in the window.
 nonisolated struct WorkflowStats: Identifiable, Hashable {
     let id: String
@@ -313,6 +325,27 @@ struct ActionsMetrics {
 
     var runCount: Int { counts.ran + counts.skipped }
     var red: [WorkflowStats] { workflows.filter { $0.defaultBranch?.isRed == true } }
+
+    /// The workflows `red` would list for this window, found without
+    /// building the rest of the insights (percentiles, histograms, weekly
+    /// buckets, the previous period), for a view that only needs what's
+    /// broken and re-evaluates it on every redraw. In no particular order.
+    static func redWorkflows(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) -> [RedWorkflow] {
+        let interval = window.interval(now: now)
+        let now = interval.end
+        let windowStart = interval.start
+        let included = history.runs.values.filter { !config.repoExclusion.contains($0.repo) && $0.createdAt < now }
+        var red: [RedWorkflow] = []
+        for (key, all) in Dictionary(grouping: included, by: \.workflowKey) {
+            // A workflow with no run in the window isn't listed.
+            guard let latest = all.filter({ $0.createdAt >= windowStart }).max(by: { $0.createdAt < $1.createdAt }),
+                  let branch = history.repositories[latest.repo]?.defaultBranch,
+                  let health = Self.health(all, branch: branch, windowStart: windowStart),
+                  health.isRed else { continue }
+            red.append(RedWorkflow(id: key, repo: latest.repo, name: latest.name, redSince: health.redSince))
+        }
+        return red
+    }
 
     init(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) {
         self.window = window
