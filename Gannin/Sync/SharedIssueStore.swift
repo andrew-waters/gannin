@@ -1,13 +1,13 @@
 import Foundation
 
-struct StoredLabel: Codable, Hashable, Sendable {
+nonisolated struct StoredLabel: Codable, Hashable, Sendable {
     let name: String
     /// Nil when the label came from a fetch that reads names only.
     var color: String?
 }
 
 /// What every store that fetches an issue shares, so an issue is kept once.
-struct IssueCore: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct IssueCore: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -56,14 +56,14 @@ struct IssueCore: Codable, Hashable, Identifiable, Sendable {
 }
 
 /// What only the workload fetch reads, kept beside the core.
-struct WorkloadIssueExtras: Codable, Hashable, Sendable {
+nonisolated struct WorkloadIssueExtras: Codable, Hashable, Sendable {
     /// The issue's `updatedAt` when this was fetched (see `HistoryIssueExtras`).
     var updatedAt: Date?
     let linkedPullRequests: [LinkedItem]
 }
 
 /// What only the issue history fetch reads, kept beside the core.
-struct HistoryIssueExtras: Codable, Hashable, Sendable {
+nonisolated struct HistoryIssueExtras: Codable, Hashable, Sendable {
     /// The issue's `updatedAt` when this was fetched. The core's is the newest
     /// any store has seen, so it can't say whether these are current.
     var updatedAt: Date?
@@ -81,7 +81,7 @@ struct HistoryIssueExtras: Codable, Hashable, Sendable {
 }
 
 /// What only the work log fetch reads, kept beside the core.
-struct WorkLogIssueExtras: Codable, Hashable, Sendable {
+nonisolated struct WorkLogIssueExtras: Codable, Hashable, Sendable {
     /// The issue's `updatedAt` when this was fetched (see `HistoryIssueExtras`).
     /// Nil on an issue carried over from an old cache, which is fetched once
     /// when the change feed next reports it changed.
@@ -90,7 +90,7 @@ struct WorkLogIssueExtras: Codable, Hashable, Sendable {
     let comments: [WorkLogIssueComment]
 }
 
-struct StoredIssue: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct StoredIssue: Codable, Hashable, Identifiable, Sendable {
     /// The part of a stored issue one store owns.
     enum Slot { case workload, history, workLog }
 
@@ -103,6 +103,13 @@ struct StoredIssue: Codable, Hashable, Identifiable, Sendable {
     var workLog: WorkLogIssueExtras?
 
     var id: String { core.id }
+}
+
+typealias IssueWorkloadDelta = WorkloadDelta<StoredIssue>
+
+nonisolated extension StoredIssue: WorkloadStoredValue {
+    var coreUpdatedAt: Date? { core.updatedAt }
+    var workloadUpdatedAt: Date? { workload?.updatedAt }
 }
 
 /// Every issue the app has fetched, per org and keyed by node ID, in one file
@@ -124,8 +131,9 @@ final class SharedIssueStore {
     /// one, never from a placeholder: a store that held an empty copy and then
     /// saved would overwrite the file with less than it held.
     private var loaded: [String: [String: StoredIssue]] = [:]
-    /// Bumped by `clear()`, so a `prepare` that began before it can't bring
-    /// back what was cleared.
+    /// Bumped by `clear()` and by clearing the workload's part, so a `prepare`
+    /// or a save's `apply` that began before it can't bring back what was
+    /// cleared.
     private var epoch = 0
     /// Saves waiting for a burst of edits to end, by org.
     private var delayedSaves: [String: SaveCoalescer] = [:]
@@ -213,6 +221,27 @@ final class SharedIssueStore {
         saveSoon(org)
     }
 
+    /// The org's issues and the store's epoch, for working out a change away
+    /// from the main actor that `apply` then installs. Hold the dictionary
+    /// only until the work is done: while a copy is alive, `apply`'s first
+    /// write copies the whole dictionary on the main actor.
+    func capture(org: String) -> (held: [String: StoredIssue], epoch: Int) {
+        (load(org), epoch)
+    }
+
+    /// Installs what a workload save worked out against the issues `capture`
+    /// returned (see `WorkloadDelta.apply(to:)` for an issue that has changed
+    /// since). Does nothing and returns false when the workload's part or the
+    /// whole store was cleared since `epoch`.
+    @discardableResult
+    func apply(_ delta: IssueWorkloadDelta, org: String, epoch started: Int) -> Bool {
+        guard epoch == started else { return false }
+        guard !delta.entries.isEmpty else { return true }
+        _ = load(org)
+        if delta.apply(to: &loaded[org, default: [:]]) { save(org) }
+        return true
+    }
+
     /// Hands any save still waiting to the writer and blocks until it has
     /// written everything handed over; at quit, where nothing can await.
     func flush() {
@@ -248,6 +277,10 @@ final class SharedIssueStore {
     /// Removes what one store fetched, in every org, and any issue left with
     /// nothing from a store. The other store's part stays.
     func clear(_ slot: StoredIssue.Slot) {
+        // A workload save working out its change against what was held before
+        // this must not install it over the cleared part. The other slots'
+        // clears leave the workload's part alone, so they don't concern it.
+        if slot == .workload { epoch += 1 }
         // Orgs held but not yet written have no file to list.
         for org in Set(cache.orgs()).union(loaded.keys) {
             var held = load(org)
@@ -290,7 +323,7 @@ final class SharedIssueStore {
     }
 }
 
-extension StoredIssue {
+nonisolated extension StoredIssue {
     mutating func remove(_ slot: Slot) {
         switch slot {
         case .workload: workload = nil

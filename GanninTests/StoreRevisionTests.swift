@@ -36,13 +36,13 @@ struct StoreRevisionTests {
         )
     }
 
-    @Test func theOrgStoresRevisionMovesWheneverItsSnapshotsChange() throws {
+    @Test func theOrgStoresRevisionMovesWheneverItsSnapshotsChange() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: uniqueFolder(), directoryHint: .isDirectory)
         let pullRequests = PullRequestStore(folder: uniqueFolder())
         let issues = SharedIssueStore(folder: uniqueFolder())
         defer { try? FileManager.default.removeItem(at: directory); pullRequests.clear(); issues.clear() }
         let cache = OrgSnapshotCache(directory: directory, pullRequests: pullRequests, issues: issues)
-        cache.save(snapshot())
+        await cache.save(snapshot())
         let store = OrgStore(auth: AuthStore(), activity: SyncActivity(), database: UserDatabase(), cache: cache)
 
         var revision = store.revision(for: "acme")
