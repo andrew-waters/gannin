@@ -233,7 +233,7 @@ struct OrgConfig: Codable, Hashable {
 
     /// Automation accounts that are ordinary GitHub users (so GraphQL doesn't
     /// type them as `Bot`) usually follow these naming conventions.
-    nonisolated static func looksLikeBot(_ login: String) -> Bool {
+    static func looksLikeBot(_ login: String) -> Bool {
         let lower = login.lowercased()
         return lower.hasSuffix("-bot") || lower.hasSuffix("[bot]")
     }

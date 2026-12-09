@@ -55,7 +55,7 @@ paths:
 - Never build stored values, merge, compare, prune or encode a refresh's snapshot (`OrgSnapshotCache.save`) on the main actor: it holds the UI for as long as the org has PRs. Only installing the result (`apply`) runs there.
 - `apply` must install nothing when the store's `epoch` moved since `capture`: after a clear every entry looks changed, and merging it again would bring back what was cleared. `clear(_:)` bumps it only for the workload's slot, which is the part a save writes.
 - Write the snapshot file only after both stores have applied: a file listing PRs the store doesn't hold is dropped on the next load.
-- Mark every type the detached save touches `nonisolated`, extensions included: the module is main-actor by default, so one that isn't fails to compile there.
+- Mark a type `nonisolated` when the detached save uses its `==`, `Codable` or methods, extensions included (`PullRequest` and `Issue` need none; it only reads their fields). `Sendable` doesn't do it: the module is main-actor by default, which also isolates a type's synthesised conformances, and the compiler rejects using one off the main actor.
 - Never set `loaded[org]` except from a read of the org's file (or a merge that began from one): a store that saved a placeholder would overwrite the file with less.
 - Clear a store through `AsyncFileWriter.reset`, never `OrgJSONCache.clear`: a write queued before the clear would bring the folder back.
 - Never root a file at `URL.applicationSupportDirectory`; use `AppPaths.support` (or `AppPaths.own`). The demo build points `AppPaths` at its own folder, and a store that bypassed it would show or overwrite the real app's data (`AppPathsTests` fails on it).

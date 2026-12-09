@@ -37,7 +37,7 @@ struct Organisation: Codable, Hashable, Identifiable {
     }
 }
 
-nonisolated struct Team: Codable, Hashable, Identifiable, Sendable {
+struct Team: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let slug: String
     let name: String
@@ -60,7 +60,7 @@ nonisolated struct LinkedItem: Codable, Hashable, Identifiable, Sendable {
 }
 
 /// One reviewer on a PR and where their review stands.
-nonisolated struct ReviewerEntry: Hashable, Identifiable {
+struct ReviewerEntry: Hashable, Identifiable {
     enum Standing: Hashable {
         /// Asked, and hasn't reviewed since.
         case waiting
@@ -96,7 +96,7 @@ nonisolated struct ReviewerEntry: Hashable, Identifiable {
     var id: String { person.login }
 }
 
-nonisolated struct PullRequest: Codable, Hashable, Identifiable, Sendable {
+struct PullRequest: Codable, Hashable, Identifiable, Sendable {
     enum ReviewState: String, Codable, Sendable {
         case approved = "APPROVED"
         case changesRequested = "CHANGES_REQUESTED"
@@ -180,7 +180,7 @@ nonisolated struct PullRequest: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-nonisolated struct Issue: Codable, Hashable, Identifiable, Sendable {
+struct Issue: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -263,7 +263,7 @@ nonisolated struct OrgSnapshot: Codable, Sendable {
     }
 }
 
-nonisolated struct Comment: Codable, Hashable, Identifiable, Sendable {
+struct Comment: Codable, Hashable, Identifiable, Sendable {
     let url: URL
     let author: Person?
     let body: String
@@ -274,7 +274,7 @@ nonisolated struct Comment: Codable, Hashable, Identifiable, Sendable {
 
 /// The heavier fields of an issue or PR, fetched when it is opened rather
 /// than for every item in a snapshot.
-nonisolated struct ItemDetail: Codable, Hashable, Sendable {
+struct ItemDetail: Codable, Hashable, Sendable {
     enum CheckState: String, Codable, Sendable {
         case success = "SUCCESS"
         case failure = "FAILURE"
