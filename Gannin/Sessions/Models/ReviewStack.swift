@@ -32,7 +32,14 @@ protocol StackSource {
     /// The open PRs in `pr`'s repo whose own branch is `pr`'s base: what it is stacked on.
     func stackedParents(of pr: StackPullRequest) async throws -> [StackPullRequest]
     /// The PRs stacked on `pr`'s branch, and those whose description names it.
-    func dependents(of pr: StackPullRequest) async throws -> [StackPullRequest]
+    func dependents(of pr: StackPullRequest) async throws -> StackSearch
+}
+
+/// What a search for a PR's dependents found.
+struct StackSearch {
+    var pullRequests: [StackPullRequest]
+    /// Whether a search had more results than were read, so a dependent may be missing.
+    var incomplete = false
 }
 
 /// The PRs a pull request belongs to a stack with, in merge order.
@@ -59,6 +66,8 @@ struct ReviewStack: Hashable {
     let members: [Member]
     /// Whether the walk stopped at `limit` with more left to find.
     let truncated: Bool
+    /// Whether a search for dependents had more results than were read.
+    var incomplete = false
 
     /// Walks from `start` up through what it needs (the PR its branch is
     /// stacked on and the PRs its description names) and down through what
@@ -70,13 +79,18 @@ struct ReviewStack: Hashable {
     static func walk(from start: StackPullRequest, source: StackSource, limit: Int = ReviewStack.limit) async throws -> ReviewStack {
         var found: [PRKey: StackPullRequest] = [start.key: start]
         var roles: [PRKey: Role] = [start.key: .start]
+        // In the order met, since `order` keeps the order given for PRs
+        // with none between them and a dictionary's changes between runs.
+        var discovered = [start]
         var truncated = false
+        var incomplete = false
 
         func note(_ pr: StackPullRequest, as role: Role, into queue: inout [StackPullRequest]) {
             guard found[pr.key] == nil else { return }
             guard found.count < limit else { truncated = true; return }
             found[pr.key] = pr
             roles[pr.key] = role
+            discovered.append(pr)
             queue.append(pr)
         }
 
@@ -95,14 +109,16 @@ struct ReviewStack: Hashable {
         while !queue.isEmpty {
             let pr = queue.removeFirst()
             guard pr.key == start.key || pr.isOpen else { continue }
-            for dependent in try await source.dependents(of: pr) { note(dependent, as: .needing, into: &queue) }
+            let search = try await source.dependents(of: pr)
+            if search.incomplete { incomplete = true }
+            for dependent in search.pullRequests { note(dependent, as: .needing, into: &queue) }
         }
 
-        let order = PullRequestDependencies.order(found.values.map(\.item))
+        let order = PullRequestDependencies.order(discovered.map(\.item))
         let members = order.compactMap { entry in
             found[entry.key].map { Member(pullRequest: $0, role: roles[entry.key] ?? .needed) }
         }
-        return ReviewStack(members: members, truncated: truncated)
+        return ReviewStack(members: members, truncated: truncated, incomplete: incomplete)
     }
 
     // MARK: Briefing
@@ -169,33 +185,59 @@ extension GitHubAPI {
 
         func stackedParents(of pr: StackPullRequest) async throws -> [StackPullRequest] {
             guard let base = pr.baseRef else { return [] }
-            let found = try await search(["repo:\(pr.repo) is:pr is:open head:\(base)"])
+            let found = try await search("repo:\(pr.repo) is:pr is:open head:\(base)", first: 20).pullRequests
             return found.filter { $0.key.repo == pr.key.repo && $0.headRef == base && $0.headRef != $0.baseRef && !$0.isFork && $0.isOpen }
         }
 
-        func dependents(of pr: StackPullRequest) async throws -> [StackPullRequest] {
-            var queries = ["repo:\(pr.repo) is:pr \"#\(pr.number)\" in:body", "is:pr \"\(pr.reference)\" in:body"]
-            if let head = pr.headRef { queries.append("repo:\(pr.repo) is:pr base:\(head)") }
-            return try await search(queries).filter { other in
+        /// Search drops the `#` of `#12` and matches any body with a 12 in it,
+        /// so the same-repo search is broad and the rest is filtered by reading
+        /// each body. Each search is read newest first for up to `pageLimit`
+        /// pages, and `incomplete` says when there was more.
+        func dependents(of pr: StackPullRequest) async throws -> StackSearch {
+            var queries = ["repo:\(pr.repo) is:pr \"#\(pr.number)\" in:body sort:updated-desc",
+                           "is:pr \"\(pr.reference)\" in:body sort:updated-desc"]
+            if let head = pr.headRef { queries.append("repo:\(pr.repo) is:pr base:\(head) sort:updated-desc") }
+            var seen: Set<String> = []
+            var found: [StackPullRequest] = []
+            var incomplete = false
+            for query in queries {
+                let (results, more) = try await search(query)
+                if more { incomplete = true }
+                found += results.filter { seen.insert($0.id).inserted }
+            }
+            let matching = found.filter { other in
                 guard other.key != pr.key else { return false }
                 let stacked = pr.headRef != nil && other.baseRef == pr.headRef && other.key.repo == pr.key.repo
                     && pr.headRef != pr.baseRef && !pr.isFork && other.headRef != other.baseRef
                 return stacked || other.written.contains(pr.key)
             }
+            return StackSearch(pullRequests: matching, incomplete: incomplete)
         }
 
-        /// The PRs `queries` find, each once.
-        private func search(_ queries: [String]) async throws -> [StackPullRequest] {
-            let definitions = queries.indices.map { "$q\($0): String!" }.joined(separator: ", ")
-            let fields = queries.indices.map { "s\($0): search(type: ISSUE, query: $q\($0), first: 20) { nodes { ...StackPR } }" }.joined(separator: "\n")
-            var values: [String: Any] = [:]
-            for (index, query) in queries.enumerated() { values["q\(index)"] = query }
-            let response: StackSearchResponse = try await api.query("""
-                query(\(definitions)) { \(fields) }
-                \(RawStackPullRequest.fragment)
-                """, values: values)
-            var seen: Set<String> = []
-            return response.pullRequests.compactMap(\.model).filter { seen.insert($0.id).inserted }
+        static let pageSize = 50
+        static let pageLimit = 3
+
+        /// The PRs `query` finds, and whether it had more than were read.
+        private func search(_ query: String, first: Int = GitHubStackSource.pageSize) async throws -> (pullRequests: [StackPullRequest], more: Bool) {
+            var found: [StackPullRequest] = []
+            var cursor: String?
+            for _ in 0..<Self.pageLimit {
+                var values: [String: Any] = ["q": query]
+                if let cursor { values["after"] = cursor }
+                let response: StackSearchResponse = try await api.query("""
+                    query($q: String!, $after: String) {
+                      search(type: ISSUE, query: $q, first: \(first), after: $after) {
+                        pageInfo { hasNextPage endCursor }
+                        nodes { ...StackPR }
+                      }
+                    }
+                    \(RawStackPullRequest.fragment)
+                    """, values: values)
+                found += response.search.nodes.compactMap(\.model)
+                guard response.search.pageInfo.hasNextPage, let next = response.search.pageInfo.endCursor else { return (found, false) }
+                cursor = next
+            }
+            return (found, true)
         }
     }
 }
@@ -232,21 +274,8 @@ private struct RawStackPullRequest: Decodable {
     }
 }
 
-/// The aliased searches `s0`, `s1` and so on.
 private struct StackSearchResponse: Decodable {
-    let pullRequests: [RawStackPullRequest]
-
-    private struct Search: Decodable { let nodes: [RawStackPullRequest] }
-    private struct Key: CodingKey {
-        let stringValue: String
-        var intValue: Int? { nil }
-        init(stringValue: String) { self.stringValue = stringValue }
-        init?(intValue: Int) { nil }
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: Key.self)
-        pullRequests = container.allKeys.sorted { $0.stringValue < $1.stringValue }
-            .flatMap { (try? container.decode(Search.self, forKey: $0).nodes) ?? [] }
-    }
+    struct PageInfo: Decodable { let hasNextPage: Bool; let endCursor: String? }
+    struct Search: Decodable { let pageInfo: PageInfo; let nodes: [RawStackPullRequest] }
+    let search: Search
 }

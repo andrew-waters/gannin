@@ -18,18 +18,16 @@ struct ReviewStackButton: View {
         .disabled(setup == nil)
         .help(setup == nil ? "Reviews run in a harness, and none covers this repo" : "Find the PRs this one is stacked with and review them in merge order")
         .sheet(isPresented: $showing) {
-            if let setup {
-                ReviewStackSheet(reference: reference, setup: setup)
-            }
+            ReviewStackSheet(reference: reference)
         }
     }
 }
 
 private struct ReviewStackSheet: View {
     @Environment(SessionStore.self) private var sessions
+    @Environment(OrgConfigStore.self) private var configs
     @Environment(\.dismiss) private var dismiss
     let reference: PullRequestReference
-    let setup: HarnessConfig
 
     private enum Phase {
         case loading
@@ -91,6 +89,11 @@ private struct ReviewStackSheet: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+            if stack.incomplete {
+                Text("Results may be incomplete: GitHub's search returned more PRs than were read, so a PR that names one of these may be missing.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
     }
 
@@ -98,12 +101,12 @@ private struct ReviewStackSheet: View {
         let pr = member.pullRequest
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Toggle("", isOn: Binding(
-                get: { pr.isOpen && !left.contains(pr.id) },
+                get: { reviewable(pr) && !left.contains(pr.id) },
                 set: { on in if on { left.remove(pr.id) } else { left.insert(pr.id) } }
             ))
             .labelsHidden()
             .checkboxToggle()
-            .disabled(!pr.isOpen)
+            .disabled(!reviewable(pr))
             VStack(alignment: .leading, spacing: 2) {
                 Text(pr.title).lineLimit(1)
                 HStack(spacing: 6) {
@@ -119,6 +122,7 @@ private struct ReviewStackSheet: View {
     private func label(for member: ReviewStack.Member) -> String {
         let pr = member.pullRequest
         if !pr.isOpen { return pr.state == "MERGED" ? "Merged" : "Closed" }
+        if target(for: pr) == nil { return "No harness covers this repo" }
         switch member.role {
         case .start: return "This PR"
         case .needed: return "Needed first"
@@ -127,7 +131,19 @@ private struct ReviewStackSheet: View {
     }
 
     private func picked(_ stack: ReviewStack) -> Set<String> {
-        Set(stack.members.map(\.pullRequest).filter { $0.isOpen && !left.contains($0.id) }.map(\.id))
+        Set(stack.members.map(\.pullRequest).filter { reviewable($0) && !left.contains($0.id) }.map(\.id))
+    }
+
+    private func reviewable(_ pr: StackPullRequest) -> Bool { pr.isOpen && target(for: pr) != nil }
+
+    /// Where a PR is reviewed: the org its repo belongs to and the harness
+    /// that covers it, which may not be the start PR's. Nil when none does.
+    private func target(for pr: StackPullRequest) -> StackReviewTarget? {
+        let org = pr.key == PRKey(repo: reference.repo, number: reference.number)
+            ? reference.org : String(pr.repo.split(separator: "/").first ?? "")
+        guard let setup = configs.config(for: org).harness(covering: [pr.repo]),
+              let path = SessionStore.harnessPath(org: org, repo: setup.repo) else { return nil }
+        return StackReviewTarget(org: org, setup: setup, harnessPath: path)
     }
 
     private func load() async {
@@ -148,11 +164,9 @@ private struct ReviewStackSheet: View {
     }
 
     private func start(_ stack: ReviewStack) {
-        guard let path = SessionStore.harnessPath(org: reference.org, repo: setup.repo) else {
-            phase = .failed("The harness \(setup.repo) isn't cloned on this Mac.")
-            return
-        }
-        sessions.startStackReviews(stack, picked: picked(stack), org: reference.org, harness: setup, harnessPath: path)
+        var targets: [String: StackReviewTarget] = [:]
+        for pr in stack.members.map(\.pullRequest) { targets[pr.id] = target(for: pr) }
+        sessions.startStackReviews(stack, picked: picked(stack), targets: targets)
         dismiss()
     }
 }

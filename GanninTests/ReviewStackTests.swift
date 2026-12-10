@@ -13,11 +13,13 @@ struct ReviewStackTests {
             all.filter { $0.key.repo == pr.key.repo && $0.headRef == pr.baseRef && $0.headRef != $0.baseRef && !$0.isFork && $0.isOpen }
         }
 
-        func dependents(of pr: StackPullRequest) async throws -> [StackPullRequest] {
-            all.filter { other in
+        var incomplete = false
+
+        func dependents(of pr: StackPullRequest) async throws -> StackSearch {
+            StackSearch(pullRequests: all.filter { other in
                 other.key != pr.key
                     && ((other.baseRef == pr.headRef && other.key.repo == pr.key.repo && pr.headRef != nil) || other.written.contains(pr.key))
-            }
+            }, incomplete: incomplete)
         }
     }
 
@@ -86,6 +88,21 @@ struct ReviewStackTests {
         let stack = try await ReviewStack.walk(from: a, source: Fake(all: [a, b]))
         #expect(Set(numbers(stack)) == [1, 2])
         #expect(stack.members.count == 2)
+    }
+
+    @Test func unrelatedDependentsComeOutInTheOrderTheyWereFound() async throws {
+        let start = pr(1)
+        let dependents = (2...9).map { pr($0, needs: [start.key]) }
+        for _ in 0..<5 {
+            let stack = try await ReviewStack.walk(from: start, source: Fake(all: [start] + dependents))
+            #expect(numbers(stack) == Array(1...9))
+        }
+    }
+
+    @Test func anIncompleteSearchIsReported() async throws {
+        let start = pr(1)
+        let stack = try await ReviewStack.walk(from: start, source: Fake(all: [start], incomplete: true))
+        #expect(stack.incomplete)
     }
 
     @Test func aPRWithNoStackIsAloneInIt() async throws {
