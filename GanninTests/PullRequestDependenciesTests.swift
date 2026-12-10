@@ -2,8 +2,9 @@ import Testing
 @testable import Gannin
 
 struct PullRequestDependenciesTests {
-    private func item(_ repo: String, _ number: Int, head: String? = nil, base: String? = "main", body: String? = nil, state: String = "OPEN") -> PullRequestDependencies.Item {
-        .init(key: PRKey(repo: repo, number: number), headRef: head, baseRef: base, body: body, state: state)
+    private func item(_ repo: String, _ number: Int, head: String? = nil, base: String? = "main", body: String? = nil, state: String = "OPEN", fork: Bool = false) -> PullRequestDependencies.Item {
+        .init(key: PRKey(repo: repo, number: number), headRef: head, baseRef: base,
+              written: PullRequestDependencies.written(in: body ?? "", repo: repo), isFork: fork, state: state)
     }
 
     private func keys(_ body: String, repo: String = "acme/app") -> [String] {
@@ -56,6 +57,42 @@ struct PullRequestDependenciesTests {
         #expect(keys("Follows up on #12. See acme/api#3. Closes #7.").isEmpty)
         #expect(keys("This doesn't depend on #12 at all, though it mentions it.").isEmpty)
         #expect(keys("```\nDepends on #4\n```").isEmpty)
+    }
+
+    @Test func onlyTheRunRightAfterTheKeywordCounts() {
+        #expect(keys("Depends on #1, #2 and acme/api#3") == ["acme/app#1", "acme/app#2", "acme/api#3"])
+        #expect(keys("Needs #4 & #5") == ["acme/app#4", "acme/app#5"])
+        #expect(keys("Needs more tests, follow-up to #12").isEmpty)
+        #expect(keys("Depends on the outcome of #12").isEmpty)
+        #expect(keys("Needs review (see also #7)").isEmpty)
+        #expect(keys("Depends on #3, see also #9") == ["acme/app#3"])
+    }
+
+    @Test func commentsAndTildeFencesAreNotRead() {
+        #expect(keys("<!-- Depends on #123 -->").isEmpty)
+        #expect(keys("<!--\nDepends on #123\n-->\nDepends on #4") == ["acme/app#4"])
+        #expect(keys("~~~\nDepends on #4\n~~~").isEmpty)
+    }
+
+    @Test func aForkBranchNamedLikeTheBaseIsNotAStackParent() {
+        let order = PullRequestDependencies.order([
+            item("acme/app", 1, head: "main", base: "main", fork: true),
+            item("acme/app", 2, head: "feature", base: "main"),
+        ])
+        #expect(order.allSatisfy { $0.waits.isEmpty })
+        let sameNames = PullRequestDependencies.order([
+            item("acme/app", 1, head: "main", base: "main"),
+            item("acme/app", 2, head: "feature", base: "main"),
+        ])
+        #expect(sameNames.allSatisfy { $0.waits.isEmpty })
+    }
+
+    @Test func aPRNoLongerOpenIsNotAStackParent() {
+        let order = PullRequestDependencies.order([
+            item("acme/app", 1, head: "part-1", state: "MERGED"),
+            item("acme/app", 2, head: "part-2", base: "part-1"),
+        ])
+        #expect(order.allSatisfy { $0.waits.isEmpty })
     }
 
     @Test func writtenDependenciesOrderPRsAcrossRepos() {

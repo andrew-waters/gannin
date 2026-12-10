@@ -25,7 +25,11 @@ enum PullRequestDependencies {
         let key: PRKey
         var headRef: String?
         var baseRef: String?
-        var body: String?
+        /// What its description says it needs (`written(in:repo:)`), read once
+        /// when the PR is fetched so ordering doesn't parse text again.
+        var written: [PRKey] = []
+        /// From a fork, so its branch name says nothing about this repo's.
+        var isFork = false
         /// `OPEN`, `MERGED` or `CLOSED`.
         var state: String
     }
@@ -78,8 +82,9 @@ enum PullRequestDependencies {
         }
         var inList = false
         var inFence = false
-        for line in body.components(separatedBy: .newlines) {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inFence.toggle(); inList = false; continue }
+        for line in withoutComments(body).components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { inFence.toggle(); inList = false; continue }
             if inFence { continue }
             if matches(heading, line) { inList = true; continue }
             if inList {
@@ -92,20 +97,46 @@ enum PullRequestDependencies {
         return found
     }
 
-    /// Every PR named in `text`.
+    /// Between two references of one run: a comma, `&` or `and`.
+    private static let separator = try! NSRegularExpression(pattern: #"\s*(?:,\s*(?:and\s+)?|&\s*|\band\s+)"#, options: [.caseInsensitive])
+
+    /// The PRs named at the start of `text`, as a run separated by commas,
+    /// `&` or `and`. What follows the run is prose, which only mentions PRs
+    /// ("Needs more tests, follow-up to #12") and so is left out.
     static func references(in text: String, repo: String) -> [PRKey] {
         let owner = repo.split(separator: "/").first.map(String.init) ?? repo
-        let whole = NSRange(text.startIndex..., in: text)
-        return reference.matches(in: text, range: whole).compactMap { match in
+        var keys: [PRKey] = []
+        var position = text.startIndex
+        while position < text.endIndex {
+            let rest = NSRange(position..., in: text)
+            guard let match = reference.firstMatch(in: text, options: .anchored, range: rest) else { break }
             func group(_ index: Int) -> String? {
                 Range(match.range(at: index), in: text).map { String(text[$0]) }
             }
-            if let slug = group(1), let number = group(2).flatMap(Int.init) { return PRKey(repo: slug, number: number) }
-            guard let number = group(5).flatMap(Int.init) else { return nil }
-            if let slug = group(3) { return PRKey(repo: slug, number: number) }
-            if let name = group(4) { return PRKey(repo: "\(owner)/\(name)", number: number) }
-            return PRKey(repo: repo, number: number)
+            if let slug = group(1), let number = group(2).flatMap(Int.init) {
+                keys.append(PRKey(repo: slug, number: number))
+            } else if let number = group(5).flatMap(Int.init) {
+                if let slug = group(3) {
+                    keys.append(PRKey(repo: slug, number: number))
+                } else if let name = group(4) {
+                    keys.append(PRKey(repo: "\(owner)/\(name)", number: number))
+                } else {
+                    keys.append(PRKey(repo: repo, number: number))
+                }
+            }
+            guard let end = Range(match.range, in: text)?.upperBound else { break }
+            let after = NSRange(end..., in: text)
+            guard let next = separator.firstMatch(in: text, options: .anchored, range: after),
+                  let nextEnd = Range(next.range, in: text)?.upperBound else { break }
+            position = nextEnd
         }
+        return keys
+    }
+
+    /// `body` without HTML comments, which PR templates fill with example
+    /// text such as `Depends on #123`.
+    private static func withoutComments(_ body: String) -> String {
+        body.replacingOccurrences(of: #"<!--[\s\S]*?(?:-->|$)"#, with: "", options: .regularExpression)
     }
 
     private static func matches(_ regex: NSRegularExpression, _ line: String) -> Bool {
@@ -133,13 +164,16 @@ enum PullRequestDependencies {
                 waits.append(Wait(key: key, kind: kind, state: byKey[key]?.state))
             }
             if let base = item.baseRef {
-                for other in items where other.key != item.key && other.key.repo == item.key.repo && other.headRef == base {
+                // A fork's branch can be named `main`, and a PR whose head
+                // and base names match (or one no longer open, whose branch
+                // name may be reused) isn't a stack's parent.
+                for other in items where other.key != item.key && other.key.repo == item.key.repo
+                    && other.headRef == base && other.headRef != other.baseRef
+                    && other.state == "OPEN" && !other.isFork {
                     add(other.key, .stacked)
                 }
             }
-            if let body = item.body {
-                for key in written(in: body, repo: item.key.repo) { add(key, .written) }
-            }
+            for key in item.written { add(key, .written) }
             result[item.key] = waits
         }
         return result
