@@ -124,6 +124,7 @@ private struct ReviewMenuItem: View {
     var body: some View {
         if let reference {
             ReviewWithClaudeButton(reference: reference)
+            ReviewStackButton(reference: reference)
             ExplainPullRequestButton(reference: reference)
         }
     }

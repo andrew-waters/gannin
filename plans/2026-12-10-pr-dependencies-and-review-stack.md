@@ -31,6 +31,6 @@ A piece of work often becomes several PRs that must merge in a set order. Gannin
 - [x] `headRef` and `body` on `SessionPullRequest`, read by the session PR query
 - [x] PRs pane in merge order with **Merge after**
 - [x] Work-session brief line, docs and changelog
-- [ ] Review Stack: walk up and down (merged and closed shown, not walked past; siblings left out)
-- [ ] Confirmation sheet with untickable PRs, then each review briefed with the stack and findings above it
-- [ ] Docs for Review Stack in `agents/reviews.md`
+- [x] Review Stack: walk up and down (merged and closed shown, not walked past; siblings left out)
+- [x] Confirmation sheet with untickable PRs, then each review briefed with the stack and findings above it
+- [x] Docs for Review Stack in `agents/reviews.md`

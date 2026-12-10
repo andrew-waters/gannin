@@ -86,6 +86,7 @@ struct PullRequestWindow: View {
         .toolbar {
             if !isEmbedded {
                 ToolbarItem { ReviewWithClaudeButton(reference: reference) }
+                ToolbarItem { ReviewStackButton(reference: reference) }
                 ToolbarItem { ExplainPullRequestButton(reference: reference) }
             }
         }

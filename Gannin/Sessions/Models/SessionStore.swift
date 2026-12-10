@@ -504,6 +504,9 @@ final class SessionStore {
     /// A review being started for a PR, by its ID, so concurrent starts for
     /// the same PR (`startReview`) share one instead of making two.
     @ObservationIgnored var startingReviews: [String: Task<CodeSession, Never>] = [:]
+    /// Stacks whose reviews are being started in order, by the first PR's ID
+    /// (`startStackReviews`).
+    @ObservationIgnored var stackReviewRuns: [String: Task<Void, Never>] = [:]
     /// What each session's transcript says, read while its terminal runs.
     var transcripts: [UUID: SessionTranscript] = [:]
     @ObservationIgnored var readers: [UUID: any TranscriptParsing] = [:]
