@@ -37,5 +37,9 @@ paths:
 - Never make the session's folder from the upload: the start script takes an existing folder for a checkout, and a harness clone needs an empty one. Retry on start instead (`retryAttachments`).
 - Mark one sent only when `submit(_:withAttachmentsTo:)` has put a prompt naming it in the terminal.
 
+## Pull request order
+- Keep `SessionBrief.dependsOnNote` (the "Depends on" line sessions are told to write) matching what `PullRequestDependencies.written` reads: a session that writes a form the reader skips shows no order, with nothing to say why.
+- Never infer a dependency from a mention of a PR number or from branch names across repos: the order is shown as fact and a guessed one would send people to merge in the wrong order.
+
 ## Testing
-`SessionModeTests` covers mode parsing, `TranscriptReader`'s permission mode and `TerminalKeys.encode`; `SessionRulesTests` covers session rules; `SessionAttachmentsTests` covers attachment names, paths, the upload script and the prompt. Nothing covers the copy to a box, `SessionTerminal.press` or the rest of transcript parsing (Activity, cost, questions, plans); check those by hand in a running session.
+`PullRequestDependenciesTests` covers reading and ordering PR dependencies. `SessionModeTests` covers mode parsing, `TranscriptReader`'s permission mode and `TerminalKeys.encode`; `SessionRulesTests` covers session rules; `SessionAttachmentsTests` covers attachment names, paths, the upload script and the prompt. Nothing covers the copy to a box, `SessionTerminal.press` or the rest of transcript parsing (Activity, cost, questions, plans); check those by hand in a running session.

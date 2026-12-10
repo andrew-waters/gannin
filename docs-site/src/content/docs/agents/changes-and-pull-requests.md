@@ -28,6 +28,7 @@ Click a line's number, or use Comment on This Line, to write a comment. Comments
 
 The PRs pane lists the session's pull requests: those Claude opened from the session's branch, or any you open from it. Each shows its state, review, conflicts and checks. Gannin looks every two minutes (every minute while checks run), set in Settings › Sync.
 
+- PRs are listed in merge order, and an open PR that has to wait shows **Merge after** with what it needs merged first. Gannin reads that from two things only: a PR whose base branch is another PR's branch in the same repo, and a line in the PR's description that starts "Depends on", "Blocked by" or "Needs" followed by `#12`, `repo#12`, `owner/repo#12` or a PR's URL (or a list under a "Dependencies" heading). A description that only mentions a PR number depends on nothing. A merged PR is no longer waited for, and one named but not in this session is listed by its number. PRs that wait for each other are kept in the list, with a note that there's no order to merge them in. Sessions are told to write the "Depends on" line when one PR needs another.
 - **Send Failures to Claude** pastes the failed checks, with how to read their logs, into Claude's prompt. **Re-run Failed Checks** asks GitHub to run them again.
 - Open review threads and reviews with words in them are listed with ticks. **Send N to Claude** pastes the ticked ones as one prompt.
 

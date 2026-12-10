@@ -324,6 +324,9 @@ enum SessionScript {
 /// The issue as claude first reads it: what Gannin already knows, so a
 /// session starts with the context instead of going looking for it.
 enum SessionBrief {
+    /// Gannin reads this line from a PR's description to show which PRs merge first
+    /// (`PullRequestDependencies.written`), so the wording must keep matching it.
+    static let dependsOnNote = "- When a pull request can't merge until another has (one stacked on another's branch, or changes in different repos where one must land first), put a line in its description for each one it needs, as `Depends on owner/repo#123` (or `Depends on #123` in the same repo). Gannin reads those lines to show the merge order."
     /// A plan or requirement about the issue is included whole, up to this.
     private static let maxDocumentLength = 30_000
 
@@ -472,6 +475,7 @@ enum SessionBrief {
             let create = limit == .draftPR ? "a draft pull request with `gh pr create --draft`" : "a pull request with `gh pr create`"
             let createEach = limit == .draftPR ? "a draft pull request per repo with `gh pr create --draft`" : "a pull request per repo with `gh pr create`"
             let noIssueNote = session.isMaintenance ? "Routine maintenance, no issue." : "Quick change, no issue."
+            if limit != .localOnly { working.append(Self.dependsOnNote) }
             working += [
                 limit == .localOnly
                     ? "- Commit in each worktree, and stop there: this run is Local only, so don't push or open a pull request (see Scheduled run)."
@@ -497,6 +501,7 @@ enum SessionBrief {
                 working.append(readyForReviewNote(session))
             }
             working.append("- When the change is ready, open a pull request with `gh pr create` and put \"Closes \(session.closingReference)\" in its body so it links to the issue.\(reviewFirst)")
+            working.append(Self.dependsOnNote)
             if let harness {
                 working.append("- A plan's checkboxes are ticked off as its tasks land. The plan is in \(harness.repo), not this worktree.")
             }
