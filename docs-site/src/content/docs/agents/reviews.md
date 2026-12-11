@@ -9,6 +9,12 @@ Review with Claude starts a review session for a pull request. It's on a PR's dr
 
 If you have team prompts or skills for reviews, a sheet first lets you tick which to add, and a note. Starts with no sheet (notifications, the menu bar) use the defaults.
 
+## Review Stack
+
+**Review Stack** (next to Review with Claude) reviews a PR together with the PRs it's stacked with, in the order they merge. It looks both ways from the PR: up through what it needs merged first (the PR its base branch belongs to, and PRs its description names with "Depends on", "Blocked by" or "Needs"), and down through what needs it (PRs whose base branch is its branch, and PRs whose description names it). See [Changes and pull requests](/docs/agents/changes-and-pull-requests/#prs) for what counts as a dependency. A sibling that only branches off an ancestor isn't included, a merged or closed PR is shown but not followed further, and a stack stops at 25 PRs. Finding the PRs that name this one uses GitHub's search, which can lag for a PR opened or edited a moment ago and only reads the newest 150 results of each search; when it had more, the sheet says the results may be incomplete.
+
+A sheet lists the stack in merge order. Untick any PR to leave it out; merged and closed ones can't be reviewed, and neither can one in a repo no harness of your project covers (each PR is reviewed in the harness covering its own repo). **Review N PRs** starts a review for each ticked PR, in that order, and opens the first. Each review starts once the one before it has a result (waiting up to 30 minutes), and its prompt names the stack and lists the findings the earlier reviews gave, so it reviews the PR as the next step on them and doesn't repeat what they raised. A PR that already has a review open keeps it as it is. Nothing is posted to GitHub: each review is posted from its own tab, as usual.
+
 ## Review workflows
 
 A review runs through the project's review [workflow](/docs/agents/workflows/). With none set up, it's Gannin's own single reviewer, as described on this page. A workflow can instead run several [specialists](/docs/concepts/specialists-and-workflows/), one after another or side by side, each for one or more rounds:

@@ -97,7 +97,10 @@ extension SessionStore {
     /// project's review routing rules give the PR (`ReviewRuns.swift`).
     /// `automatic` marks it as an automatic run before any of its workflow's
     /// steps start, so they count against the cap from the first.
-    func startReview(of pr: PullRequestReference, harness setup: HarnessConfig, harnessPath: String, choice: PromptChoice? = nil, reveals: Bool = true, workflow picked: AgentWorkflow? = nil, automatic: Bool = false) async -> CodeSession {
+    /// `stack` is what to tell the reviewer about the stack of PRs this one is
+    /// in (`ReviewStack.brief`); it's added to the prompt of a review started
+    /// now, and a review already open for the PR keeps the prompt it has.
+    func startReview(of pr: PullRequestReference, harness setup: HarnessConfig, harnessPath: String, choice: PromptChoice? = nil, reveals: Bool = true, workflow picked: AgentWorkflow? = nil, automatic: Bool = false, stack: String? = nil) async -> CodeSession {
         if let existing = review(of: pr.id) {
             if reveals { reveal(existing.id) }
             return existing
@@ -126,6 +129,7 @@ extension SessionStore {
                 instructions: instructions.map(Self.reviewInstructions), isReviewer: true, reviewOf: pr
             )
             session.reviewConfig = config.isEmpty ? nil : config
+            if let stack { session.prompt = (session.prompt ?? "") + "\n\n" + stack }
             // A workflow of more than Gannin's one step: the lead runs its
             // first step, with the rest started beside and after it.
             let workflow: AgentWorkflow
