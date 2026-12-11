@@ -434,6 +434,8 @@ fn pull(job: &Watched) -> Result<(), String> {
     let probe = format!(
         r#"cd {remote} 2>/dev/null || exit 0
 for f in state tool.json pr changed started agent_id gate/request; do [ -f "$f" ] && printf '%s %s\n' "$f" "$(base64 < "$f" | tr -d '\n')"; done
+for f in gate/requests/*; do [ -f "$f" ] && printf 'request %s %s\n' "${{f#gate/requests/}}" "$(base64 < "$f" | tr -d '\n')"; done
+echo requests
 t=""
 if [ -f transcript_path ]; then t=$(cat transcript_path); fi
 if [ -z "$t" ] || [ ! -f "$t" ]; then t=$(ls "$HOME"/.claude/projects/*/{id}.jsonl 2>/dev/null | head -1); fi
@@ -458,9 +460,38 @@ exit 0
     let decode = |text: &str| base64::engine::general_purpose::STANDARD.decode(text.trim()).ok();
     let mut shrank = false;
     let mut changed: Vec<(String, String)> = Vec::new();
+    let requests = crate::work_flow::requests_dir(&job.local);
+    let mut listed: Vec<String> = Vec::new();
     for line in output.lines() {
         let (name, value) = line.split_once(' ').unwrap_or((line, ""));
         match name {
+            // A held push's request, one file each. A file still being
+            // written there has a dot name, which the glob leaves out.
+            "request" => {
+                let Some((file, body)) = value.split_once(' ') else { continue };
+                listed.push(file.to_string());
+                let (true, Some(bytes)) = (crate::work_flow::is_request_name(file), decode(body)) else { continue };
+                let path = requests.join(file);
+                if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                    // Moved into place whole: the panel reads this folder
+                    // while the mirror writes it.
+                    let tmp = requests.join(format!(".{file}"));
+                    let _ = std::fs::create_dir_all(&requests);
+                    if std::fs::write(&tmp, bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+            }
+            // The end of the list, printed only once the folder there was
+            // read. A request the app answered is removed there and here,
+            // but a list read before the removal there brings it back here:
+            // one no longer there goes here too.
+            "requests" => {
+                let names: Vec<String> = std::fs::read_dir(&requests).map(|e| e.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+                for gone in names.iter().filter(|n| crate::work_flow::is_request_name(n.as_str()) && !listed.contains(*n)) {
+                    let _ = std::fs::remove_file(requests.join(gone));
+                }
+            }
             // A file of the session's own in the harness (a plan, its
             // screens and architecture), by checksum: fetched when it changes.
             "sum" => {

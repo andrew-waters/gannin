@@ -14,10 +14,26 @@ that any workflow can set up.
    - Reviewers (Claude Code specialists, or a one-shot CLI such as Junie), read only. Their findings go
      to the session; it fixes what it agrees with and answers the rest, then the reviewers look again.
    - Commands (`npm test`, `cargo clippy -- -D warnings`), which must pass.
-   - A hook holds `git push` and `gh pr create` until the gate is clear for the current commit. Push
-     Anyway overrides it, from the session's panel.
+   - A hook holds `git push`, `gh pr create` and `gh pr ready` until the gate is clear for the commit
+     being pushed, and starts a round on that repository's checkout. A push it can't place (a
+     directory from a variable, a branch that isn't checked out, a commit made earlier in the same
+     command) is held and the session told how to push so it can. If the hook can't do its job (no
+     git, no awk, a call too large to read, or, on Claude Code 2.1.295 and later, a timeout), the
+     push is blocked. Push Anyway overrides it, from the session's panel.
+   - Every held push is answered once. Rounds run one at a time, and a push held while one runs
+     waits its turn. When a round ends, its findings answer the pushes that waited for the same commit
+     of the same repository. Any other push gets a round of its own. A push for a commit already
+     cleared is told so. Push Anyway answers the pushes waiting for its commit. A push not yet answered
+     when the app quits or crashes gets its round when the session is next open.
+   - A round clears only the commit it was asked about, checked out with nothing uncommitted. If the
+     worktree's HEAD is another commit when the round starts or ends (the session committed or checked
+     out meanwhile), if it has changes that aren't committed (an untracked `.DS_Store` or
+     `.claude/settings.local.json` aside), or if git can't read it, the push stays held and the session
+     is told why. A round that starts that way doesn't run its reviewers, and one that starts with HEAD
+     elsewhere runs nothing. A round held this way doesn't count towards the reviewers' cap.
    - What holds the gate: blockers and majors must be fixed or answered; minors and nits go to the
      session once, as suggestions, without another round. The rounds have a cap (and time and cost caps).
+     Each repository keeps its own rounds and findings, so pushes to one don't use up another's rounds.
 4. **On the PR.** Steps on the pull request once it's open: reviewers (as Gannin's steps after the session
    run today), and dealing with the bots' comments (CodeRabbit and the like) in the session.
 5. **Done.** The PR is open, its checks pass, and the bots' comments are dealt with. A scheduler sequence
