@@ -285,15 +285,15 @@ struct AgentMetricsPage: View {
     private var reviewerColumns: [StatsColumn<ReviewerRow>] {
         let who = StatsColumn<ReviewerRow>(
             id: "who", title: "Reviewer", help: "Who ran the review", minWidth: 180,
-            sortKey: { .text($0.id) }, cell: { row in AnyView(Text("@\(row.id)").fontWeight(.medium)) })
+            sortKey: { .text($0.id) }, content: { row in .text("@\(row.id)", style: .emphasised) })
         let accepted = StatsColumn<ReviewerRow>(
             id: "accepted", title: "Acted on", help: "Posted findings whose threads were resolved", width: 90, alignment: .trailing,
             sortKey: { row in .number(row.posted == 0 ? -1 : Double(row.accepted) / Double(row.posted)) },
-            cell: { row in AnyView(Text(Self.percent(row.accepted, of: row.posted)).monospacedDigit()) })
+            content: { row in .text(Self.percent(row.accepted, of: row.posted), style: .digits) })
         let last = StatsColumn<ReviewerRow>(
             id: "last", title: "Last review", help: "When they last reviewed", width: 130,
             sortKey: { row in .number(row.last.timeIntervalSince1970) },
-            cell: { row in AnyView(Text(row.last.formatted(.relative(presentation: .named))).foregroundStyle(.secondary)) })
+            content: { row in .text(row.last.formatted(.relative(presentation: .named)), style: .secondary) })
         let reviews = number("reviews", "Reviews", "Reviews run") { $0.reviews }
         let automatic = number("automatic", "By themselves", "Posted automatically, from review requests") { $0.automatic }
         let posted = number("posted", "Posted", "Findings posted") { $0.posted }
@@ -304,7 +304,7 @@ struct AgentMetricsPage: View {
     private func number(_ id: String, _ title: String, _ help: String, _ value: @escaping (ReviewerRow) -> Int) -> StatsColumn<ReviewerRow> {
         StatsColumn(id: id, title: title, help: help, width: 100, alignment: .trailing,
                     sortKey: { .number(Double(value($0))) },
-                    cell: { row in AnyView(Text("\(value(row))").monospacedDigit()) })
+                    content: { row in .text("\(value(row))", style: .digits) })
     }
 
     private var reviewColumns: [StatsColumn<Row>] {

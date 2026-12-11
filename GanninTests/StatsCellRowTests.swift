@@ -35,6 +35,14 @@ struct StatsCellRowTests {
         #expect(row() != row(cells: [.number("1", dimmed: true), .bar(30, full: 60)]))
     }
 
+    @Test func textCellsDifferByStringAndStyle() {
+        let base = row(cells: [.text("a"), .text("1", style: .digits)])
+        #expect(base == row(cells: [.text("a"), .text("1", style: .digits)]))
+        #expect(base != row(cells: [.text("b"), .text("1", style: .digits)]))
+        #expect(base != row(cells: [.text("a", style: .secondary), .text("1", style: .digits)]))
+        #expect(base != row(cells: [.text("a"), .text("1", style: .emphasised)]))
+    }
+
     @Test func differsWhenStripingOrSelectionChanges() {
         #expect(row() != row(striped: true))
         #expect(row() != row(isSelected: true))
