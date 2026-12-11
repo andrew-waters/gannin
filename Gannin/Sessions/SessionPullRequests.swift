@@ -61,10 +61,22 @@ struct SessionPullRequest: Identifiable, Hashable {
     let feedback: [Feedback]
     /// The branch it merges into.
     var baseRef: String? = nil
+    /// Its own branch, which another PR's `baseRef` may name.
+    var headRef: String? = nil
+    /// What its description says must merge first. Only these are kept, not
+    /// the description: an edit to its text must not read as a change to the
+    /// PR, and a long one would be held and compared on every poll.
+    var dependsOn: [PRKey] = []
+    /// From a fork.
+    var isFork = false
     /// Whether an approval still stands: one given by someone not asked to
     /// review again. `reviewDecision` stays `APPROVED` through a re-request,
     /// so it alone can't say the PR is still approved. Nil when not known.
     var approvalStands: Bool? = nil
+
+    var dependencyItem: PullRequestDependencies.Item {
+        .init(key: PRKey(repo: repo, number: number), headRef: headRef, baseRef: baseRef, written: dependsOn, isFork: isFork, state: state)
+    }
 
     var failed: [Check] { checks.filter { $0.state == .failed } }
     var pending: [Check] { checks.filter { $0.state == .pending } }
@@ -191,8 +203,10 @@ struct SessionPullRequestsPane: View {
                     ))
                     .help("New failing checks and review comments are pasted into the session for Claude to address: now if it's waiting for you, else when it finishes its turn. Settings > General > Agent sets the default.")
                 }
-                ForEach(pullRequests) { pr in
-                    section(pr)
+                let entries = PullRequestDependencies.order(pullRequests.map(\.dependencyItem))
+                let byKey = Dictionary(pullRequests.map { (PRKey(repo: $0.repo, number: $0.number), $0) }, uniquingKeysWith: { first, _ in first })
+                ForEach(entries, id: \.key) { entry in
+                    if let pr = byKey[entry.key] { section(pr, entry: entry) }
                 }
                 if let error {
                     Text(error)
@@ -212,7 +226,7 @@ struct SessionPullRequestsPane: View {
     }
 
     @ViewBuilder
-    private func section(_ pr: SessionPullRequest) -> some View {
+    private func section(_ pr: SessionPullRequest, entry: PullRequestDependencies.Entry) -> some View {
         let running = sessions.isRunning(session.id)
         let sent = sessions.sent[session.id] ?? []
         Section {
@@ -233,6 +247,18 @@ struct SessionPullRequestsPane: View {
             }
             .font(.callout)
             .labelStyle(DotLabelStyle())
+
+            if pr.state == "OPEN", !entry.outstanding.isEmpty {
+                LabeledContent("Merge after", value: entry.outstanding.map { wait in
+                    wait.state == "CLOSED" ? "\(wait.key.text) (closed)" : wait.key.text
+                }.joined(separator: ", "))
+                    .font(.callout)
+                if entry.inCycle {
+                    Text("This PR waits on PRs that wait for each other, so there's no order to merge them in.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
 
             if !pr.checks.isEmpty {
                 LabeledContent("Checks", value: summary(pr.checks))
@@ -446,7 +472,7 @@ extension GitHubAPI {
               \(lookups)
             }
             fragment SessionPR on PullRequest {
-              id number title url state isDraft reviewDecision mergeable baseRefName
+              id number title url state isDraft reviewDecision mergeable baseRefName headRefName isCrossRepository body
               latestOpinionatedReviews(first: 10) { nodes { state author { login } } }
               reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
               author { login }
@@ -725,6 +751,9 @@ struct SessionRawPullRequest: Decodable {
     let reviewDecision: String?
     let mergeable: String?
     let baseRefName: String?
+    let headRefName: String?
+    let isCrossRepository: Bool?
+    let body: String?
     let latestOpinionatedReviews: Connection<OpinionatedReview>?
     let reviewRequests: Connection<ReviewRequest>?
     let author: Login?
@@ -792,7 +821,8 @@ struct SessionRawPullRequest: Decodable {
             id: id, number: number, title: title, url: url, repo: repository.nameWithOwner, author: prAuthor, state: state,
             isDraft: isDraft ?? false, reviewDecision: reviewDecision, mergeable: mergeable,
             checks: checks.sorted { (order($0.state), $0.name) < (order($1.state), $1.name) }, feedback: feedback, baseRef: baseRefName,
-            approvalStands: approvalStands
+            headRef: headRefName, dependsOn: PullRequestDependencies.written(in: body ?? "", repo: repository.nameWithOwner),
+            isFork: isCrossRepository ?? false, approvalStands: approvalStands
         )
     }
 
