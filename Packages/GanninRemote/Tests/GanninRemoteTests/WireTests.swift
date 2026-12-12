@@ -34,6 +34,8 @@ private func roundTrip<M: Codable & Equatable>(_ message: M) throws -> M {
         .intent(id: "11", session: "A", promptID: nil, intent: .finish(kind: .stale)),
         .reviewPreview(id: "9", session: "A", fresh: true),
         .fullMessage(id: "10", session: "A"),
+        .startReview(id: "12", pullRequest: "PR_1"),
+        .intent(id: "13", session: "A", promptID: nil, intent: .reviewAgain),
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
 }
@@ -62,7 +64,7 @@ private let preview = RemoteReviewPreview(
     )]
     reviewing.review = RemoteReviewSummary(
         verdict: .requestChanges, headline: "Needs a test", risk: "medium", effort: 2, findings: 4,
-        posted: .comment, postedAt: Date(timeIntervalSince1970: 1_800_000_000), postedLatest: false, canPost: true
+        posted: .comment, postedAt: Date(timeIntervalSince1970: 1_800_000_000), postedLatest: false, canPost: true, canReviewAgain: true
     )
     reviewing.finish = .review
     let messages: [ServerMessage] = [
@@ -78,6 +80,15 @@ private let preview = RemoteReviewPreview(
         .reviewPreview(id: "6", result: .failed(message: "Offline")),
         .fullMessage(id: "7", text: "Done.\n\nAll tests pass.", cut: false),
         .fullMessage(id: "8", text: nil, cut: false),
+        .reviewRequests(requests: [
+            RemoteReviewRequest(id: "PR_2", reference: "acme/app#13", title: "Add search", url: "https://github.com/acme/app/pull/13",
+                                author: "sam", isDraft: true, updatedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+            RemoteReviewRequest(id: "PR_3", reference: "acme/other#1", title: "Bump", url: "https://github.com/acme/other/pull/1",
+                                author: nil, isDraft: false, updatedAt: Date(timeIntervalSince1970: 1_800_000_000), cannotStart: "No project covers it."),
+        ]),
+        .reviewStarted(id: "9", result: .started(session: "B")),
+        .reviewStarted(id: "10", result: .refused(reason: .notRequested)),
+        .reviewStarted(id: "11", result: .failed(message: "Gannin is closing.")),
         .heartbeat,
     ]
     for message in messages { #expect(try roundTrip(message) == message) }

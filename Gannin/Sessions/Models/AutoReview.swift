@@ -592,6 +592,45 @@ extension SessionStore {
         return true
     }
 
+    /// Whether Review Again can ask the review's claude now: it's waiting for a prompt, or its
+    /// terminal isn't running (it's resumed). Not while it works or a prompt of its own waits,
+    /// where the request would be typed into what's on screen, nor once claude has exited and
+    /// left its shell, where it would go to bash.
+    func canReviewAgain(_ id: UUID) -> Bool {
+        guard sessions[id]?.reviewOf != nil else { return false }
+        return !isRunning(id) || state(id) == .idle
+    }
+
+    /// Review Again, by hand (the review tab's button, or the phone): asks the reviewer to fetch
+    /// the PR and review it afresh, with the learnings covering the PR now, as the diff may have
+    /// grown since its first prompt. Its watch's counts are cleared, as it's looking at what
+    /// changed. Unlike `reviewAgain` it doesn't make the round automatic, so nothing is posted by
+    /// itself. False when claude can't be asked (`canReviewAgain`).
+    @discardableResult
+    func reviewAgainByHand(_ id: UUID) async -> Bool {
+        guard canReviewAgain(id), let pr = sessions[id]?.reviewOf else { return false }
+        let learnings = await reviewLearnings(org: pr.org, harnessRepo: sessions[id]?.harnessRepo, repo: pr.repo, number: pr.number)
+        let learned = HarnessLearning.reviewInstructions(learnings).map { "\n\n\($0)" } ?? ""
+        let prompt = "The PR may have changed. Fetch it again, review it afresh, and end the same way with the JSON block, listing in `resolved` the threads now dealt with.\(learned)"
+        // Claude may have started on something while the learnings were fetched.
+        guard canReviewAgain(id), let session = sessions[id] else { return false }
+        if isRunning(id) {
+            guard submit(prompt, to: id) else { return false }
+        } else {
+            if session.archivedAt != nil { update(id) { $0.archivedAt = nil } }
+            pendingPrompts[id] = prompt
+            _ = open(session)
+        }
+        update(id) { session in
+            session.watch?.hasNewCommits = false
+            session.watch?.newComments = 0
+            session.watch?.changedAt = nil
+            // Its last check described what's now being reviewed.
+            session.watch?.lastCheckedAt = nil
+        }
+        return true
+    }
+
     /// A prompt waiting for claude to start, sent now it's ready.
     func sendPendingPrompt(_ id: UUID) {
         // What the local review owes goes first, each piece taken by its id

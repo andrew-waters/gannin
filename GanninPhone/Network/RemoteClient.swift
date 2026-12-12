@@ -38,6 +38,7 @@ final class RemoteClient {
     @ObservationIgnored private var waiting: [String: CheckedContinuation<RemoteResult, Error>] = [:]
     @ObservationIgnored private var waitingPreviews: [String: CheckedContinuation<RemoteReviewPreviewResult, Error>] = [:]
     @ObservationIgnored private var waitingMessages: [String: CheckedContinuation<(text: String?, cut: Bool), Error>] = [:]
+    @ObservationIgnored private var waitingStarts: [String: CheckedContinuation<RemoteStartReviewResult, Error>] = [:]
     @ObservationIgnored private var closeSignal: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
@@ -76,7 +77,8 @@ final class RemoteClient {
         guard phase == .connected else { throw PhoneError.notConnected }
         let id = UUID().uuidString
         let seconds = switch intent {
-        case .postReview: Self.gitHubSeconds
+        // Review Again reads the learnings covering the PR's files from GitHub first.
+        case .postReview, .reviewAgain: Self.gitHubSeconds
         case .finish: Self.finishSeconds
         default: Self.answerSeconds
         }
@@ -115,6 +117,21 @@ final class RemoteClient {
             Task { [self] in
                 try? await Task.sleep(for: .seconds(Self.gitHubSeconds))
                 waitingPreviews.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
+            }
+        }
+    }
+
+    /// Asks the Mac to start Claude's review of a pull request your review is asked on. Starting
+    /// reads the PR's files from GitHub first, so it's given as long as posting.
+    func startReview(pullRequest: String) async throws -> RemoteStartReviewResult {
+        guard phase == .connected else { throw PhoneError.notConnected }
+        let id = UUID().uuidString
+        return try await withCheckedThrowingContinuation { continuation in
+            waitingStarts[id] = continuation
+            send(.startReview(id: id, pullRequest: pullRequest))
+            Task { [self] in
+                try? await Task.sleep(for: .seconds(Self.gitHubSeconds))
+                waitingStarts.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
             }
         }
     }
@@ -220,6 +237,8 @@ final class RemoteClient {
                     waitingPreviews.removeValue(forKey: id)?.resume(returning: result)
                 case .fullMessage(let id, let text, let cut):
                     waitingMessages.removeValue(forKey: id)?.resume(returning: (text, cut))
+                case .reviewStarted(let id, let result):
+                    waitingStarts.removeValue(forKey: id)?.resume(returning: result)
                 default:
                     break
                 }
@@ -248,6 +267,9 @@ final class RemoteClient {
         let messages = waitingMessages
         waitingMessages = [:]
         for continuation in messages.values { continuation.resume(throwing: PhoneError.notConnected) }
+        let starts = waitingStarts
+        waitingStarts = [:]
+        for continuation in starts.values { continuation.resume(throwing: PhoneError.notConnected) }
     }
 
     private func watchSilence() async {

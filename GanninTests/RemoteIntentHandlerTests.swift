@@ -53,6 +53,11 @@ final class FakeControl: RemoteSessionControl {
         calls.append("finish:\(kind.rawValue)")
         return finishResult
     }
+    var reviewAgainResult: RemoteResult = .ok
+    func remoteReviewAgain(_ id: UUID) async -> RemoteResult {
+        calls.append("review-again")
+        return reviewAgainResult
+    }
 }
 
 private let sessionID = UUID().uuidString
@@ -190,6 +195,18 @@ private func run(_ control: FakeControl, _ intent: RemoteIntent, promptID: Strin
     control.exists = false
     #expect(await run(control, .finish(kind: .review)) == .refused(reason: .unknownSession))
     #expect(control.calls == ["finish:stale", "finish:merged"])
+}
+
+@Test @MainActor func reviewAgainReachesTheStoreWhetherOrNotClaudeIsRunning() async {
+    let control = FakeControl()
+    // The store resumes a review whose claude isn't running.
+    control.running = false
+    #expect(await run(control, .reviewAgain) == .ok)
+    control.reviewAgainResult = .refused(reason: .reviewBusy)
+    #expect(await run(control, .reviewAgain) == .refused(reason: .reviewBusy))
+    control.exists = false
+    #expect(await run(control, .reviewAgain) == .refused(reason: .unknownSession))
+    #expect(control.calls == ["review-again", "review-again"])
 }
 
 @Test @MainActor func aPostsRefusalOrFailureReachesThePhone() async {

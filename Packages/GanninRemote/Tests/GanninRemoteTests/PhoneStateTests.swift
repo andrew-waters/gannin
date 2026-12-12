@@ -62,6 +62,24 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.tabs == [.reviews])
 }
 
+@Test func reviewsAskedOfYouOpenTheReviewsTabOnTheirOwn() {
+    let request = RemoteReviewRequest(id: "PR_1", reference: "acme/app#1", title: "Add search", url: "https://github.com/acme/app/pull/1",
+                                      author: "sam", isDraft: false, updatedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    var state = RemoteSessionsState()
+    state.apply(.snapshot(sessions: [make("W1", .idle)]))
+    #expect(state.tabs == [.work])
+    state.apply(.reviewRequests(requests: [request]))
+    #expect(state.reviewRequests == [request])
+    #expect(state.tabs == [.work, .reviews])
+    state.apply(.snapshot(sessions: []))
+    #expect(state.tabs == [.reviews])
+    #expect(!state.isEmpty)
+    // The Mac sends the whole list each time, so an empty one clears it.
+    state.apply(.reviewRequests(requests: []))
+    #expect(state.tabs.isEmpty)
+    #expect(state.isEmpty)
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))

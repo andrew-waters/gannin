@@ -3,7 +3,7 @@ import Foundation
 /// What the Mac and the phone agree on before they say anything else.
 public enum RemoteProtocol {
     /// Bumped when a message changes in a way an older side can't read.
-    public static let version = 5
+    public static let version = 6
     /// The Bonjour service the Mac advertises.
     public static let serviceType = "_gannin._tcp"
     /// The largest frame either side accepts, length prefix excluded.
@@ -191,10 +191,13 @@ public struct RemoteReviewSummary: Codable, Sendable, Equatable {
     public var postedLatest: Bool
     /// Whether the phone may offer Post: the result is final (a workflow run has finished).
     public var canPost: Bool
+    /// Whether the phone may offer Review Again: Claude is waiting for a prompt, or not running
+    /// (the Mac resumes it). Not while it works or a prompt of its own waits.
+    public var canReviewAgain: Bool
 
     public init(
         verdict: RemoteReviewEvent?, headline: String?, risk: String?, effort: Int?, findings: Int,
-        posted: RemoteReviewEvent?, postedAt: Date?, postedLatest: Bool, canPost: Bool
+        posted: RemoteReviewEvent?, postedAt: Date?, postedLatest: Bool, canPost: Bool, canReviewAgain: Bool = false
     ) {
         self.verdict = verdict
         self.headline = headline
@@ -205,6 +208,7 @@ public struct RemoteReviewSummary: Codable, Sendable, Equatable {
         self.postedAt = postedAt
         self.postedLatest = postedLatest
         self.canPost = canPost
+        self.canReviewAgain = canReviewAgain
     }
 }
 
@@ -406,6 +410,46 @@ public enum RemoteReviewPreviewResult: Codable, Sendable, Equatable {
     case failed(message: String)
 }
 
+/// A pull request whose review is asked of you, as the Mac's last check of GitHub found it, with no
+/// review of it running yet.
+public struct RemoteReviewRequest: Codable, Sendable, Equatable, Identifiable {
+    /// The most the Mac sends: with titles cut to `maxTitle`, they stay well inside one frame.
+    public static let maxRequests = 50
+    public static let maxTitle = 200
+
+    /// The pull request's node ID, which starting its review names.
+    public var id: String
+    /// `owner/repo#123`.
+    public var reference: String
+    public var title: String
+    public var url: String
+    /// Who opened it.
+    public var author: String?
+    public var isDraft: Bool
+    public var updatedAt: Date
+    /// Why the Mac can't run its review (no project covers its repository), nil when it can.
+    public var cannotStart: String?
+
+    public init(id: String, reference: String, title: String, url: String, author: String?, isDraft: Bool, updatedAt: Date, cannotStart: String? = nil) {
+        self.id = id
+        self.reference = reference
+        self.title = title
+        self.url = url
+        self.author = author
+        self.isDraft = isDraft
+        self.updatedAt = updatedAt
+        self.cannotStart = cannotStart
+    }
+}
+
+/// The Mac's answer to starting a review.
+public enum RemoteStartReviewResult: Codable, Sendable, Equatable {
+    /// The review's session: the one just started, or the one the pull request already had.
+    case started(session: String)
+    case refused(reason: RemoteRefusal)
+    case failed(message: String)
+}
+
 public struct RemoteAnswer: Codable, Sendable, Equatable {
     public var question: String
     public var answer: String
@@ -432,6 +476,9 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     /// Finishes the session the way the phone was offered (`RemoteSession.finish`). The Mac
     /// refuses with `cannotFinish` when it would now finish it another way, or not at all.
     case finish(kind: RemoteFinish)
+    /// Asks a PR review's Claude to fetch the PR and review it afresh, as Review Again does on the
+    /// Mac. Refused with `reviewBusy` while Claude works or a prompt of its own waits.
+    case reviewAgain
 
     /// The reason the Mac would refuse this intent whatever the session's state, if any.
     public var invalidReason: RemoteRefusal? {
@@ -449,7 +496,7 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
             return revision.isEmpty ? .invalid : nil
         case .dismissFinding(let key, _):
             return key.isEmpty ? .invalid : nil
-        case .deny, .interrupt, .finish:
+        case .deny, .interrupt, .finish, .reviewAgain:
             return nil
         }
     }
@@ -458,7 +505,7 @@ public enum RemoteIntent: Codable, Sendable, Equatable {
     public var answersPrompt: Bool {
         switch self {
         case .answer, .choose, .deny: true
-        case .prompt, .interrupt, .setMode, .postReview, .dismissFinding, .finish: false
+        case .prompt, .interrupt, .setMode, .postReview, .dismissFinding, .finish, .reviewAgain: false
         }
     }
 }
@@ -495,6 +542,13 @@ public enum RemoteRefusal: String, Codable, Sendable, Equatable, CaseIterable {
     case cannotFinish
     /// The session is being finished already.
     case finishing
+    /// The pull request no longer asks for your review, or the request was dismissed on the Mac.
+    case notRequested
+    /// No project on the Mac covers the pull request's repository, so its review has nowhere to run.
+    case noProject
+    /// The review's Claude is working, or waiting on a prompt of its own, so it can't be asked to
+    /// review again now.
+    case reviewBusy
 }
 
 public enum RemoteResult: Codable, Sendable, Equatable {
@@ -515,6 +569,9 @@ public enum ClientMessage: Codable, Sendable, Equatable {
     case reviewPreview(id: String, session: String, fresh: Bool)
     /// Asks for the whole of a session's last reply; answered by `ServerMessage.fullMessage` with the same `id`.
     case fullMessage(id: String, session: String)
+    /// Starts Claude's review of one of `ServerMessage.reviewRequests` (the pull request's ID), as
+    /// Review with Claude does on the Mac; answered by `ServerMessage.reviewStarted` with the same `id`.
+    case startReview(id: String, pullRequest: String)
     /// First message of pairing, the only one an unpaired phone may send. `nonce` is `PairingNonce.byteCount` random bytes.
     case pairRequest(name: String, nonce: Data)
     /// The phone's `PairingProof` (role phone), answering `ServerMessage.pairChallenge`.
@@ -531,6 +588,10 @@ public enum ServerMessage: Codable, Sendable, Equatable {
     /// The session's last reply, nil when it has none or is gone. `cut` when even this had to be
     /// shortened to fit one frame (`RemoteFullMessage.fitting`).
     case fullMessage(id: String, text: String?, cut: Bool)
+    /// Every review asked of you that has no review running, in full: sent after the snapshot and
+    /// again whenever it changes. At most `RemoteReviewRequest.maxRequests`.
+    case reviewRequests(requests: [RemoteReviewRequest])
+    case reviewStarted(id: String, result: RemoteStartReviewResult)
     case heartbeat
     /// The Mac's nonce, once the pairing secret has been spent on this connection.
     case pairChallenge(nonce: Data)

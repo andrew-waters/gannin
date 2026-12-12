@@ -30,6 +30,8 @@ protocol RemoteSessionControl: AnyObject {
     func remotePostReview(_ id: UUID, event: RemoteReviewEvent, revision: String) async -> RemoteResult
     /// Finishes the session as `kind`, refusing if the Mac would now finish it otherwise or not at all.
     func remoteFinish(_ id: UUID, as kind: RemoteFinish) async -> RemoteResult
+    /// Asks the review's claude to review the PR again, as Review Again does on the Mac.
+    func remoteReviewAgain(_ id: UUID) async -> RemoteResult
 }
 
 extension SessionStore: RemoteSessionControl {

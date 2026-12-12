@@ -154,13 +154,12 @@ struct GanninApp: App {
         // Review with Claude from the menu bar or a notification: in the
         // harness of the project with the PR's repo, else the PR on GitHub.
         watch.startReview = { [weak sessions, weak orgConfigs] reference in
-            guard let sessions, let setup = orgConfigs?.baseConfig(for: reference.org).harness(covering: [reference.repo]),
-                  let path = SessionStore.harnessPath(org: reference.org, repo: setup.repo) else {
+            guard let sessions, let orgConfigs, let place = SessionStore.requestedReviewHarness(of: reference, configs: orgConfigs) else {
                 NSWorkspace.shared.open(reference.url)
                 return
             }
             Task {
-                let session = await sessions.startReview(of: reference, harness: setup, harnessPath: path)
+                let session = await sessions.startReview(of: reference, harness: place.setup, harnessPath: place.path)
                 if let openWindow = GanninAppDelegate.openWindow { sessions.show(session.id, with: openWindow) }
             }
         }
@@ -235,7 +234,7 @@ struct GanninApp: App {
         }
         if !demo { scheduler.begin() }
         // iPhones that can see and answer sessions, when Settings › Remote has it on.
-        let remote = RemoteHost(store: sessions, security: KeychainTransportSecurity())
+        let remote = RemoteHost(store: sessions, reviewRequests: .live(store: sessions, watch: watch, configs: orgConfigs), security: KeychainTransportSecurity())
         _remote = State(initialValue: remote)
         if !demo { remote.apply() }
         TabMenuRename.shared.install()

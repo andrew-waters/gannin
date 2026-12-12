@@ -7,6 +7,8 @@ public struct RemoteSessionsState: Sendable, Equatable {
     /// Whether the Mac has sent its sessions yet. It says hello first, so until then an empty
     /// `sessions` means not loaded, not that there are none.
     public private(set) var hasSnapshot = false
+    /// Reviews asked of you that the phone can start, listed under Reviews.
+    public private(set) var reviewRequests: [RemoteReviewRequest] = []
 
     public init() {}
 
@@ -25,7 +27,9 @@ public struct RemoteSessionsState: Sendable, Equatable {
             }
         case .sessionRemoved(let id):
             sessions.removeAll { $0.id == id }
-        case .result, .reviewPreview, .fullMessage, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
+        case .reviewRequests(let requests):
+            reviewRequests = requests
+        case .result, .reviewPreview, .fullMessage, .reviewStarted, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
             break
         }
     }
@@ -62,10 +66,15 @@ public struct RemoteSessionsState: Sendable, Equatable {
         grouped.filter { tab.groups.contains($0.group) }
     }
 
-    /// The tabs with at least one session, in order.
+    /// The tabs with at least one session, in order. Reviews asked of you are under Reviews.
     public var tabs: [RemoteSessionTab] {
-        RemoteSessionTab.allCases.filter { tab in sessions.contains { tab.groups.contains($0.group) } }
+        RemoteSessionTab.allCases.filter { tab in
+            sessions.contains { tab.groups.contains($0.group) } || (tab == .reviews && !reviewRequests.isEmpty)
+        }
     }
+
+    /// Nothing to show: no sessions and no reviews asked of you.
+    public var isEmpty: Bool { sessions.isEmpty && reviewRequests.isEmpty }
 
     /// The sessions under `tab` that are waiting on you.
     public func needsYou(in tab: RemoteSessionTab) -> [RemoteSession] {
@@ -132,6 +141,9 @@ extension RemoteRefusal {
         case .alreadyPosted: "You've already posted this review to GitHub."
         case .cannotFinish: "That session can't be finished that way now: it was finished on the Mac, a pull request reopened, or it's been active again. It's been refreshed."
         case .finishing: "This session is already being finished."
+        case .notRequested: "Your review isn't asked for on that pull request any more, or the request was dismissed on the Mac."
+        case .noProject: "No project on the Mac covers that repository, so its review has nowhere to run. Set one up in the org's Settings on the Mac."
+        case .reviewBusy: "Claude is busy with this review, or waiting on a prompt. Try again once it's your turn."
         }
     }
 }

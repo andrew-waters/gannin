@@ -129,11 +129,13 @@ struct PullRequestsSection: View {
     }
 }
 
-/// A PR review's result, and the way to post it.
+/// A PR review's result, the way to post it, and Review Again.
 struct ReviewSection: View {
     let client: RemoteClient
     let session: RemoteSession
     let review: RemoteReviewSummary
+    @State private var askingAgain = false
+    @State private var notice: String?
 
     var body: some View {
         Section("Review") {
@@ -160,6 +162,39 @@ struct ReviewSection: View {
                 .disabled(client.phase != .connected)
             } else {
                 Text("Post becomes available once the review has finished.").font(.caption).foregroundStyle(.secondary)
+            }
+            if askingAgain {
+                ProgressView("Asking Claude to review it again…")
+            } else {
+                Button("Review Again", action: reviewAgain)
+                    .disabled(!review.canReviewAgain || client.phase != .connected)
+                if !review.canReviewAgain {
+                    Text("Review Again becomes available once Claude is waiting for you.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let notice {
+                Label(notice, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
+        }
+    }
+
+    /// Has the Mac ask Claude to fetch the pull request and review it afresh.
+    private func reviewAgain() {
+        askingAgain = true
+        notice = nil
+        Task {
+            defer { askingAgain = false }
+            do {
+                switch try await client.perform(.reviewAgain, session: session.id) {
+                case .ok:
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                case .refused(let reason):
+                    notice = reason.explanation
+                case .failed(let message):
+                    notice = message
+                }
+            } catch {
+                notice = error.localizedDescription
             }
         }
     }

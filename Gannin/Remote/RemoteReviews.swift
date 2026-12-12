@@ -36,6 +36,16 @@ extension RemoteReviewEvent {
 extension SessionStore {
     func remoteIsReview(_ id: UUID) -> Bool { sessions[id]?.reviewOf != nil }
 
+    /// Review Again through the Mac's own path (`reviewAgainByHand`), which checks again that
+    /// claude can be asked now.
+    func remoteReviewAgain(_ id: UUID) async -> RemoteResult {
+        guard remoteIsReview(id) else { return .refused(reason: .notAReview) }
+        guard canReviewAgain(id) else {
+            return .refused(reason: [.starting, .working, .needsYou].contains(state(id)) ? .reviewBusy : .notRunning)
+        }
+        return await reviewAgainByHand(id) ? .ok : .refused(reason: .reviewBusy)
+    }
+
     func remoteSetFindingDismissed(_ key: String, dismissed: Bool, for id: UUID) -> Bool {
         setFindingDismissed(key, dismissed: dismissed, for: id)
     }

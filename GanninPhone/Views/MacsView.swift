@@ -63,7 +63,7 @@ struct MacsView: View {
             .modifier(MacListChrome(adding: $adding))
         } content: {
             if let client {
-                SessionList(client: client, selection: $sessionID)
+                SessionList(client: client, selection: $sessionID) { sessionID = $0 }
                     .navigationTitle(client.mac.name)
             } else {
                 ContentUnavailableView("Choose a Mac", systemImage: "desktopcomputer")
@@ -93,7 +93,8 @@ struct MacsView: View {
                 switch route {
                 case .mac:
                     if let client {
-                        SessionList(client: client, selection: nil)
+                        // Opening a session pushes it, as the path follows `sessionID`.
+                        SessionList(client: client, selection: nil) { sessionID = $0 }
                             .navigationTitle(client.mac.name)
                     }
                 case .session(let id):
