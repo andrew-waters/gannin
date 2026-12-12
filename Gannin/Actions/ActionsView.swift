@@ -716,31 +716,31 @@ private struct EventsTable: View {
                     id: "event", title: "Trigger", help: "What started the runs",
                     width: nil, minWidth: 180,
                     sortKey: { .text($0.title.lowercased()) },
-                    cell: { event in AnyView(Text(event.title).lineLimit(1).help(event.event)) }
+                    content: { event in .text(event.title, help: event.event) }
                 ),
                 StatsColumn(
                     id: "runs", title: "Runs", help: "Runs in the window",
                     width: 60,
                     sortKey: { .number(Double($0.counts.ran + $0.counts.skipped)) },
-                    cell: { AnyView(NumberCell(text: "\($0.counts.ran + $0.counts.skipped)", dimmed: false)) }
+                    content: { .number("\($0.counts.ran + $0.counts.skipped)") }
                 ),
                 StatsColumn(
                     id: "failed", title: "Failed", help: "Share that failed, of those that passed or failed",
                     width: 64,
                     sortKey: { .number($0.counts.failureRate ?? -1) },
-                    cell: { AnyView(NumberCell(text: ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0)) }
+                    content: { .number(ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0) }
                 ),
                 StatsColumn(
                     id: "median", title: "Median", help: "Median run duration",
                     width: 170,
                     sortKey: { .number($0.duration.median ?? -1) },
-                    cell: { AnyView(BarCell(value: $0.duration.median, scale: durationScale)) }
+                    content: { .bar($0.duration.median, full: durationScale.full) }
                 ),
                 StatsColumn(
                     id: "time", title: "Run time", help: "Wall-clock time summed over runs",
                     width: 76,
                     sortKey: { .number($0.runTime) },
-                    cell: { AnyView(NumberCell(text: $0.runTime.compactDuration, dimmed: false)) }
+                    content: { .number($0.runTime.compactDuration) }
                 ),
             ],
             sort: $sort,

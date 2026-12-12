@@ -294,70 +294,70 @@ struct PeopleCITable: View {
                     id: "person", title: "Person", help: "Authors of PRs with CI in the window",
                     width: nil, minWidth: 150,
                     sortKey: { .text($0.login.lowercased()) },
-                    cell: { AnyView(Text($0.login).lineLimit(1)) }
+                    content: { .text($0.login) }
                 ),
                 StatsColumn(
                     id: "prs", title: "PRs", help: "Their PRs with CI in the window",
                     width: 40,
                     sortKey: { .number(Double($0.pullRequests.count)) },
-                    cell: { AnyView(NumberCell(text: "\($0.pullRequests.count)", dimmed: false)) }
+                    content: { .number("\($0.pullRequests.count)") }
                 ),
                 StatsColumn(
                     id: "time", title: "CI time", help: "Summed over their PRs",
                     width: 160,
                     sortKey: { .number($0.runTime) },
-                    cell: { AnyView(BarCell(value: $0.runTime, scale: scale)) }
+                    content: { .bar($0.runTime, full: scale.full) }
                 ),
                 StatsColumn(
                     id: "share", title: "Of CI · of PRs", help: "Their share of everyone's PR CI time, and of the PRs",
                     width: 104,
                     sortKey: { .number($0.shareOfTime) },
-                    cell: { AnyView(NumberCell(text: "\(ActionsView.percent($0.shareOfTime)) · \(ActionsView.percent($0.shareOfPRs))", dimmed: false)) }
+                    content: { .number("\(ActionsView.percent($0.shareOfTime)) · \(ActionsView.percent($0.shareOfPRs))") }
                 ),
                 StatsColumn(
                     id: "weight", title: "Weight", help: "Share of CI time over share of PRs: over 1× their PRs cost more than their count suggests",
                     width: 56,
                     sortKey: { .number($0.weight ?? 0) },
-                    cell: { person in
-                        AnyView(NumberCell(text: person.weight.map { "\($0.formatted(.number.precision(.fractionLength(1))))×" } ?? "-", dimmed: (person.weight ?? 0) <= 1))
+                    content: { person in
+                        .number(person.weight.map { "\($0.formatted(.number.precision(.fractionLength(1))))×" } ?? "-", dimmed: (person.weight ?? 0) <= 1)
                     }
                 ),
                 StatsColumn(
                     id: "median", title: "Median", help: "Median CI time per PR",
                     width: 60,
                     sortKey: { .number($0.perPR.median ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.perPR.median?.compactDuration ?? "-", dimmed: false)) }
+                    content: { .number($0.perPR.median?.compactDuration ?? "-") }
                 ),
                 StatsColumn(
                     id: "p75", title: "p75", help: "75th percentile CI time per PR",
                     width: 56,
                     sortKey: { .number($0.perPR.p75 ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.perPR.p75?.compactDuration ?? "-", dimmed: false)) }
+                    content: { .number($0.perPR.p75?.compactDuration ?? "-") }
                 ),
                 StatsColumn(
                     id: "pushes", title: "Pushes", help: "Median commits CI ran on, per PR",
                     width: 56, group: "Median per PR",
                     sortKey: { .number($0.commits ?? -1) },
-                    cell: { AnyView(NumberCell(text: Self.count($0.commits), dimmed: false)) }
+                    content: { .number(Self.count($0.commits)) }
                 ),
                 StatsColumn(
                     id: "failed", title: "Failed", help: "Median failed runs per PR",
                     width: 52, group: "Median per PR",
                     sortKey: { .number($0.failed ?? -1) },
-                    cell: { AnyView(NumberCell(text: Self.count($0.failed), dimmed: ($0.failed ?? 0) == 0)) }
+                    content: { .number(Self.count($0.failed), dimmed: ($0.failed ?? 0) == 0) }
                 ),
                 StatsColumn(
                     id: "reruns", title: "Re-runs", help: "Median re-run runs per PR",
                     width: 58, group: "Median per PR",
                     sortKey: { .number($0.reruns ?? -1) },
-                    cell: { AnyView(NumberCell(text: Self.count($0.reruns), dimmed: ($0.reruns ?? 0) == 0)) }
+                    content: { .number(Self.count($0.reruns), dimmed: ($0.reruns ?? 0) == 0) }
                 ),
                 StatsColumn(
                     id: "wasted", title: "Wasted", help: "Their time on replaced commits and failures, and its share of their CI time",
                     width: 90,
                     sortKey: { .number($0.wastedTime) },
-                    cell: { person in
-                        AnyView(NumberCell(text: person.runTime > 0 ? "\(person.wastedTime.compactDuration) · \(ActionsView.percent(person.wastedTime / person.runTime))" : "-", dimmed: person.wastedTime == 0))
+                    content: { person in
+                        .number(person.runTime > 0 ? "\(person.wastedTime.compactDuration) · \(ActionsView.percent(person.wastedTime / person.runTime))" : "-", dimmed: person.wastedTime == 0)
                     }
                 ),
             ],
@@ -526,31 +526,31 @@ struct CIScalingView: View {
                     id: "band", title: "Lines changed", help: "Merged PRs by size",
                     width: nil, minWidth: 120,
                     sortKey: { band in .number(Double(SizeStat.bucketLabels.firstIndex(of: band.label) ?? 0)) },
-                    cell: { AnyView(Text($0.label)) }
+                    content: { .text($0.label) }
                 ),
                 StatsColumn(
                     id: "prs", title: "PRs", help: "Merged PRs with CI in this band",
                     width: 44,
                     sortKey: { .number(Double($0.count)) },
-                    cell: { AnyView(NumberCell(text: "\($0.count)", dimmed: false)) }
+                    content: { .number("\($0.count)") }
                 ),
                 StatsColumn(
                     id: "median", title: "Median CI time", help: "Median CI time per PR",
                     width: 170,
                     sortKey: { .number($0.time.median ?? -1) },
-                    cell: { AnyView(BarCell(value: $0.time.median, scale: scale)) }
+                    content: { .bar($0.time.median, full: scale.full) }
                 ),
                 StatsColumn(
                     id: "p75", title: "p75", help: "75th percentile CI time per PR",
                     width: 56,
                     sortKey: { .number($0.time.p75 ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.time.p75?.compactDuration ?? "-", dimmed: false)) }
+                    content: { .number($0.time.p75?.compactDuration ?? "-") }
                 ),
                 StatsColumn(
                     id: "perHundred", title: "Per 100 lines", help: "Median per PR of CI time for each 100 lines changed: steady if CI time grows in step with size",
                     width: 90,
                     sortKey: { .number($0.perHundredLines ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.perHundredLines?.compactDuration ?? "-", dimmed: false)) }
+                    content: { .number($0.perHundredLines?.compactDuration ?? "-") }
                 ),
             ],
             sort: $sort,
