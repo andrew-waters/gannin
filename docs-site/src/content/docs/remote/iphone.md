@@ -1,11 +1,11 @@
 ---
 title: Control sessions from your iPhone
-description: Answer Claude's questions and permission prompts, see each session's pull requests, post PR reviews, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
+description: Answer Claude's questions and permission prompts, see each session's pull requests, start and post PR reviews, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
 sidebar:
   order: 1
 ---
 
-Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, post a finished PR review, send a message, stop a session, switch it between Attended and Unattended, or finish it. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
+Gannin Remote is an iPhone app that shows the Claude Code sessions running on your Mac and lets you decide what they are waiting on: answer a question, allow or deny a permission prompt, start Claude's review of a pull request your review is asked on, post a finished PR review, send a message, stop a session, switch it between Attended and Unattended, or finish it. It talks to your Mac directly over your local network. Nothing goes through a Gannin server.
 
 ## What it does
 
@@ -14,12 +14,22 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Shows a permission prompt with the tool and the whole command, so you can read what you are allowing, and the prompt's own choices, such as Yes and Yes, and don't ask again. Deny tells Claude no and waits for what you say next, so the prompt's own No isn't shown again beside it. A command cut short for the phone says so.
 - Answers Claude's questions with their options, or an answer of your own.
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
+- Lists the pull requests your review is asked on under Reviews, and starts Claude's review of one. See [Start a review asked of you](#start-a-review-asked-of-you).
 - Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
+- Asks a PR review's Claude to review the pull request again, as Review Again does on the Mac. See [Review again](#review-again).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
 - Finishes a session when the Mac would offer to. See [Finish a session](#finish-a-session).
 - On a wide screen, such as a foldable iPhone opened out or a large iPhone turned sideways, shows your Macs, a Mac's sessions and the open session side by side. Folding, unfolding or turning the phone keeps the Mac and session you have open.
 
-It does not approve plans, start sessions, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
+It does not approve plans, start sessions other than reviews asked of you, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
+
+## Start a review asked of you
+
+The Reviews tab ends with Reviews asked of you: the pull requests your Mac found asking for your review, as in its menu bar and on Agents. It's as up to date as the Mac's last check, which Your reviews and PRs in Settings › Sync on the Mac sets. Requests you dismissed on the Mac aren't listed, nor are pull requests that already have a review you haven't finished: that review is under Reviews or Awaiting author.
+
+Choose Review beside one. Your Mac starts Claude's review of it as Review with Claude does there: in the project whose harness covers the repository, with the workflow its review routing picks. The review opens on the phone once your Mac lists it, and it gets a tab on the Mac, which isn't brought to the front. If you finished a review of that pull request before, that review is resumed instead, with its earlier result: choose [Review Again](#review-again) in it to have Claude look at the pull request as it is now.
+
+A pull request no project covers says so in place of Review: set its project up in the org's Settings on the Mac. Touch and hold a request to open it on GitHub.
 
 ## Post a review
 
@@ -31,6 +41,10 @@ Once a PR review has finished, its session on the phone has a Review section wit
 4. Choose Post to GitHub, then confirm. The review is posted under your GitHub account, as from Post Review on the Mac, and recorded in the harness if Record it in the harness is on there.
 
 If a commit is pushed between the preview and your confirmation, or someone comments with what one of the findings says, nothing is posted: the phone says the review changed and shows it again, with that finding now left out. Other comments don't stop it, as on the Mac. A review you have already posted with the same kind and text isn't posted twice. A review with more findings than fit on the phone has to be posted from the Mac.
+
+## Review again
+
+A PR review's Review section has Review Again, which does what it does on the Mac: Claude fetches the pull request and reviews it afresh, with the team's learnings that cover it now. Use it once the author has pushed or answered. It's available while Claude is waiting for you, and when Claude isn't running in the review, which your Mac then resumes; not while Claude is working or waiting on a prompt. The new result replaces the old one, and Post Review posts it once it's in.
 
 ## Finish a session
 
@@ -102,4 +116,7 @@ A paired phone can approve commands that run as you, so treat it like your logge
 | "The Mac didn't answer in time" after finishing | The session may be finished anyway. If it has left the list of sessions, it was. |
 | "That session can't be finished that way now" | The session changed on the Mac since the phone showed it. Look at it again; the phone shows how it can be finished now, if at all. |
 | "Claude was stopped, but the worktrees couldn't be removed" | Claude was stopped but the session is kept. Check its worktree on the Mac (a file held open, or a server that can't be reached), then finish it again. |
+| "Your review isn't asked for on that pull request any more" | The request was withdrawn on GitHub, dismissed on the Mac, or reviewed meanwhile. The list updates after the Mac's next check. |
+| "Claude is busy with this review, or waiting on a prompt" after Review Again | Claude started on something since the phone last showed the review. Answer its prompt, or wait until it's your turn, then try again. |
+| "No project on the Mac covers that repository" | On the Mac, add the repository to a project's harness in the org's Settings, then try again. |
 | "Set a passcode on this iPhone" | The app needs a passcode to unlock. Set one in the iPhone's Settings. |

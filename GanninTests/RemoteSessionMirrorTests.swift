@@ -48,6 +48,19 @@ struct RemoteSessionMirrorTests {
         #expect(RemoteSessionMirror.isListed(tester, state: .working, in: live))
     }
 
+    @Test func onlyAReviewCanBeReviewedAgain() async {
+        defer { clean() }
+        let live = store()
+        let review = session(reviewer: true, reviewOf: 7)
+        let work = session()
+        live.add(review)
+        live.add(work)
+        // Not running, so it would be resumed to look again.
+        #expect(live.canReviewAgain(review.id))
+        #expect(!live.canReviewAgain(work.id))
+        #expect(await live.remoteReviewAgain(work.id) == .refused(reason: .notAReview))
+    }
+
     @Test func finishedReviewsAndEndedPlansAreNotListed() {
         defer { clean() }
         let live = store()

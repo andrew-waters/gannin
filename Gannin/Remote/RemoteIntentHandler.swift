@@ -23,6 +23,9 @@ struct RemoteIntentHandler {
             return control.remoteSetFindingDismissed(key, dismissed: dismissed, for: id) ? .ok : .refused(reason: .invalid)
         case .finish(let kind):
             return await control.remoteFinish(id, as: kind)
+        case .reviewAgain:
+            // A review whose claude isn't running is resumed to look again.
+            return await control.remoteReviewAgain(id)
         default:
             break
         }
@@ -60,7 +63,7 @@ struct RemoteIntentHandler {
             if mode == .unattended, !control.remoteCanGoUnattended(id) { return .refused(reason: .autoUnavailable) }
             let landed = await control.remoteSetMode(id, to: mode == .unattended ? .auto : .default)
             guard landed else { return .refused(reason: .modeNotChanged) }
-        case .postReview, .dismissFinding, .finish:
+        case .postReview, .dismissFinding, .finish, .reviewAgain:
             break
         }
         return .ok

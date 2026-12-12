@@ -168,6 +168,16 @@ extension SessionStore {
         return session
     }
 
+    /// Where Review with Claude runs the review of a PR your review is asked on, from the menu
+    /// bar, a notification or the phone: the harness of the project covering its repo, and that
+    /// harness's checkout. Nil when no project covers the repo, or its checkout on the server
+    /// isn't set.
+    static func requestedReviewHarness(of pr: PullRequestReference, configs: OrgConfigStore) -> (setup: HarnessConfig, path: String)? {
+        guard let setup = configs.baseConfig(for: pr.org).harness(covering: [pr.repo]),
+              let path = harnessPath(org: pr.org, repo: setup.repo) else { return nil }
+        return (setup, path)
+    }
+
     /// The harness's learnings covering the PR's current files: fetched
     /// afresh each time, since what covers the PR when the review starts
     /// may fall short once its diff grows, and `Review Again` and the
@@ -1388,24 +1398,11 @@ struct PullRequestReviewView: View {
                 refreshedWithoutWatch = false
                 Task {
                     defer { reviewingAgain = false }
-                    // The diff may cover more of the repo than it did
-                    // when the review started, so the learnings fixed
-                    // into its first prompt may now fall short.
-                    let learnings = await sessions.reviewLearnings(org: reference.org, harnessRepo: session.harnessRepo, repo: reference.repo, number: reference.number)
-                    let learned = HarnessLearning.reviewInstructions(learnings).map { "\n\n\($0)" } ?? ""
-                    sessions.submit("The PR may have changed. Fetch it again, review it afresh, and end the same way with the JSON block, listing in `resolved` the threads now dealt with.\(learned)", to: session.id)
-                    // It's looking at what changed, so the watch needn't.
-                    sessions.update(session.id) { session in
-                        session.watch?.hasNewCommits = false
-                        session.watch?.newComments = 0
-                        session.watch?.changedAt = nil
-                        // Its last check described what's now being reviewed.
-                        session.watch?.lastCheckedAt = nil
-                    }
+                    await sessions.reviewAgainByHand(session.id)
                     await load()
                 }
             }
-            .disabled(!sessions.isRunning(session.id) || state == .working || reviewingAgain)
+            .disabled(!sessions.canReviewAgain(session.id) || reviewingAgain)
             .help("Ask claude to review the PR again, as it is now")
             if let posted = draft.posted, draft.postedLatest {
                 Link(destination: posted) {

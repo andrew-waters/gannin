@@ -36,6 +36,8 @@ final class RemoteHost {
     let phones: PairedPhones
 
     @ObservationIgnored private let store: SessionStore
+    /// The reviews asked of you, which a phone can start; nil sends none.
+    @ObservationIgnored private let reviewRequests: RemoteRequestedReviews?
     @ObservationIgnored private let security: any RemoteTransportSecurity
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var listener: NWListener?
@@ -48,8 +50,9 @@ final class RemoteHost {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
-    init(store: SessionStore, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
+    init(store: SessionStore, reviewRequests: RemoteRequestedReviews? = nil, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
         self.store = store
+        self.reviewRequests = reviewRequests
         self.confirmPairing = confirmPairing
         self.phones = phones
         self.security = security
@@ -165,7 +168,11 @@ final class RemoteHost {
                 handler: RemoteIntentHandler(control: self.store),
                 phones: self.phones,
                 macName: self.macName,
-                snapshot: { [store = self.store] in RemoteSessionMirror(store: store).sessions() }
+                snapshot: { [store = self.store] in RemoteSessionMirror(store: store).sessions() },
+                requests: { [reviewRequests = self.reviewRequests] in reviewRequests?.requests() ?? [] },
+                startReview: { [reviewRequests = self.reviewRequests] id in
+                    await reviewRequests?.start(id) ?? .refused(reason: .notRequested)
+                }
             )
             link.onData = { [weak remote] data in remote?.receive(data) }
             link.onClose = { [weak remote] in remote?.linkClosed() }
@@ -228,16 +235,19 @@ final class RemoteHost {
 
     // MARK: Keeping phones up to date
 
-    /// Reads the sessions, noting what that read touched, so the next change in any of it
-    /// schedules another. Connected phones are sent what differs.
+    /// Reads the sessions and the reviews asked of you, noting what that read touched, so the
+    /// next change in any of it schedules another. Connected phones are sent what differs.
     private func refresh() {
         guard listener != nil else { return }
-        let sessions = withObservationTracking {
-            RemoteSessionMirror(store: store).sessions()
+        let (sessions, requests) = withObservationTracking {
+            (RemoteSessionMirror(store: store).sessions(), reviewRequests?.requests() ?? [])
         } onChange: { [weak self] in
             Task { @MainActor in self?.scheduleRefresh() }
         }
-        for connection in connections { connection.push(sessions) }
+        for connection in connections {
+            connection.push(sessions)
+            connection.push(requests: requests)
+        }
         // The terminal screen isn't observable. Keep reading until a pending prompt's
         // choices have drawn, even if the transcript and session state stay unchanged.
         if sessions.contains(where: { session in

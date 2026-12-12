@@ -205,6 +205,27 @@ Tabs:
 - [ ] Posting a review's latest result moves it to Awaiting author, in the Reviews tab; a new round
   (Look Again) brings it back.
 
+Reviews asked of you:
+- [ ] With your review requested on a PR (and Your reviews and PRs on in Settings › Sync), the phone's
+  Reviews tab ends with Reviews asked of you listing it, even with no review sessions. Dismissing it in
+  the Mac's menu bar takes it off the phone.
+- [ ] Review starts Claude's review on the Mac: it runs, gets a tab there without being brought to the
+  front, the request leaves the list, and the phone opens the review. Try both the narrow and wide layouts.
+- [ ] A PR in a repo no project covers says why in place of Review.
+- [ ] Finish a review whose request still stands, then choose Review on the phone: the finished review is
+  resumed, not a second one started.
+- [ ] Withdraw the request on GitHub, then tap Review before the Mac's next check notices: it starts (the
+  Mac still lists it). After the check, it's gone from the phone.
+
+Review Again:
+- [ ] A review with a result, Claude waiting for you: Review Again on the phone sends the Mac's Review
+  Again prompt, the session goes to Working, and the new result replaces the old one when it lands.
+- [ ] While Claude works, or a permission prompt waits, Review Again is unavailable on both the phone
+  and the Mac.
+- [ ] After relaunching Gannin (the review's Claude not running), Review Again on the phone resumes
+  it on the Mac and the prompt is sent once Claude is ready.
+- [ ] A watched review with new commits: Review Again clears "New commits since this review".
+
 Finishing:
 - [ ] A work session whose PRs are all merged or closed has Finish and Clean Up; confirming stops claude
   and its helpers, removes the worktrees, closes the screen and drops the session from the list. Its

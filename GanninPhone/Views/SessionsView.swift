@@ -23,12 +23,18 @@ extension RemoteSessionState {
     }
 }
 
-/// One Mac's sessions under Work and Reviews tabs, the ones waiting on you first. With `selection`,
-/// as a column beside the open session (wide screens); without, each row pushes its session.
+/// One Mac's sessions under Work and Reviews tabs, the ones waiting on you first, and under Reviews
+/// the reviews asked of you, to start. With `selection`, as a column beside the open session (wide
+/// screens); without, each row pushes its session.
 struct SessionList: View {
     let client: RemoteClient
     let selection: Binding<String?>?
+    /// Opens a session by its ID: a review just started from here.
+    let open: (String) -> Void
     @AppStorage("phone.sessionsTab") private var chosenTab = RemoteSessionTab.work
+    /// The pull request whose review is being started.
+    @State private var starting: String?
+    @State private var startProblem: String?
 
     var body: some View {
         Group {
@@ -51,6 +57,11 @@ struct SessionList: View {
         .onChange(of: client.state.needsYou.count) { old, new in
             if new > old { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         }
+        .alert("Couldn't start the review", isPresented: Binding(get: { startProblem != nil }, set: { if !$0 { startProblem = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(startProblem ?? "")
+        }
     }
 
     @ViewBuilder
@@ -65,7 +76,7 @@ struct SessionList: View {
         }
         if client.phase == .connected, !client.state.hasSnapshot {
             Section { ProgressView("Loading sessions…") }
-        } else if client.state.hasSnapshot, client.state.sessions.isEmpty {
+        } else if client.state.hasSnapshot, client.state.isEmpty {
             ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Sessions on this Mac appear here."))
         }
         let groups = client.state.grouped(in: shownTab)
@@ -82,6 +93,46 @@ struct SessionList: View {
             } header: {
                 // Reviews and Awaiting author share a tab: headed only once both are there to tell apart.
                 if groups.count > 1 { Text(group.group.title) }
+            }
+        }
+        if shownTab == .reviews, !client.state.reviewRequests.isEmpty {
+            Section {
+                ForEach(client.state.reviewRequests) { request in
+                    ReviewRequestRow(request: request, starting: starting == request.id, enabled: starting == nil && client.phase == .connected) {
+                        start(request)
+                    }
+                }
+            } header: {
+                Text("Reviews asked of you")
+            } footer: {
+                Text("Review starts Claude's review on the Mac, as Review with Claude does there.")
+            }
+        }
+    }
+
+    /// Starts the review on the Mac and opens it once the Mac lists it, which comes in an update
+    /// of its own, shortly after the answer.
+    private func start(_ request: RemoteReviewRequest) {
+        starting = request.id
+        Task {
+            defer { starting = nil }
+            do {
+                switch try await client.startReview(pullRequest: request.id) {
+                case .started(let session):
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    var waited = 0
+                    while client.state.session(id: session) == nil, waited < 20 {
+                        waited += 1
+                        try? await Task.sleep(for: .milliseconds(250))
+                    }
+                    if client.state.session(id: session) != nil { open(session) }
+                case .refused(let reason):
+                    startProblem = reason.explanation
+                case .failed(let message):
+                    startProblem = message
+                }
+            } catch {
+                startProblem = error.localizedDescription
             }
         }
     }
@@ -158,6 +209,45 @@ extension RemoteSessionGroup {
         case .review: "Reviews"
         case .awaitingAuthor: "Awaiting author"
         }
+    }
+}
+
+/// A pull request your review is asked on, with Review to start Claude's review of it on the Mac,
+/// or why the Mac can't.
+private struct ReviewRequestRow: View {
+    let request: RemoteReviewRequest
+    let starting: Bool
+    let enabled: Bool
+    let start: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye").foregroundStyle(.tint).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(request.title).font(.headline).lineLimit(2)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                if let reason = request.cannotStart {
+                    Text(reason).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if starting {
+                ProgressView().accessibilityLabel("Starting")
+            } else if request.cannotStart == nil {
+                Button("Review", action: start)
+                    .buttonStyle(.bordered)
+                    .disabled(!enabled)
+            }
+        }
+        .contextMenu {
+            if let url = URL(string: request.url) {
+                Link(destination: url) { Label("Open on GitHub", systemImage: "safari") }
+            }
+        }
+    }
+
+    private var detail: String {
+        ([request.reference] + [request.author, request.isDraft ? "Draft" : nil].compactMap { $0 }).joined(separator: " · ")
     }
 }
 

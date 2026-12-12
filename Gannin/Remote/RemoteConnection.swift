@@ -20,10 +20,13 @@ final class RemoteConnection {
     private let phones: PairedPhones
     private let macName: String
     private let snapshot: @MainActor () -> [RemoteSession]
+    private let requests: @MainActor () -> [RemoteReviewRequest]
+    private let startReview: @MainActor (String) async -> RemoteStartReviewResult
     private var decoder = FrameDecoder()
     private var limiter: IntentRateLimiter
     private var subscribed = false
     private var sent: [RemoteSession] = []
+    private var sentRequests: [RemoteReviewRequest] = []
     private(set) var isClosed = false
     var onClose: ((RemoteConnection) -> Void)?
 
@@ -35,7 +38,9 @@ final class RemoteConnection {
         phones: PairedPhones,
         macName: String,
         limiter: IntentRateLimiter = IntentRateLimiter(),
-        snapshot: @escaping @MainActor () -> [RemoteSession]
+        snapshot: @escaping @MainActor () -> [RemoteSession],
+        requests: @escaping @MainActor () -> [RemoteReviewRequest] = { [] },
+        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) }
     ) {
         self.phone = phone
         self.fingerprint = fingerprint
@@ -45,6 +50,8 @@ final class RemoteConnection {
         self.macName = macName
         self.limiter = limiter
         self.snapshot = snapshot
+        self.requests = requests
+        self.startReview = startReview
     }
 
     func start() {
@@ -75,6 +82,13 @@ final class RemoteConnection {
         if !isClosed { sent = sessions }
     }
 
+    /// Sends the reviews asked of you, whole, if they differ from what this phone was last sent.
+    func push(requests: [RemoteReviewRequest]) {
+        guard subscribed, !isClosed, requests != sentRequests else { return }
+        send(.reviewRequests(requests: requests))
+        if !isClosed { sentRequests = requests }
+    }
+
     func heartbeat() {
         guard !isClosed else { return }
         send(.heartbeat)
@@ -103,6 +117,10 @@ final class RemoteConnection {
             let sessions = RemoteSnapshot.fitting(snapshot())
             send(.snapshot(sessions: sessions))
             if !isClosed { sent = sessions }
+            // Always, even empty: a phone reconnecting still holds the list from before.
+            let asked = requests()
+            send(.reviewRequests(requests: asked))
+            if !isClosed { sentRequests = asked }
         case .pairRequest, .pairProof:
             // Pairing is for an unpaired connection; a paired phone has no reason to send it.
             close()
@@ -133,6 +151,18 @@ final class RemoteConnection {
                 guard self.phones.isPaired(self.fingerprint) else { return self.close() }
                 let result = await handler.preview(session: session, fresh: fresh)
                 self.send(.reviewPreview(id: id, result: result))
+            }
+        case .startReview(let id, let pullRequest):
+            // Starts a Claude Code session and reads the PR from GitHub, so it counts against the limit.
+            guard limiter.allow() else {
+                send(.reviewStarted(id: id, result: .refused(reason: .rateLimited)))
+                return
+            }
+            Task { [startReview] in
+                guard !self.isClosed else { return }
+                guard self.phones.isPaired(self.fingerprint) else { return self.close() }
+                let result = await startReview(pullRequest)
+                self.send(.reviewStarted(id: id, result: result))
             }
         }
     }

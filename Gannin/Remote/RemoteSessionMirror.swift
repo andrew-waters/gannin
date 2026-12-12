@@ -113,7 +113,8 @@ struct RemoteSessionMirror {
             posted: draft.posted == nil ? nil : draft.postedEvent.flatMap(RemoteReviewEvent.init(gitHubEvent:)) ?? .comment,
             postedAt: draft.posted == nil ? nil : draft.postedAt,
             postedLatest: draft.postedLatest,
-            canPost: store.reviewIsFinal(session.id)
+            canPost: store.reviewIsFinal(session.id),
+            canReviewAgain: store.canReviewAgain(session.id)
         )
     }
 
