@@ -1344,6 +1344,10 @@ struct PullRequestReviewView: View {
             .buttonStyle(.bordered)
             ExplainPullRequestButton(reference: reference, walkthrough: review?.walkthrough ?? [])
                 .buttonStyle(.bordered)
+            // This PR's own review is already open, so Review Stack uses it as it
+            // is and starts reviews only for the PRs it is stacked with.
+            ReviewStackButton(reference: reference)
+                .buttonStyle(.bordered)
             Button("Check for Changes") {
                 checkingForChanges = true
                 foundPostedReviewAt = nil
