@@ -57,19 +57,20 @@ struct ChangeLabel: View {
 
 /// Durations in six buckets, as small bars; hover for the counts.
 struct HistogramCell: View {
-    let histogram: DurationHistogram
+    /// Runs in each of `DurationHistogram.labels`' buckets.
+    let counts: [Int]
 
     var body: some View {
-        let top = max(histogram.counts.max() ?? 1, 1)
+        let top = max(counts.max() ?? 1, 1)
         HStack(alignment: .bottom, spacing: 2) {
-            ForEach(Array(histogram.counts.enumerated()), id: \.offset) { _, count in
+            ForEach(Array(counts.enumerated()), id: \.offset) { _, count in
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(count == 0 ? AnyShapeStyle(.quaternary) : AnyShapeStyle(ChartPalette.blue))
                     .frame(width: 12, height: count == 0 ? 1 : max(2, 22 * CGFloat(count) / CGFloat(top)))
             }
         }
         .frame(height: 22, alignment: .bottom)
-        .help(zip(DurationHistogram.labels, histogram.counts).map { "\($0): \($1)" }.joined(separator: "\n"))
+        .help(zip(DurationHistogram.labels, counts).map { "\($0): \($1)" }.joined(separator: "\n"))
     }
 }
 

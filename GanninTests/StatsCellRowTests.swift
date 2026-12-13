@@ -44,6 +44,41 @@ struct StatsCellRowTests {
         #expect(base != row(cells: [.text("a", help: "tip"), .text("1", style: .digits)]))
     }
 
+    @Test func chartCellsDifferByTheirValues() {
+        let base = row(cells: [.histogram([1, 2, 0, 0, 0, 0]), .outcomes([.success, .failure])])
+        #expect(base == row(cells: [.histogram([1, 2, 0, 0, 0, 0]), .outcomes([.success, .failure])]))
+        #expect(base != row(cells: [.histogram([1, 3, 0, 0, 0, 0]), .outcomes([.success, .failure])]))
+        #expect(base != row(cells: [.histogram([1, 2, 0, 0, 0, 0]), .outcomes([.failure, .success])]))
+        #expect(row(cells: [.sparkBars([1, 2], help: "a"), .sparkLine([1, nil], help: "a")])
+            != row(cells: [.sparkBars([1, 2], help: "b"), .sparkLine([1, nil], help: "a")]))
+        #expect(row(cells: [.sparkBars([1, 2], help: "a"), .sparkLine([1, nil], help: "a")])
+            != row(cells: [.sparkBars([1, 2], help: "a"), .sparkLine([1, 2], help: "a")]))
+    }
+
+    @Test func compositeCellsDifferByEachPart() {
+        let change = StatChange(text: "+5%", isWorse: true)
+        let base = row(cells: [.change("3m", change), .flagged("api", flag: "1 workflow failing", help: "acme/api")])
+        #expect(base == row(cells: [.change("3m", change), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", nil), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", StatChange(text: "+5%", isWorse: false)), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", change), .flagged("api", flag: nil, help: "acme/api")]))
+        #expect(row(cells: [.pair("build", secondary: "linux"), .number("1")]) != row(cells: [.pair("build", secondary: "mac"), .number("1")]))
+    }
+
+    @Test func branchCellStatesAndTooltips() {
+        #expect(StatsCellContent.branchHealth(nil) == .branch(isRed: nil, help: "No runs on the default branch outside PRs"))
+        let red = BranchHealth(isRed: true, redSince: nil, recoveries: [], counts: OutcomeCounts(), recent: [])
+        #expect(StatsCellContent.branchHealth(red) == .branch(isRed: true, help: "Failing on the default branch"))
+        let green = BranchHealth(isRed: false, redSince: nil, recoveries: [60, 120], counts: OutcomeCounts(), recent: [])
+        guard case .branch(let isRed, let help) = StatsCellContent.branchHealth(green) else {
+            Issue.record("expected a branch cell")
+            return
+        }
+        #expect(isRed == false)
+        #expect(help.hasPrefix("Passing on the default branch. Back to green in a median "))
+        #expect(help.hasSuffix("over 2 breakages in the window."))
+    }
+
     @Test func differsWhenStripingOrSelectionChanges() {
         #expect(row() != row(striped: true))
         #expect(row() != row(isSelected: true))
