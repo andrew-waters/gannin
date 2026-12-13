@@ -41,6 +41,7 @@ struct StatsCellRowTests {
         #expect(base != row(cells: [.text("b"), .text("1", style: .digits)]))
         #expect(base != row(cells: [.text("a", style: .secondary), .text("1", style: .digits)]))
         #expect(base != row(cells: [.text("a"), .text("1", style: .emphasised)]))
+        #expect(base != row(cells: [.text("a", help: "tip"), .text("1", style: .digits)]))
     }
 
     @Test func differsWhenStripingOrSelectionChanges() {

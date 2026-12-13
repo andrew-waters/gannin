@@ -15,7 +15,7 @@ enum StatsCellContent: Equatable {
     /// A person's avatar and name, with a warning mark when `needsAttention`.
     case person(avatar: URL?, name: String, needsAttention: Bool)
     /// One line of text in one of a few shared looks.
-    case text(String, style: TextStyle = .plain)
+    case text(String, style: TextStyle = .plain, help: String? = nil)
 
     enum BarFormat: Equatable {
         case duration
@@ -126,13 +126,16 @@ struct StatsCellView: View {
                 .help(help ?? "")
         case .waiting(let pending, let oldestSince):
             WaitingCell(pending: pending, oldestSince: oldestSince)
-        case .text(let text, let style):
-            switch style {
-            case .plain: Text(text).lineLimit(1)
-            case .emphasised: Text(text).fontWeight(.medium).lineLimit(1)
-            case .digits: Text(text).monospacedDigit().lineLimit(1)
-            case .secondary: Text(text).foregroundStyle(.secondary).lineLimit(1)
+        case .text(let text, let style, let help):
+            Group {
+                switch style {
+                case .plain: Text(text).lineLimit(1)
+                case .emphasised: Text(text).fontWeight(.medium).lineLimit(1)
+                case .digits: Text(text).monospacedDigit().lineLimit(1)
+                case .secondary: Text(text).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
+            .help(help ?? "")
         case .person(let avatar, let name, let needsAttention):
             HStack(spacing: 8) {
                 Avatar(url: avatar, size: 22)
