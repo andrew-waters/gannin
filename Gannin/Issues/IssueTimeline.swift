@@ -45,7 +45,12 @@ struct IssueTimelineSection: View {
         // assignee's, as on the Standup.
         items += record.assignedAt.map { StandupItem(at: $0, kind: .assigned, subject: issue, person: owner) }
         items += record.statusChanges.map { StandupItem(at: $0.at, kind: .moved($0.status), subject: issue, person: owner) }
-        items += record.subIssuesAddedAt.map { StandupItem(at: $0, kind: .subIssueAdded, subject: issue, person: owner) }
+        if let added = record.subIssuesAdded, added.count == record.subIssuesAddedAt.count {
+            items += added.map { StandupItem(at: $0.at, kind: .subIssueAdded($0), subject: issue, person: owner) }
+        } else {
+            // Not fetched with their sub-issue yet, or one of them wasn't readable.
+            items += record.subIssuesAddedAt.map { StandupItem(at: $0, kind: .subIssueAdded(nil), subject: issue, person: owner) }
+        }
         items += record.reopenedAt.map { StandupItem(at: $0, kind: .reopened, subject: issue, person: owner) }
         if let closedAt = record.closedAt {
             items.append(StandupItem(at: closedAt, kind: .issueClosed, subject: issue, person: owner))
