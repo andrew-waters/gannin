@@ -16,6 +16,25 @@ enum StatsCellContent: Equatable {
     case person(avatar: URL?, name: String, needsAttention: Bool)
     /// One line of text in one of a few shared looks.
     case text(String, style: TextStyle = .plain, help: String? = nil)
+    /// How many runs or jobs fell in each duration bucket, `HistogramCell`.
+    case histogram([Int])
+    /// A value per week as small bars, oldest first, `SparkBars`.
+    case sparkBars([Double], help: String)
+    /// A value per week as a line, with gaps where there's none, `SparkLine`.
+    case sparkLine([Double?], help: String)
+    /// A run of outcomes, newest first, drawn oldest first as ticks, `OutcomeTicks`.
+    case outcomes([RunOutcome])
+    /// The default branch's state: red, green, or `nil` for no runs. Drawn
+    /// with a word as well as a colour, `BranchBadge`.
+    case branch(isRed: Bool?, help: String)
+    /// A figure with its change on the period before, `ChangeLabel`. Pass
+    /// `nil` where there's no period to compare with.
+    case change(String, StatChange?)
+    /// A name with a smaller grey detail after it.
+    case pair(String, secondary: String)
+    /// A name with a red mark after it when `flag` is set, the mark's tooltip.
+    /// `help` is the whole cell's tooltip.
+    case flagged(String, flag: String?, help: String)
 
     enum BarFormat: Equatable {
         case duration
@@ -136,6 +155,37 @@ struct StatsCellView: View {
                 }
             }
             .help(help ?? "")
+        case .histogram(let counts):
+            HistogramCell(counts: counts)
+        case .sparkBars(let values, let help):
+            SparkBars(values: values, help: help)
+        case .sparkLine(let values, let help):
+            SparkLine(values: values, help: help)
+        case .outcomes(let outcomes):
+            OutcomeTicks(outcomes: outcomes)
+        case .branch(let isRed, let help):
+            BranchBadge(isRed: isRed, help: help)
+        case .change(let text, let change):
+            HStack(spacing: 6) {
+                Text(text).monospacedDigit()
+                ChangeLabel(change: change).font(.caption)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .pair(let name, let secondary):
+            HStack(spacing: 6) {
+                Text(name).lineLimit(1)
+                Text(secondary).foregroundStyle(.secondary).lineLimit(1)
+            }
+        case .flagged(let text, let flag, let help):
+            HStack(spacing: 6) {
+                Text(text).lineLimit(1)
+                if let flag {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(ChartPalette.critical)
+                        .help(flag)
+                }
+            }
+            .help(help)
         case .person(let avatar, let name, let needsAttention):
             HStack(spacing: 8) {
                 Avatar(url: avatar, size: 22)
