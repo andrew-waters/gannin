@@ -40,6 +40,7 @@ paths:
 ## Pull request order
 - Keep `SessionBrief.dependsOnNote` (the "Depends on" line sessions are told to write) matching what `PullRequestDependencies.written` reads: a session that writes a form the reader skips shows no order, with nothing to say why.
 - Never infer a dependency from a mention of a PR number or from branch names across repos: the order is shown as fact and a guessed one would send people to merge in the wrong order.
+- Never say in a list (the Inbox's stack icon, `stackNotes`) that a PR waits for one that isn't in the list: its state isn't known, and a "Depends on #12" for a PR that merged long ago would mark a PR as stacked for good. The session PRs pane shows it, as it holds its PRs' states.
 
 - Start a stack's reviews one at a time, each after the one before has a result (`startStackReviews`): a review's brief carries the findings the earlier ones gave, and starting them together would brief every one with none. Walk a stack only up from the start and down from the start (`ReviewStack.walk`), never down from an ancestor, or siblings come in. Stack lookups are reads; Review Stack posts nothing.
 

@@ -204,4 +204,27 @@ enum PullRequestDependencies {
             Entry(key: key, waits: waits[key] ?? [], inCycle: cyclic.contains(key))
         }
     }
+
+    // MARK: Notes
+
+    /// What a list of PRs can say of each one that is part of a stack, by
+    /// key: the PRs among `items` it has to merge after, and those that have
+    /// to merge after it. A PR it names that isn't among `items` is left out,
+    /// since its state isn't known and it may have merged already. A PR in no
+    /// stack has no note.
+    static func stackNotes(_ items: [Item]) -> [PRKey: String] {
+        let entries = order(items)
+        var notes: [PRKey: String] = [:]
+        for entry in entries {
+            var parts: [String] = []
+            let after = entry.outstanding.filter { $0.state != nil }.map(\.key.text)
+            if !after.isEmpty { parts.append("Merge after " + after.joined(separator: ", ")) }
+            let needing = entries
+                .filter { other in other.outstanding.contains { $0.key == entry.key && $0.state != nil } }
+                .map(\.key.text)
+            if !needing.isEmpty { parts.append("Needed by " + needing.joined(separator: ", ")) }
+            if !parts.isEmpty { notes[entry.key] = parts.joined(separator: ". ") }
+        }
+        return notes
+    }
 }

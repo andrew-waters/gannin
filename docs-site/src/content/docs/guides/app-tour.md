@@ -67,6 +67,8 @@ The Inbox is your share of the workload, in sections:
 
 Three more are off until you want them: **Issues you opened**, **Your harness plans** and **Uncategorised investments**.
 
+A PR stacked with another PR in the Inbox has a stack icon after its title. Hover it to see which PRs it merges after and which merge after it. It is read from the PR's branches (a PR whose base is another's branch, in the same repo) and from a "Depends on", "Blocked by" or "Needs" line in its description, as in [Changes and pull requests](/docs/agents/changes-and-pull-requests/#prs). A PR it names that isn't in the Inbox isn't shown, since Gannin can't tell whether it has merged. To review a stack together, use [Review Stack](/docs/agents/reviews/#review-stack) from the PR's drawer.
+
 The **Sections** button in the bar lets you tick which sections show and drag them into the order you want. Usual Sections puts them back. This is kept per org, on this Mac. Click a column heading to sort within a section.
 
 ## Hiding things
