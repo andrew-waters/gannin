@@ -51,7 +51,7 @@ Pull requests, issues and harness documents open in a **drawer** over the page r
 - **Done** or Esc closes the top drawer. Clicking outside closes them all.
 - With an issue open, ← and → step to the previous or next issue in the list it came from.
 
-An issue's timeline tells its story: opened, assigned, board moves, sub-issues, reopened, closed and comments, then each linked PR's commits, reviews and merge.
+An issue's timeline tells its story: opened, assigned, board moves, sub-issues added (named, and a click opens the sub-issue), reopened, closed and comments, then each linked PR's commits, reviews and merge.
 
 ## Inbox
 

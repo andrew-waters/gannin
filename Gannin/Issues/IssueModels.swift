@@ -42,6 +42,10 @@ struct IssueRecord: Codable, Hashable, Identifiable {
     /// already held at that time. Optional so records from before it was
     /// fetched still load; they're fetched once when next seen changed.
     var updatedAt: Date? = nil
+    /// Which sub-issue each `subIssuesAddedAt` entry was, for the timeline.
+    /// Optional so records from before it was fetched still load; they gain
+    /// it when next fetched, and until then the timeline shows the date only.
+    var subIssuesAdded: [IssueSubIssueAdded]? = nil
 
     func fields(onProject number: Int) -> IssueProjectFields? {
         projectFields.first { $0.projectNumber == number }
@@ -50,6 +54,35 @@ struct IssueRecord: Codable, Hashable, Identifiable {
     var isOpen: Bool { closedAt == nil }
     var isCompleted: Bool { closedAt != nil && stateReason == "COMPLETED" }
     var isNotPlanned: Bool { closedAt != nil && (stateReason == "NOT_PLANNED" || stateReason == "DUPLICATE") }
+}
+
+/// A sub-issue being added to an issue, and which one it was.
+nonisolated struct IssueSubIssueAdded: Codable, Hashable, Sendable {
+    let at: Date
+    let id: String
+    let number: Int
+    let title: String
+    let url: URL
+    /// `owner/name` of the sub-issue's repo.
+    let repo: String
+
+    /// One entry per date in `dates` (an issue's `subIssuesAddedAt`), in order,
+    /// with the sub-issue that was added then, or nil where it isn't known.
+    /// An entry pairs by timestamp rather than position so a sub-issue GitHub
+    /// returned as null, or an issue cached before names were kept, leaves only
+    /// its own entry unnamed. A sub-issue the history holds shows its current
+    /// title, number and repo: renaming it doesn't refetch the parent.
+    static func entries(
+        dates: [Date], named: [IssueSubIssueAdded]?, current: (_ id: String) -> IssueRecord?
+    ) -> [(at: Date, sub: IssueSubIssueAdded?)] {
+        var unused = named ?? []
+        return dates.map { date in
+            guard let index = unused.firstIndex(where: { $0.at == date }) else { return (date, nil) }
+            let stored = unused.remove(at: index)
+            guard let live = current(stored.id) else { return (date, stored) }
+            return (date, IssueSubIssueAdded(at: stored.at, id: stored.id, number: live.number, title: live.title, url: live.url, repo: live.repo))
+        }
+    }
 }
 
 nonisolated struct IssueStatusChange: Codable, Hashable, Sendable {
