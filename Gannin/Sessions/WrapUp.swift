@@ -97,6 +97,13 @@ extension SessionStore {
         return isRunningWithHelpers(id)
     }
 
+    /// `asksToWrapUp(_:)` for a caller that already has the session's
+    /// `helpers`, which saves working them out again for each session.
+    func asksToWrapUp(_ id: UUID, helpers: [CodeSession]) -> Bool {
+        guard Self.wrapsUpOnClose, let session = sessions[id], Self.offersWrapUp(session) else { return false }
+        return isClaudeRunning(id) || helpers.contains { isClaudeRunning($0.id) }
+    }
+
     /// Closes the tab, or asks first whether to wrap the session up. True
     /// when it's closed now.
     @discardableResult
