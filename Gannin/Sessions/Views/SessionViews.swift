@@ -971,8 +971,8 @@ struct SessionTab: View {
             }
             TerminalHost(session: session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) { askOverlay }
-                .overlay(alignment: .topTrailing) { resumeOverlay }
+                .overlay(alignment: .bottom) { SessionAskOverlay(session: session, hidden: $hiddenAsk) }
+                .overlay(alignment: .topTrailing) { SessionResumeOverlay(session: session) }
                 // A planning session takes documents dropped on it,
                 // each confirmed before claude sees it.
                 .dropDestination(for: URL.self) { urls, _ in
@@ -1043,16 +1043,31 @@ struct SessionTab: View {
         }
     }
 
-    /// What claude is asking, floating over the terminal; put away, a
-    /// small button brings it back.
-    @ViewBuilder
-    private var askOverlay: some View {
+    private var pullRequestsLabel: String {
+        let pullRequests = sessions.pullRequestInfo[session.parentID ?? session.id] ?? []
+        guard !pullRequests.isEmpty else { return "PRs" }
+        let failed = pullRequests.filter { $0.state == "OPEN" }.reduce(0) { $0 + $1.failed.count }
+        return failed > 0 ? "PRs \(pullRequests.count) ✕\(failed)" : "PRs \(pullRequests.count)"
+    }
+}
+
+/// What claude is asking, floating over the terminal; put away, a small
+/// button brings it back. A view of its own so the transcript and state it
+/// reads re-run only it, not the whole tab.
+private struct SessionAskOverlay: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+    /// The question put away to answer in the terminal, by its ID (or the
+    /// permission prompt's tool).
+    @Binding var hidden: String?
+
+    var body: some View {
         let transcript = sessions.transcripts[session.id]
         let key = transcript?.question?.id ?? transcript?.pendingTool?.id ?? "permission"
         if SessionQuestionCard.isAsking(session, in: sessions) {
-            if hiddenAsk == key {
+            if hidden == key {
                 Button {
-                    hiddenAsk = nil
+                    hidden = nil
                 } label: {
                     Label("Claude is asking", systemImage: "questionmark.bubble.fill")
                 }
@@ -1061,20 +1076,24 @@ struct SessionTab: View {
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
-                SessionQuestionCard(session: session) { hiddenAsk = key }
+                SessionQuestionCard(session: session) { hidden = key }
                     .frame(maxWidth: 820)
                     .padding(16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
     }
+}
 
-    /// Over a terminal whose claude has quit (leaving its shell, or ended
-    /// too), so it can be started again from the pane. A finished review
-    /// resumes from the Reviews list. A terminal not opened yet is on its way
-    /// to launching, so it has none.
-    @ViewBuilder
-    private var resumeOverlay: some View {
+/// Over a terminal whose claude has quit (leaving its shell, or ended too),
+/// so it can be started again from the pane. A finished review resumes from
+/// the Reviews list. A terminal not opened yet is on its way to launching, so
+/// it has none.
+private struct SessionResumeOverlay: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+
+    var body: some View {
         let state = sessions.state(session.id)
         if state == .exited || (state == .stopped && sessions.terminal(session.id) != nil), session.archivedAt == nil {
             Button("Resume") { sessions.restart(session) }
@@ -1082,13 +1101,6 @@ struct SessionTab: View {
                 .padding(12)
                 .help("Start the terminal again, carrying on claude's conversation")
         }
-    }
-
-    private var pullRequestsLabel: String {
-        let pullRequests = sessions.pullRequestInfo[session.parentID ?? session.id] ?? []
-        guard !pullRequests.isEmpty else { return "PRs" }
-        let failed = pullRequests.filter { $0.state == "OPEN" }.reduce(0) { $0 + $1.failed.count }
-        return failed > 0 ? "PRs \(pullRequests.count) ✕\(failed)" : "PRs \(pullRequests.count)"
     }
 }
 
