@@ -222,13 +222,31 @@ private struct SessionTabBar: View {
     private func tabs(_ ids: [UUID], helpers: [UUID: [CodeSession]]) -> some View {
         ForEach(ids, id: \.self) { id in
             if let session = sessions.sessions[id] {
-                SessionTabItem(session: session, helpers: helpers[id] ?? [], isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview)
+                let own = helpers[id] ?? []
+                SessionTabItem(
+                    session: session, helpers: own, status: status(of: session, helpers: own),
+                    isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview
+                )
+                .equatable()
                 Divider()
             } else if let draft = sessions.planningDrafts[id] {
                 DraftTabItem(id: id, draft: draft, isSelected: sessions.selectedTab == id && !sessions.showingOverview)
                 Divider()
             }
         }
+    }
+
+    /// What a tab shows that comes from the store's per-session dictionaries.
+    /// Read here, once for every tab, so a tab's own body reads none of
+    /// them and re-runs only when its own values change.
+    private func status(of session: CodeSession, helpers: [CodeSession]) -> SessionTabItem.Status {
+        SessionTabItem.Status(
+            state: sessions.state(session.id),
+            // A helper waiting on you marks its session's tab, where it shows.
+            waiting: ([session] + helpers).contains { sessions.attention[$0.id] != nil },
+            asksToWrapUp: sessions.asksToWrapUp(session.id, helpers: helpers),
+            hasReviewer: session.pairing?.reviewerID.map { sessions.sessions[$0] != nil } ?? false
+        )
     }
 
     /// Jumps to the session waiting on you longest.
@@ -681,22 +699,42 @@ private struct DraftTabItem: View {
     }
 }
 
-private struct SessionTabItem: View {
+/// One session's tab. `Equatable`, and drawn with `.equatable()`, so it re-runs
+/// only when one of its inputs changes: it reads nothing from `sessions` in its
+/// body (the tab bar passes `helpers` and `status`), only in actions and the
+/// context menu, which run later. Anything new it shows from the store goes in
+/// `Status`, or the tab won't redraw when that changes.
+private struct SessionTabItem: View, Equatable {
+    /// What the tab shows from the store's per-session dictionaries.
+    struct Status: Equatable {
+        let state: SessionState
+        /// It or a helper has something waiting on you.
+        let waiting: Bool
+        /// Closing it asks first whether to wrap the session up.
+        let asksToWrapUp: Bool
+        /// Its pair review's reviewer session still exists.
+        let hasReviewer: Bool
+    }
+
     @Environment(SessionStore.self) private var sessions
     @Environment(\.openWindow) private var openWindow
     let session: CodeSession
     /// `sessions.helpers(of: session.id)`, passed in: the tab bar works them
     /// out for every tab in one pass.
     let helpers: [CodeSession]
+    let status: Status
     let isSelected: Bool
     @State private var hovering = false
     @State private var renaming = false
     @State private var newName = ""
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session == rhs.session && lhs.helpers == rhs.helpers && lhs.status == rhs.status && lhs.isSelected == rhs.isSelected
+    }
+
     var body: some View {
-        let state = sessions.state(session.id)
-        // A helper waiting on you marks its session's tab, where it shows.
-        let waiting = ([session] + helpers).contains { sessions.attention[$0.id] != nil }
+        let state = status.state
+        let waiting = status.waiting
         let kind = TabKind(session)
         HStack(spacing: 8) {
             Circle().fill(state.color).frame(width: 7, height: 7)
@@ -746,7 +784,7 @@ private struct SessionTabItem: View {
             }
             .buttonStyle(.borderless)
             .opacity(hovering || isSelected ? 1 : 0)
-            .help(sessions.asksToWrapUp(session.id) ? "Close the tab, wrapping the session up first if you like" : "Close the tab. Claude keeps running.")
+            .help(status.asksToWrapUp ? "Close the tab, wrapping the session up first if you like" : "Close the tab. Claude keeps running.")
         }
         .font(.callout)
         .padding(.leading, 10)
@@ -807,7 +845,7 @@ private struct SessionTabItem: View {
     /// this tab, not their own.
     @ViewBuilder
     private func helperStatus(_ helpers: [CodeSession]) -> some View {
-        if let pairing = session.pairing, pairing.reviewerID.map({ sessions.sessions[$0] != nil }) ?? false {
+        if let pairing = session.pairing, status.hasReviewer {
             Text(pairing.shortStatus)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(pairing.tint)
