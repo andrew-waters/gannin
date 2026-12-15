@@ -57,12 +57,31 @@ struct StatsCellRowTests {
 
     @Test func compositeCellsDifferByEachPart() {
         let change = StatChange(text: "+5%", isWorse: true)
-        let base = row(cells: [.change("3m", change), .flagged("api", flag: "1 workflow failing", help: "acme/api")])
-        #expect(base == row(cells: [.change("3m", change), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
-        #expect(base != row(cells: [.change("3m", nil), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
-        #expect(base != row(cells: [.change("3m", StatChange(text: "+5%", isWorse: false)), .flagged("api", flag: "1 workflow failing", help: "acme/api")]))
-        #expect(base != row(cells: [.change("3m", change), .flagged("api", flag: nil, help: "acme/api")]))
+        let mark = StatsCellContent.Mark(symbol: "xmark.circle.fill", tone: .critical, help: "1 workflow failing")
+        let base = row(cells: [.change("3m", change), .marked("api", mark: mark, help: "acme/api")])
+        #expect(base == row(cells: [.change("3m", change), .marked("api", mark: mark, help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", nil), .marked("api", mark: mark, help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", StatChange(text: "+5%", isWorse: false)), .marked("api", mark: mark, help: "acme/api")]))
+        #expect(base != row(cells: [.change("3m", change), .marked("api", mark: nil, help: "acme/api")]))
         #expect(row(cells: [.pair("build", secondary: "linux"), .number("1")]) != row(cells: [.pair("build", secondary: "mac"), .number("1")]))
+    }
+
+    @Test func marksDifferByIconToneAndMeaning() {
+        let mark = StatsCellContent.Mark(symbol: "laptopcomputer", tone: .secondary, help: "On this Mac")
+        let base = row(cells: [.marked("@alex", mark: mark), .number("1")])
+        #expect(base == row(cells: [.marked("@alex", mark: mark), .number("1")]))
+        #expect(base != row(cells: [.marked("@alex", mark: .init(symbol: "xmark.circle.fill", tone: .secondary, help: "On this Mac")), .number("1")]))
+        #expect(base != row(cells: [.marked("@alex", mark: .init(symbol: "laptopcomputer", tone: .critical, help: "On this Mac")), .number("1")]))
+        #expect(base != row(cells: [.marked("@alex", mark: .init(symbol: "laptopcomputer", tone: .secondary, help: "Elsewhere")), .number("1")]))
+    }
+
+    @Test func twoLineCellsDifferByTitleDetailAndStyle() {
+        let base = row(cells: [.twoLine("Fix it", detail: "acme/api#4"), .number("1")])
+        #expect(base == row(cells: [.twoLine("Fix it", detail: "acme/api#4"), .number("1")]))
+        #expect(base != row(cells: [.twoLine("Fix that", detail: "acme/api#4"), .number("1")]))
+        #expect(base != row(cells: [.twoLine("Fix it", detail: "acme/api#5"), .number("1")]))
+        #expect(base != row(cells: [.twoLine("Fix it", detail: nil), .number("1")]))
+        #expect(base != row(cells: [.twoLine("Fix it", detail: "acme/api#4", titleStyle: .secondary), .number("1")]))
     }
 
     @Test func branchCellStatesAndTooltips() {
