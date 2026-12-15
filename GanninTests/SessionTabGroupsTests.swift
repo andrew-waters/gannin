@@ -87,6 +87,25 @@ struct SessionTabGroupsTests {
         #expect(live.tabGroups.reviews.isEmpty)
     }
 
+    @Test func helpersByParentGivesEachSessionsHelpersAsHelpersOfDoes() {
+        defer { clean() }
+        let live = store()
+        let owners = [work(1), work(2), work(3)]
+        for owner in owners { live.add(owner) }
+        // Created in an order other than their numbers, with distinct times.
+        let helpers = [(4, owners[0], 30.0), (5, owners[1], 20.0), (6, owners[0], 10.0), (7, owners[0], 20.0)].map { number, owner, time in
+            CodeSession(id: UUID(), issue: issue(number), repo: "acme/harness", branch: "b\(number)", createdAt: Date(timeIntervalSince1970: time),
+                        harnessRepo: "acme/harness", harnessPath: "~/Code/acme/harness", parentID: owner.id)
+        }
+        for helper in helpers { live.add(helper) }
+        let byParent = live.helpersByParent()
+        for owner in owners {
+            #expect((byParent[owner.id] ?? []).map(\.id) == live.helpers(of: owner.id).map(\.id))
+        }
+        #expect(byParent[owners[0].id]?.map(\.branch) == ["b6", "b7", "b4"])
+        #expect(byParent[owners[2].id] == nil)
+    }
+
     @Test func reviewOpenedWhileWorkIsSelectedLandsAtEndOfReviews() {
         defer { clean() }
         let live = store()
