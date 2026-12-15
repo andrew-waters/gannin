@@ -8,6 +8,34 @@ final class MessageDraft {
     var text = ""
 }
 
+/// The harness's prompts offered in a session, as a section of the prompts
+/// menu; nothing when it offers none. Building `HarnessPromptLibrary` reads
+/// every document of the harness, so this is a view of its own that takes only
+/// the values deciding the list: it is built when those or the harness index
+/// change, not each time the composer re-runs (which a transcript update
+/// causes).
+private struct TeamPromptsSection: View {
+    @Environment(SessionStore.self) private var sessions
+    let sessionID: UUID
+    let org: String
+    let harnessRepo: String
+
+    var body: some View {
+        let library = sessions.promptLibrary(org: org, setup: HarnessConfig(repo: harnessRepo))
+        let offered = library.offered(for: .session)
+        if !offered.isEmpty {
+            Section("The team's prompts") {
+                ForEach(offered) { prompt in
+                    Button(prompt.title) {
+                        guard let session = sessions.sessions[sessionID] else { return }
+                        sessions.submit(library.message(for: prompt, values: sessions.promptValues(for: session)), to: sessionID)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The bar under a session's terminal: a box to tell it something (sent as a prompt, queued if it's
 /// busy), with thumbnails of the attachments going with it; saved prompts (⌃1 to ⌃9); Esc to stop it; how full its context
 /// is, with /compact; and how its last test or build went.
@@ -87,13 +115,8 @@ struct SessionComposer: View {
                     button
                 }
             }
-            let library = session.harnessRepo.map { sessions.promptLibrary(org: session.org, setup: HarnessConfig(repo: $0)) }
-            if let library, !library.offered(for: .session).isEmpty {
-                Section("The team's prompts") {
-                    ForEach(library.offered(for: .session)) { prompt in
-                        Button(prompt.title) { sessions.submit(library.message(for: prompt, values: sessions.promptValues(for: session)), to: session.id) }
-                    }
-                }
+            if let repo = session.harnessRepo {
+                TeamPromptsSection(sessionID: session.id, org: session.org, harnessRepo: repo)
             }
             Divider()
             SettingsLink { Text("Edit Prompts") }
