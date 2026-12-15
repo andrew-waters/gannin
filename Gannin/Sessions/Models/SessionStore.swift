@@ -520,6 +520,10 @@ final class SessionStore {
     /// The URLs of each session's PRs its branch search found last time,
     /// which needn't be looked up by URL as well.
     @ObservationIgnored var foundBySearch: [UUID: Set<URL>] = [:]
+    /// When each session's PRs were last read, and the PR URLs it had then, so
+    /// showing its tab again soon after doesn't read them again
+    /// (`refreshPullRequests(_:unlessReadWithin:)`).
+    @ObservationIgnored var lastPullRequestRead: [UUID: (urls: [URL], at: Date)] = [:]
     /// What each session's PRs looked like at the last full look, and when,
     /// for `sessionsDue` to compare the next cheap probe with.
     @ObservationIgnored var lastFullPullRequestLook: [UUID: (fingerprints: Set<String>, at: Date)] = [:]
@@ -1132,6 +1136,7 @@ final class SessionStore {
         contextWindows[id] = nil
         transcriptFiles[id] = nil
         pullRequestInfo[id] = nil
+        lastPullRequestRead[id] = nil
         // A Design and Refine page and its web content process.
         RefinePages.forget(id)
         if besideTab == id { besideTab = nil }

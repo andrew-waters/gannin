@@ -350,6 +350,7 @@ extension SessionStore {
             pullRequestErrors[id] = nil
             if pullRequestInfo[id] != found { pullRequestInfo[id] = found }
             noticeNews(in: found, for: id)
+            lastPullRequestRead[id] = (session.pullRequests, .now)
             return true
         } catch is CancellationError {
             return false
@@ -357,6 +358,17 @@ extension SessionStore {
             pullRequestErrors[id] = error.localizedDescription
             return false
         }
+    }
+
+    /// `refreshPullRequests`, unless the session's PRs were read less than
+    /// `maxAge` ago and it has no PR URL it lacked then (claude opening one
+    /// is read at once). True when it read them or they were recent enough.
+    @discardableResult
+    func refreshPullRequests(_ id: UUID, unlessReadWithin maxAge: TimeInterval) async -> Bool {
+        if let last = lastPullRequestRead[id], last.urls == sessions[id]?.pullRequests, Date.now.timeIntervalSince(last.at) < maxAge {
+            return true
+        }
+        return await refreshPullRequests(id)
     }
 
     /// Send new PR feedback to the session's claude by default.
