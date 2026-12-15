@@ -189,11 +189,12 @@ private struct SessionTabBar: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
                     let groups = sessions.tabGroups
-                    tabs(groups.work)
+                    let helpers = sessions.helpersByParent()
+                    tabs(groups.work, helpers: helpers)
                     if !groups.work.isEmpty && !groups.reviews.isEmpty {
                         TabGroupDivider()
                     }
-                    tabs(groups.reviews)
+                    tabs(groups.reviews, helpers: helpers)
                 }
             }
             .scrollIndicators(.never)
@@ -218,10 +219,10 @@ private struct SessionTabBar: View {
     }
 
     @ViewBuilder
-    private func tabs(_ ids: [UUID]) -> some View {
+    private func tabs(_ ids: [UUID], helpers: [UUID: [CodeSession]]) -> some View {
         ForEach(ids, id: \.self) { id in
             if let session = sessions.sessions[id] {
-                SessionTabItem(session: session, isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview)
+                SessionTabItem(session: session, helpers: helpers[id] ?? [], isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview)
                 Divider()
             } else if let draft = sessions.planningDrafts[id] {
                 DraftTabItem(id: id, draft: draft, isSelected: sessions.selectedTab == id && !sessions.showingOverview)
@@ -684,6 +685,9 @@ private struct SessionTabItem: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(\.openWindow) private var openWindow
     let session: CodeSession
+    /// `sessions.helpers(of: session.id)`, passed in: the tab bar works them
+    /// out for every tab in one pass.
+    let helpers: [CodeSession]
     let isSelected: Bool
     @State private var hovering = false
     @State private var renaming = false
@@ -691,7 +695,6 @@ private struct SessionTabItem: View {
 
     var body: some View {
         let state = sessions.state(session.id)
-        let helpers = sessions.helpers(of: session.id)
         // A helper waiting on you marks its session's tab, where it shows.
         let waiting = ([session] + helpers).contains { sessions.attention[$0.id] != nil }
         let kind = TabKind(session)

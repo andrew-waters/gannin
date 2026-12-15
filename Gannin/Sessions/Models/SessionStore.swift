@@ -922,6 +922,17 @@ final class SessionStore {
         sessions.values.filter { $0.parentID == id }.sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// Every session's helpers by the session they help, each list as
+    /// `helpers(of:)` gives it. For a view that needs many sessions' helpers:
+    /// one pass here replaces a filter and sort of all sessions per session.
+    func helpersByParent() -> [UUID: [CodeSession]] {
+        var byParent: [UUID: [CodeSession]] = [:]
+        for session in sessions.values {
+            if let parent = session.parentID { byParent[parent, default: []].append(session) }
+        }
+        return byParent.mapValues { $0.sorted { $0.createdAt < $1.createdAt } }
+    }
+
     func state(_ id: UUID) -> SessionState { states[id] ?? .stopped }
 
     /// The issue's session, made in the harness checkout at `harnessPath` if
