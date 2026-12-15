@@ -32,9 +32,25 @@ enum StatsCellContent: Equatable {
     case change(String, StatChange?)
     /// A name with a smaller grey detail after it.
     case pair(String, secondary: String)
-    /// A name with a red mark after it when `flag` is set, the mark's tooltip.
-    /// `help` is the whole cell's tooltip.
-    case flagged(String, flag: String?, help: String)
+    /// A name with an icon after it when `mark` is set. `help` is the whole
+    /// cell's tooltip.
+    case marked(String, mark: Mark?, help: String? = nil)
+    /// A title with a smaller grey line under it, which is left out when
+    /// `detail` is nil.
+    case twoLine(String, detail: String?, titleStyle: TextStyle = .plain)
+
+    /// An icon after a name, with what it means as its tooltip and its
+    /// accessibility label.
+    struct Mark: Equatable {
+        let symbol: String
+        let tone: Tone
+        let help: String
+
+        enum Tone: Equatable {
+            case critical
+            case secondary
+        }
+    }
 
     enum BarFormat: Equatable {
         case duration
@@ -146,15 +162,8 @@ struct StatsCellView: View {
         case .waiting(let pending, let oldestSince):
             WaitingCell(pending: pending, oldestSince: oldestSince)
         case .text(let text, let style, let help):
-            Group {
-                switch style {
-                case .plain: Text(text).lineLimit(1)
-                case .emphasised: Text(text).fontWeight(.medium).lineLimit(1)
-                case .digits: Text(text).monospacedDigit().lineLimit(1)
-                case .secondary: Text(text).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            .help(help ?? "")
+            Self.styled(text, style).lineLimit(1)
+                .help(help ?? "")
         case .histogram(let counts):
             HistogramCell(counts: counts)
         case .sparkBars(let values, let help):
@@ -176,16 +185,24 @@ struct StatsCellView: View {
                 Text(name).lineLimit(1)
                 Text(secondary).foregroundStyle(.secondary).lineLimit(1)
             }
-        case .flagged(let text, let flag, let help):
+        case .marked(let text, let mark, let help):
             HStack(spacing: 6) {
                 Text(text).lineLimit(1)
-                if let flag {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(ChartPalette.critical)
-                        .help(flag)
+                if let mark {
+                    Image(systemName: mark.symbol)
+                        .foregroundStyle(mark.tone.color)
+                        .help(mark.help)
+                        .accessibilityLabel(mark.help)
                 }
             }
-            .help(help)
+            .help(help ?? "")
+        case .twoLine(let title, let detail, let titleStyle):
+            VStack(alignment: .leading, spacing: 2) {
+                Self.styled(title, titleStyle).lineLimit(1)
+                if let detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
         case .person(let avatar, let name, let needsAttention):
             HStack(spacing: 8) {
                 Avatar(url: avatar, size: 22)
@@ -197,6 +214,26 @@ struct StatsCellView: View {
                         .accessibilityLabel("Slow or unresponsive reviewer")
                 }
             }
+        }
+    }
+
+    /// `text` in one of the shared looks, still a `Text` so callers can
+    /// limit its lines.
+    private static func styled(_ text: String, _ style: StatsCellContent.TextStyle) -> Text {
+        switch style {
+        case .plain: Text(text)
+        case .emphasised: Text(text).fontWeight(.medium)
+        case .digits: Text(text).monospacedDigit()
+        case .secondary: Text(text).foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension StatsCellContent.Mark.Tone {
+    var color: Color {
+        switch self {
+        case .critical: ChartPalette.critical
+        case .secondary: .secondary
         }
     }
 }

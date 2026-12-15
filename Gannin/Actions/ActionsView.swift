@@ -823,9 +823,14 @@ private struct RepositoriesTable: View {
                     width: nil, minWidth: 180,
                     sortKey: { .text($0.shortName.lowercased()) },
                     content: { repo in
-                        .flagged(
+                        .marked(
                             repo.shortName,
-                            flag: repo.red > 0 ? "\(repo.red) \(repo.red == 1 ? "workflow" : "workflows") failing on the default branch" : nil,
+                            mark: repo.red > 0
+                                ? .init(
+                                    symbol: "xmark.circle.fill", tone: .critical,
+                                    help: "\(repo.red) \(repo.red == 1 ? "workflow" : "workflows") failing on the default branch"
+                                )
+                                : nil,
                             help: repo.repo
                         )
                     }
