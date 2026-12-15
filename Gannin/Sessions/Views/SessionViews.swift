@@ -899,35 +899,10 @@ struct SessionTab: View {
     @State private var hiddenAsk: String?
     /// Documents dropped on a planning session, being confirmed.
     @State private var sharing: [URL]?
-    /// Files being dragged over the side panel, to attach.
-    @State private var dropping = false
-    @AppStorage("sessionsPane") private var pane: SessionPane = .issue
     /// The side panel opens at its widest and is dragged no wider than
     /// this, however wide the window, nor narrower than the least.
     static let panelMaxWidth: Double = 440
     static let panelMinWidth: Double = 300
-
-    /// An Ask's Session pane has its artifacts and files, so it has no
-    /// Changes, and PRs only once it has some; a helper's PRs are the
-    /// session it helps, so it has none. One remembered pane suits every
-    /// kind.
-    private var shownPane: Binding<SessionPane> {
-        Binding {
-            switch pane {
-            case .changes where session.isAsk || session.isRefine: .issue
-            case .pullRequests where !showsPullRequests: .issue
-            default: pane
-            }
-        } set: { pane = $0 }
-    }
-
-    private var showsPullRequests: Bool {
-        session.isAsk || session.isRefine ? hasPullRequests : !session.isHelper
-    }
-
-    private var hasPullRequests: Bool {
-        !session.pullRequests.isEmpty || !(sessions.pullRequestInfo[session.parentID ?? session.id] ?? []).isEmpty
-    }
 
     var body: some View {
         let shown = panelShown ?? !compact
@@ -938,7 +913,7 @@ struct SessionTab: View {
                 FixedSplit(key: "sessionPanelWidth", width: Self.panelMaxWidth, range: Self.panelMinWidth...Self.panelMaxWidth, fixing: .trailing) {
                     terminal(shown: shown)
                 } trailing: {
-                    panel
+                    SessionSidePanel(session: session, changes: changes)
                 }
             } else {
                 terminal(shown: shown)
@@ -992,7 +967,42 @@ struct SessionTab: View {
         .frame(minWidth: compact ? 360 : 480, maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var panel: some View {
+}
+
+/// The side of a session's tab: a picker between its panes, and the one
+/// shown. A view of its own so the PR state, the changes count and the pane
+/// it reads re-run only it, not the terminal beside it.
+private struct SessionSidePanel: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+    let changes: SessionChanges
+    /// Files being dragged over the side panel, to attach.
+    @State private var dropping = false
+    @AppStorage("sessionsPane") private var pane: SessionPane = .issue
+
+    /// An Ask's Session pane has its artifacts and files, so it has no
+    /// Changes, and PRs only once it has some; a helper's PRs are the
+    /// session it helps, so it has none. One remembered pane suits every
+    /// kind.
+    private var shownPane: Binding<SessionPane> {
+        Binding {
+            switch pane {
+            case .changes where session.isAsk || session.isRefine: .issue
+            case .pullRequests where !showsPullRequests: .issue
+            default: pane
+            }
+        } set: { pane = $0 }
+    }
+
+    private var showsPullRequests: Bool {
+        session.isAsk || session.isRefine ? hasPullRequests : !session.isHelper
+    }
+
+    private var hasPullRequests: Bool {
+        !session.pullRequests.isEmpty || !(sessions.pullRequestInfo[session.parentID ?? session.id] ?? []).isEmpty
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             Picker("Show", selection: shownPane) {
                 Text(session.isAsk || session.isRefine || session.isHelper ? "Session" : "Issue").tag(SessionPane.issue)
