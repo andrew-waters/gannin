@@ -959,7 +959,7 @@ struct SessionTab: View {
         // At once on opening, and again when claude opens one; the store
         // watches them in the background otherwise.
         .task(id: session.pullRequests) {
-            await sessions.refreshPullRequests(session.parentID ?? session.id)
+            await sessions.refreshPullRequests(session.parentID ?? session.id, unlessReadWithin: 60)
         }
     }
 
