@@ -16,7 +16,9 @@ struct SessionComposer: View {
     let session: CodeSession
     /// The side panel's toggle, when the tab has one.
     var panelShown: Binding<Bool>?
-    @State private var snippets = PromptSnippet.saved
+    /// Read in `onAppear`: a default of `PromptSnippet.saved` here would decode
+    /// the saved prompts from UserDefaults each time the parent builds this view.
+    @State private var snippets: [PromptSnippet] = []
     @FocusState private var focused: Bool
 
     private var draft: MessageDraft { sessions.messageDraft(for: session.id) }
