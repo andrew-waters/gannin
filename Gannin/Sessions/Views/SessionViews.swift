@@ -1734,7 +1734,10 @@ struct TerminalHost: View {
 
     var body: some View {
         Group {
-            if let view {
+            // A terminal opened earlier shows on the first pass; `view` is
+            // only set once the task below has run. `sessions.terminal(_:)`
+            // isn't observed, so this reads no state.
+            if let view = view ?? sessions.terminal(session.id)?.container {
                 TerminalRepresentable(view: view)
             } else {
                 Color.clear
