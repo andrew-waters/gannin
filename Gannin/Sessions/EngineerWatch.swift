@@ -627,7 +627,7 @@ struct MenuBarLabel: View {
     private let watch = EngineerWatch.shared
 
     var body: some View {
-        let count = watch.count + sessions.attention.keys.filter { sessions.sessions[$0] != nil }.count
+        let count = watch.count + sessions.waitingCount
         HStack(spacing: 3) {
             Image(systemName: count > 0 ? "checklist.unchecked" : "checklist")
             if count > 0 { Text("\(count)") }

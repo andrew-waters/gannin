@@ -252,7 +252,7 @@ private struct SessionTabBar: View {
     /// Jumps to the session waiting on you longest.
     @ViewBuilder
     private var waiting: some View {
-        let count = sessions.attention.keys.filter { sessions.sessions[$0] != nil }.count
+        let count = sessions.waitingCount
         if let next = sessions.nextWaiting {
             Button {
                 sessions.reveal(next)
