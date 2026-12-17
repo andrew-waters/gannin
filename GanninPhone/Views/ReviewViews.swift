@@ -96,7 +96,7 @@ struct PullRequestsSection: View {
             ForEach(pullRequests) { pr in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(pr.reference).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(pr.reference).font(.code(.caption)).foregroundStyle(.secondary)
                         Spacer()
                         Text(pr.state.label)
                             .font(.caption.weight(.medium))
@@ -287,7 +287,7 @@ struct ReviewPostView: View {
             Section {
                 ForEach(Array(preview.threads.enumerated()), id: \.offset) { _, thread in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(thread.line.map { "\(thread.path):\($0)" } ?? thread.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(thread.line.map { "\(thread.path):\($0)" } ?? thread.path).font(.code(.caption)).foregroundStyle(.secondary)
                         Text(thread.body).font(.callout).lineLimit(3)
                     }
                 }
@@ -422,7 +422,7 @@ private struct FindingRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(finding.line.map { "\(finding.path):\($0)" } ?? finding.path)
-                    .font(.caption.monospaced())
+                    .font(.code(.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.head)

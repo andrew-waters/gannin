@@ -17,7 +17,7 @@ struct PermissionCard: View {
             if !command.isEmpty {
                 ScrollView(.horizontal) {
                     Text(command)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(.code(.callout))
                         .textSelection(.enabled)
                         .padding(.vertical, 4)
                 }
