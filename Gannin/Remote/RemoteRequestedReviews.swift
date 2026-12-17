@@ -29,7 +29,7 @@ struct RemoteRequestedReviews {
     /// Requests whose PR has no review, or only a finished one (starting that resumes it). A review
     /// not finished is listed as a session of its own.
     func requests() -> [RemoteReviewRequest] {
-        waiting()
+        let requests = waiting()
             .filter { pr in store.review(of: pr.id).map { $0.archivedAt != nil } ?? true }
             .prefix(RemoteReviewRequest.maxRequests)
             .map { pr in
@@ -39,6 +39,7 @@ struct RemoteRequestedReviews {
                     cannotStart: harness(pr.reference) == nil ? unavailable(pr.reference) : nil
                 )
             }
+        return RemoteList.fitting(Array(requests)) { .reviewRequests(requests: $0) }
     }
 
     /// Starts the review of a PR still asking for yours. One it already has is returned as it is,

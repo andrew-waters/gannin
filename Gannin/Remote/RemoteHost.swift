@@ -38,6 +38,8 @@ final class RemoteHost {
     @ObservationIgnored private let store: SessionStore
     /// The reviews asked of you, which a phone can start; nil sends none.
     @ObservationIgnored private let reviewRequests: RemoteRequestedReviews?
+    /// Your pull requests as the Inbox lists them; nil sends none.
+    @ObservationIgnored private let ownPullRequests: RemoteOwnPullRequests?
     @ObservationIgnored private let security: any RemoteTransportSecurity
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var listener: NWListener?
@@ -49,10 +51,12 @@ final class RemoteHost {
     @ObservationIgnored private let confirmPairing: @MainActor (String) async -> Bool
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var defaultsObserver: (any NSObjectProtocol)?
 
-    init(store: SessionStore, reviewRequests: RemoteRequestedReviews? = nil, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
+    init(store: SessionStore, reviewRequests: RemoteRequestedReviews? = nil, ownPullRequests: RemoteOwnPullRequests? = nil, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
         self.store = store
         self.reviewRequests = reviewRequests
+        self.ownPullRequests = ownPullRequests
         self.confirmPairing = confirmPairing
         self.phones = phones
         self.security = security
@@ -101,6 +105,11 @@ final class RemoteHost {
             self.listener = listener
             status = .starting
             listener.start(queue: .main)
+            // Settings such as Exclude drafts, which your pull requests are filtered by, live in
+            // the defaults, which observation tracking doesn't see.
+            defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.scheduleRefresh() }
+            }
             refresh()
             startHeartbeat()
         } catch {
@@ -110,6 +119,8 @@ final class RemoteHost {
 
     /// Closes every connection and stops advertising.
     func stop() {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+        defaultsObserver = nil
         refreshTask?.cancel()
         refreshTask = nil
         heartbeatTask?.cancel()
@@ -172,7 +183,8 @@ final class RemoteHost {
                 requests: { [reviewRequests = self.reviewRequests] in reviewRequests?.requests() ?? [] },
                 startReview: { [reviewRequests = self.reviewRequests] id in
                     await reviewRequests?.start(id) ?? .refused(reason: .notRequested)
-                }
+                },
+                ownPullRequests: { [ownPullRequests = self.ownPullRequests] in ownPullRequests?.pullRequests() ?? [] }
             )
             link.onData = { [weak remote] data in remote?.receive(data) }
             link.onClose = { [weak remote] in remote?.linkClosed() }
@@ -235,18 +247,20 @@ final class RemoteHost {
 
     // MARK: Keeping phones up to date
 
-    /// Reads the sessions and the reviews asked of you, noting what that read touched, so the
-    /// next change in any of it schedules another. Connected phones are sent what differs.
+    /// Reads the sessions, the reviews asked of you and your pull requests, noting what that read
+    /// touched, so the next change in any of it schedules another. Connected phones are sent what
+    /// differs.
     private func refresh() {
         guard listener != nil else { return }
-        let (sessions, requests) = withObservationTracking {
-            (RemoteSessionMirror(store: store).sessions(), reviewRequests?.requests() ?? [])
+        let (sessions, requests, pullRequests) = withObservationTracking {
+            (RemoteSessionMirror(store: store).sessions(), reviewRequests?.requests() ?? [], ownPullRequests?.pullRequests() ?? [])
         } onChange: { [weak self] in
             Task { @MainActor in self?.scheduleRefresh() }
         }
         for connection in connections {
             connection.push(sessions)
             connection.push(requests: requests)
+            connection.push(pullRequests: pullRequests)
         }
         // The terminal screen isn't observable. Keep reading until a pending prompt's
         // choices have drawn, even if the transcript and session state stay unchanged.

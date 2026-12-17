@@ -9,6 +9,8 @@ public struct RemoteSessionsState: Sendable, Equatable {
     public private(set) var hasSnapshot = false
     /// Reviews asked of you that the phone can start, listed under Reviews.
     public private(set) var reviewRequests: [RemoteReviewRequest] = []
+    /// Your open pull requests, as the Mac's Inbox lists them; nil until the Mac has sent them.
+    public private(set) var ownPullRequests: [RemoteOwnPullRequest]?
 
     public init() {}
 
@@ -29,6 +31,8 @@ public struct RemoteSessionsState: Sendable, Equatable {
             sessions.removeAll { $0.id == id }
         case .reviewRequests(let requests):
             reviewRequests = requests
+        case .ownPullRequests(let pullRequests):
+            ownPullRequests = pullRequests
         case .result, .reviewPreview, .fullMessage, .reviewStarted, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
             break
         }

@@ -4,6 +4,19 @@ import SwiftUI
 enum PhoneRoute: Hashable {
     case mac(String)
     case session(String)
+    /// Your pull requests on the open Mac.
+    case pullRequests
+}
+
+/// A list shown in place of a session.
+enum PhoneList: Hashable {
+    case pullRequests
+
+    var route: PhoneRoute {
+        switch self {
+        case .pullRequests: .pullRequests
+        }
+    }
 }
 
 /// Which Mac and session are open, and the connection to that Mac. Held by the app, above the
@@ -18,7 +31,14 @@ final class OpenPlace {
     var macID: String? {
         didSet { UserDefaults.standard.set(macID ?? "", forKey: Self.macKey) }
     }
-    var sessionID: String?
+    /// The open session. Opening one closes Your pull requests, which takes the same place.
+    var sessionID: String? {
+        didSet { if sessionID != nil { list = nil } }
+    }
+    /// Your pull requests, when it's open in place of a session.
+    var list: PhoneList? {
+        didSet { if list != nil { sessionID = nil } }
+    }
     /// The connection to the open Mac, while `MacsView` is showing. Screens read it from here, not
     /// from a value captured when they were pushed: one pushed before the connection was made
     /// would otherwise stay empty.
@@ -89,6 +109,7 @@ struct MacsView: View {
             if let client {
                 SessionList(client: client, selection: $place.sessionID) { place.sessionID = $0 }
                     .navigationTitle(client.mac.name)
+                    .modifier(ListButtons(place: place))
             } else {
                 ContentUnavailableView("Choose a Mac", systemImage: "desktopcomputer")
             }
@@ -98,6 +119,8 @@ struct MacsView: View {
                     SessionView(client: client, sessionID: sessionID) { place.sessionID = nil }
                         // A new session starts on its own screen, not on whatever the last one had pushed.
                         .id(sessionID)
+                } else if let client, place.list == .pullRequests {
+                    OwnPullRequestsView(client: client)
                 } else {
                     ContentUnavailableView("Choose a session", systemImage: "terminal")
                 }
@@ -123,18 +146,22 @@ struct MacsView: View {
     private var path: Binding<[PhoneRoute]> {
         Binding {
             guard let macID = place.macID else { return [] }
+            if let list = place.list { return [.mac(macID), list.route] }
             return [.mac(macID)] + (place.sessionID.map { [.session($0)] } ?? [])
         } set: { routes in
             var mac: String?
             var session: String?
+            var list: PhoneList?
             for route in routes {
                 switch route {
                 case .mac(let id): mac = id
                 case .session(let id): session = id
+                case .pullRequests: list = .pullRequests
                 }
             }
             place.macID = mac
             place.sessionID = mac == nil ? nil : session
+            if mac == nil || session != nil { place.list = nil } else { place.list = list }
         }
     }
 
@@ -168,9 +195,13 @@ struct MacsView: View {
     // MARK: Connection
 
     /// One connection, to the Mac open now: a new one when another is chosen, none when none is.
-    /// `keepingSession` keeps the session open, when reconnecting to the same Mac.
+    /// `keepingSession` keeps the session (or Your pull requests) open, when reconnecting to the
+    /// same Mac.
     private func connect(to id: String?, keepingSession: Bool) {
-        if !keepingSession { place.sessionID = nil }
+        if !keepingSession {
+            place.sessionID = nil
+            place.list = nil
+        }
         place.client?.stop()
         place.client = nil
         guard let id, let mac = macs.mac(id: id) else { return }
@@ -204,11 +235,26 @@ private struct RouteScreen: View {
                 // Opening a session pushes it, as the path follows `sessionID`.
                 SessionList(client: client, selection: nil) { place.sessionID = $0 }
                     .navigationTitle(client.mac.name)
+                    .modifier(ListButtons(place: place))
             case .session(let id):
                 SessionView(client: client, sessionID: id) { place.sessionID = nil }
+            case .pullRequests:
+                OwnPullRequestsView(client: client)
             }
         } else {
             ProgressView("Connecting…")
+        }
+    }
+}
+
+/// Opens Your pull requests from the session list, in both layouts: through `place`, so the
+/// one-column path and the wide layout's detail column both follow it.
+private struct ListButtons: ViewModifier {
+    let place: OpenPlace
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            Button("Your pull requests", systemImage: "arrow.triangle.pull") { place.list = .pullRequests }
         }
     }
 }

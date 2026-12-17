@@ -39,7 +39,8 @@ private struct Fixture {
         limit: Int = 20,
         sessions: @escaping @MainActor () -> [RemoteSession] = { [session("A")] },
         requests: @escaping @MainActor () -> [RemoteReviewRequest] = { [] },
-        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) }
+        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) },
+        ownPullRequests: @escaping @MainActor () -> [RemoteOwnPullRequest] = { [] }
     ) {
         defaults = UserDefaults(suiteName: "remote-connection-tests-\(UUID().uuidString)")!
         phones = PairedPhones(defaults: defaults)
@@ -48,7 +49,7 @@ private struct Fixture {
             phone: phone, fingerprint: phoneKey, link: link,
             handler: RemoteIntentHandler(control: control), phones: phones, macName: "Studio",
             limiter: IntentRateLimiter(limit: limit, window: 60), snapshot: sessions,
-            requests: requests, startReview: startReview
+            requests: requests, startReview: startReview, ownPullRequests: ownPullRequests
         )
     }
 
@@ -71,7 +72,7 @@ private struct Fixture {
 @Test @MainActor func subscribingSendsEverySession() throws {
     let f = Fixture(sessions: { [session("A"), session("B")] })
     try f.receive(.subscribe)
-    #expect(try f.link.messages() == [.snapshot(sessions: [session("A"), session("B")]), .reviewRequests(requests: [])])
+    #expect(try f.link.messages() == [.snapshot(sessions: [session("A"), session("B")]), .reviewRequests(requests: []), .ownPullRequests(pullRequests: [])])
 }
 
 private func request(_ id: String, title: String = "Add search") -> RemoteReviewRequest {
@@ -90,8 +91,31 @@ private func request(_ id: String, title: String = "Add search") -> RemoteReview
     #expect(try f.link.messages() == [
         .snapshot(sessions: [session("A")]),
         .reviewRequests(requests: [request("PR_1")]),
+        .ownPullRequests(pullRequests: []),
         .reviewRequests(requests: [request("PR_1", title: "Add search, take 2")]),
         .reviewRequests(requests: []),
+    ])
+}
+
+private func ownPullRequest(_ id: String, standing: String = "Waiting on Sam") -> RemoteOwnPullRequest {
+    RemoteOwnPullRequest(id: id, org: "acme", reference: "acme/app#3", title: "Add search", url: "https://github.com/acme/app/pull/3",
+                         standing: standing, tone: .info, checks: .passing, updatedAt: Date(timeIntervalSince1970: 1_800_000_000))
+}
+
+@Test @MainActor func yourPullRequestsAreSentWholeAndOnlyWhenTheyChange() throws {
+    let f = Fixture(ownPullRequests: { [ownPullRequest("PR_1")] })
+    f.connection.push(pullRequests: [ownPullRequest("PR_2")])
+    #expect(try f.link.messages().isEmpty)
+    try f.receive(.subscribe)
+    f.connection.push(pullRequests: [ownPullRequest("PR_1")])
+    f.connection.push(pullRequests: [ownPullRequest("PR_1", standing: "Approved")])
+    f.connection.push(pullRequests: [])
+    #expect(try f.link.messages() == [
+        .snapshot(sessions: [session("A")]),
+        .reviewRequests(requests: []),
+        .ownPullRequests(pullRequests: [ownPullRequest("PR_1")]),
+        .ownPullRequests(pullRequests: [ownPullRequest("PR_1", standing: "Approved")]),
+        .ownPullRequests(pullRequests: []),
     ])
 }
 
@@ -146,6 +170,7 @@ private final class Starts {
     #expect(try f.link.messages() == [
         .snapshot(sessions: [session("A")]),
         .reviewRequests(requests: []),
+        .ownPullRequests(pullRequests: []),
         .sessionChanged(session: session("B", state: .needsYou)),
         .sessionRemoved(id: "A"),
     ])
@@ -217,6 +242,7 @@ private final class Starts {
     #expect(try f.link.messages() == [
         .snapshot(sessions: [session("B")]),
         .reviewRequests(requests: []),
+        .ownPullRequests(pullRequests: []),
         .sessionChanged(session: session("A")),
         .sessionRemoved(id: "A"),
     ])
@@ -238,7 +264,7 @@ private final class Starts {
     let f = Fixture()
     let data = try FrameCodec.encode(ClientMessage.subscribe)
     for byte in data { f.connection.receive(Data([byte])) }
-    #expect(try f.link.messages() == [.snapshot(sessions: [session("A")]), .reviewRequests(requests: [])])
+    #expect(try f.link.messages() == [.snapshot(sessions: [session("A")]), .reviewRequests(requests: []), .ownPullRequests(pullRequests: [])])
 }
 
 @Test @MainActor func helloNotesWhenThePhoneWasSeen() throws {
@@ -253,9 +279,10 @@ private final class Starts {
     f.connection.close()
     f.connection.push([session("Z")])
     f.connection.push(requests: [request("PR_1")])
+    f.connection.push(pullRequests: [ownPullRequest("PR_9")])
     f.connection.heartbeat()
-    // The snapshot and the reviews asked of you, sent on subscribing.
-    #expect(try f.link.messages().count == 2)
+    // The snapshot, the reviews asked of you and your pull requests, sent on subscribing.
+    #expect(try f.link.messages().count == 3)
 }
 
 @Test @MainActor func closingReportsOnce() {

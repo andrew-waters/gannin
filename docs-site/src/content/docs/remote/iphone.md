@@ -15,6 +15,7 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Answers Claude's questions with their options, or an answer of your own.
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
 - Lists the pull requests your review is asked on under Reviews, and starts Claude's review of one. See [Start a review asked of you](#start-a-review-asked-of-you).
+- Lists your open pull requests and where each stands, as the Inbox's Your pull requests does on the Mac. See [Your pull requests](#your-pull-requests).
 - Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
 - Asks a PR review's Claude to review the pull request again, as Review Again does on the Mac. See [Review again](#review-again).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
@@ -30,6 +31,12 @@ The Reviews tab ends with Reviews asked of you: the pull requests your Mac found
 Choose Review beside one. Your Mac starts Claude's review of it as Review with Claude does there: in the project whose harness covers the repository, with the workflow its review routing picks. The review opens on the phone once your Mac lists it, and it gets a tab on the Mac, which isn't brought to the front. If you finished a review of that pull request before, that review is resumed instead, with its earlier result: choose [Review Again](#review-again) in it to have Claude look at the pull request as it is now.
 
 A pull request no project covers says so in place of Review: set its project up in the org's Settings on the Mac. Touch and hold a request to open it on GitHub.
+
+## Your pull requests
+
+The pull request button at the top of a Mac's sessions opens Your pull requests: the list the Inbox shows under Your pull requests on that Mac, in the same order. Those with changes asked for come first, then those with failing checks, then the rest, least recently updated first. Each shows where it stands in the Inbox's words (such as Changes requested, Approved, Stale or Waiting on a reviewer), how its checks are doing and when it was last updated. Tap one to open it on GitHub.
+
+It leaves out what the Inbox does: pull requests you've hidden, repositories and people the org's settings exclude, and drafts while Exclude drafts is on. It covers each org or account a window on your Mac has shown since Gannin opened, grouped by org when there's more than one, and is as up to date as the Mac's workload. A pull request's checks are as fresh as the Mac has them: the Inbox reads them again while it's open on the Mac.
 
 ## Post a review
 
@@ -96,6 +103,7 @@ A paired phone can approve commands that run as you, so treat it like your logge
 - **Your Mac has to be awake** and on the network. Gannin does not keep it awake.
 - A prompt you answer on the Mac first is refused on the phone with a message, so a late tap never lands on a different prompt.
 - Switching to Unattended is refused when Claude Code's auto mode isn't available for the session, as on the Mac.
+- Your pull requests lists up to 100.
 - The phone shows up to 60 sessions, with those needing you first, within a 256 KB update budget. Large prompts can reduce that number; a session whose question or options cannot fit is available on the Mac.
 
 ## Troubleshooting
