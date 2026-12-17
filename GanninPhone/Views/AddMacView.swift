@@ -31,7 +31,7 @@ struct AddMacView: View {
                     TextField("Code", text: $typed)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
-                        .font(.system(.body, design: .monospaced))
+                        .font(.code(.body))
                     Button("Pair") { pairTyped() }
                         .disabled(working || chosen == nil || PairingSecret(code: typed) == nil)
                 }

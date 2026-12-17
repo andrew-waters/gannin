@@ -4,3 +4,5 @@ DerivedData/
 build/
 *.xcodeproj/
 .build/
+# Berkeley Mono for Gannin Remote: a licensed font, so never committed (GanninPhone/Views/CodeFont.swift).
+GanninPhone/Fonts/

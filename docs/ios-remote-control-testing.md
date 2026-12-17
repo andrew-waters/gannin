@@ -109,6 +109,11 @@ concurrency errors will show on the first compile.
 - [ ] The merged Info.plist (look inside the built app) has `NSBonjourServices` = `_gannin._tcp`,
   `NSLocalNetworkUsageDescription`, `NSCameraUsageDescription`, `NSFaceIDUsageDescription`.
 - [ ] No app icon is set (there is no asset catalog for the phone yet). Decide whether that blocks.
+- [ ] Berkeley Mono: without files in `GanninPhone/Fonts/` (git-ignored), a permission prompt's command,
+  PR references and finding paths are in the system monospaced font. Copy your licensed
+  `BerkeleyMono-*.otf` (or `.ttf`) files there, run `xcodegen generate` and build: they are in
+  Berkeley Mono, still scale with Settings › Accessibility › Larger Text, and `git status` doesn't list
+  the files.
 - [ ] Run it in the simulator. Expect: the lock screen, Face ID prompt (Features › Face ID in the
   simulator), then "No Macs paired". Add a Mac shows the scanner (no camera in the simulator: it
   stays blank), the Mac picker (empty) and typed code field. Pair stays disabled until a Mac is
