@@ -41,6 +41,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
 - A comment you add to a PR review on a line that a later push removes from the diff no longer blocks posting. It's shown at the top of its file as one that won't be posted, with the button to remove it, and is left out of what Post Review sends
 - Finishing a review now also ends the specialists its workflow still had running, and a workflow finished part-way starts no more steps. Until now they kept running after the review was finished
+- Unlocking Gannin Remote after it has been away no longer leaves a black screen until you tap Back, and it comes back to the session that was open
 - Gannin Remote stays connected when opening a session, fits session snapshots within the frame limit, refreshes permission choices as they draw, and prevents queued actions after a phone is revoked or disconnected
 
 ## [0.0.7] - 2026-12-02
