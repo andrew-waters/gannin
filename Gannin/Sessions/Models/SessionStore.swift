@@ -413,7 +413,13 @@ final class SessionStore {
     }
     /// Sessions that finished a turn or want an answer since you last looked
     /// at them, and since when: tabs marked, the Dock badge, a notification.
-    private(set) var attention: [UUID: Date] = [:]
+    /// Observed per session, so a tab's mark doesn't re-run for another's.
+    @ObservationIgnored let attention = PerSession<Date>()
+
+    /// How many open sessions are waiting on you.
+    var waitingCount: Int {
+        sessions.keys.filter { attention[$0] != nil }.count
+    }
     /// Comments on a session's diff, not yet sent to claude.
     private(set) var drafts: [UUID: [DiffComment]] = [:]
     /// Each session's message box, kept here so its text survives the
@@ -1376,7 +1382,9 @@ final class SessionStore {
 
     /// The session waiting on you longest.
     var nextWaiting: UUID? {
-        attention.filter { sessions[$0.key] != nil }.min { $0.value < $1.value }?.key
+        sessions.keys
+            .compactMap { id in attention[id].map { (id, $0) } }
+            .min { $0.1 < $1.1 }?.0
     }
 
     private func setState(_ state: SessionState, for id: UUID) {
@@ -1493,7 +1501,7 @@ final class SessionStore {
     }
 
     private func updateBadge() {
-        let count = attention.keys.filter { sessions[$0] != nil }.count
+        let count = waitingCount
         NSApp.dockTile.badgeLabel = count == 0 ? nil : "\(count)"
     }
 
