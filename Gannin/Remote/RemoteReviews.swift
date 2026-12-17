@@ -135,7 +135,7 @@ extension SessionStore {
             outOfDate: reviewChangesSincePost(id),
             commentCheckFailed: plan.pull.existingCommentsError,
             findings: findings.enumerated().sorted { (order[$0.element.placement]!, $0.offset) < (order[$1.element.placement]!, $1.offset) }.map(\.element),
-            ownComments: draft.comments.count,
+            ownComments: draft.comments.filter(plan.pull.canPost).count,
             threads: plan.threads.map { RemoteThread(path: $0.path, line: $0.line, body: $0.body) }
         )
     }
