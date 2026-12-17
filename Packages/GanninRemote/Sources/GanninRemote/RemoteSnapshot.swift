@@ -16,6 +16,19 @@ public enum RemoteFullMessage {
     }
 }
 
+/// A list the Mac sends whole in one message, cut to fit one frame: `RemoteConnection.send` closes
+/// the connection on a message too large, and the phone would get the same list again on
+/// reconnecting. The caps on text count characters, and one character can be any number of
+/// bytes (a family emoji, a letter with stacked accents), so the caps alone can't promise a fit.
+public enum RemoteList {
+    /// The longest start of `items` whose message fits one frame.
+    public static func fitting<Item>(_ items: [Item], in message: ([Item]) -> ServerMessage) -> [Item] {
+        var kept = items
+        while !kept.isEmpty, (try? FrameCodec.encode(message(kept))) == nil { kept.removeLast() }
+        return kept
+    }
+}
+
 /// Keeps the caller's priority order while fitting both snapshots and individual updates.
 public enum RemoteSnapshot {
     public static let maxSessions = 60

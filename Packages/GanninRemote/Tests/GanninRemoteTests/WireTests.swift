@@ -89,6 +89,12 @@ private let preview = RemoteReviewPreview(
         .reviewStarted(id: "9", result: .started(session: "B")),
         .reviewStarted(id: "10", result: .refused(reason: .notRequested)),
         .reviewStarted(id: "11", result: .failed(message: "Gannin is closing.")),
+        .ownPullRequests(pullRequests: [
+            RemoteOwnPullRequest(id: "PR_4", org: "acme", reference: "acme/app#14", title: "Add filters", url: "https://github.com/acme/app/pull/14",
+                                 standing: "Changes requested", tone: .critical, checks: .failing, updatedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+            RemoteOwnPullRequest(id: "PR_5", org: "sam", reference: "sam/dotfiles#2", title: "Tidy", url: "https://github.com/sam/dotfiles/pull/2",
+                                 standing: "No review needed", tone: .quiet, checks: nil, updatedAt: Date(timeIntervalSince1970: 1_800_000_000)),
+        ]),
         .heartbeat,
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
@@ -112,6 +118,18 @@ private let preview = RemoteReviewPreview(
     // It must encode: the Mac closes the connection on a message too large to send.
     _ = try FrameCodec.encode(ServerMessage.reviewPreview(id: UUID().uuidString, result: .ready(preview: fitted)))
     #expect(preview.fitted() == preview)
+}
+
+@Test func theMostPullRequestsAtTheLongestFitOneFrame() throws {
+    // At four bytes a character, the most any single code point takes. A character of several
+    // code points can take more, which `RemoteList.fitting` handles.
+    let long = String(repeating: "😀", count: RemoteOwnPullRequest.maxText)
+    let pullRequests = (0..<RemoteOwnPullRequest.maxPullRequests).map { index in
+        RemoteOwnPullRequest(id: "PR_kwDOAbCdEf\(index)", org: "acme-industries", reference: "acme-industries/platform-services#\(10_000 + index)",
+                             title: long, url: "https://github.com/acme-industries/platform-services/pull/\(10_000 + index)",
+                             standing: long, tone: .info, checks: .running, updatedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    }
+    #expect(try FrameCodec.encode(ServerMessage.ownPullRequests(pullRequests: pullRequests)).count <= RemoteProtocol.maxFrameBytes)
 }
 
 @Test func aReplyTooLongForAFrameIsCutToFit() throws {

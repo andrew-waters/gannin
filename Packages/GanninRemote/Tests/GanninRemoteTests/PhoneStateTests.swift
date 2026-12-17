@@ -80,6 +80,18 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.isEmpty)
 }
 
+@Test func yourPullRequestsAreUnknownUntilTheMacSendsThem() {
+    let pr = RemoteOwnPullRequest(id: "PR_1", org: "acme", reference: "acme/app#1", title: "Add search", url: "https://github.com/acme/app/pull/1",
+                                  standing: "Approved", tone: .good, checks: .passing, updatedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    var state = RemoteSessionsState()
+    #expect(state.ownPullRequests == nil)
+    state.apply(.ownPullRequests(pullRequests: [pr]))
+    #expect(state.ownPullRequests == [pr])
+    // The whole list each time, so an empty one means none, not unknown.
+    state.apply(.ownPullRequests(pullRequests: []))
+    #expect(state.ownPullRequests == [])
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))

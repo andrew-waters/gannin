@@ -234,7 +234,12 @@ struct GanninApp: App {
         }
         if !demo { scheduler.begin() }
         // iPhones that can see and answer sessions, when Settings › Remote has it on.
-        let remote = RemoteHost(store: sessions, reviewRequests: .live(store: sessions, watch: watch, configs: orgConfigs), security: KeychainTransportSecurity())
+        let remote = RemoteHost(
+            store: sessions,
+            reviewRequests: .live(store: sessions, watch: watch, configs: orgConfigs),
+            ownPullRequests: RemoteOwnPullRequests(orgs: orgs, hidden: hidden, configs: orgConfigs, details: details, auth: auth),
+            security: KeychainTransportSecurity()
+        )
         _remote = State(initialValue: remote)
         if !demo { remote.apply() }
         TabMenuRename.shared.install()

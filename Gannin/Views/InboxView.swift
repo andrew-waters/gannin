@@ -387,8 +387,8 @@ struct InboxView: View {
             return InboxRow(
                 id: "pr-\(pr.id)", title: pr.title, reference: Self.number(pr.repo, pr.number),
                 people: pr.requestedReviewers + pr.reviewers.filter { reviewer in !pr.requestedReviewers.contains { $0.login == reviewer.login } },
-                checks: checks(pr), state: standing.text, stateColor: standing.color,
-                tint: standing.color, since: pr.updatedAt, sinceLabel: "Last updated", size: (pr.additions, pr.deletions),
+                checks: checks(pr), state: standing.text, stateColor: standing.tone.color,
+                tint: standing.tone.color, since: pr.updatedAt, sinceLabel: "Last updated", size: (pr.additions, pr.deletions),
                 page: .pullRequest(pr.id), reviewersOf: pr, stack: stacks[pr.id]
             )
         })) }
@@ -643,14 +643,7 @@ struct Inbox {
             .filter { $0.author?.login != login && !$0.requestedReviewers.contains { $0.login == login } }
             .compactMap { pr in Self.changedSince(pr, login: login).map { Review(pr: pr, askedAt: $0) } }
             .sorted { ($0.askedAt ?? .distantPast) < ($1.askedAt ?? .distantPast) }
-        pullRequests = open
-            .filter { $0.workers.contains(login) }
-            // What needs you first: changes asked for, failing checks, then
-            // the rest by how long since anything happened.
-            .sorted { a, b in
-                let (x, y) = (Self.urgency(a), Self.urgency(b))
-                return x != y ? x < y : a.updatedAt < b.updatedAt
-            }
+        pullRequests = Self.yourPullRequests(open, login: login)
         let context = FieldContext(board: workflow.projectNumber, workflow: workflow, history: history)
         issues = (history.map { Array($0.issues.values) } ?? [])
             .filter { $0.isOpen && $0.assignees.contains(login) }
@@ -669,6 +662,18 @@ struct Inbox {
         guard pr.reviewStates?[login] == PullRequest.ReviewState.changesRequested.rawValue else { return nil }
         guard let reviewedAt = pr.reviewedAt?[login] else { return nil }
         return [pr.lastCommitAt, pr.authorRepliedAt].compactMap { $0 }.filter { $0 > reviewedAt }.max()
+    }
+
+    /// Your PRs among `open`, as Your pull requests lists them: what needs
+    /// you first (changes asked for, failing checks), then the rest by how
+    /// long since anything happened. Gannin Remote lists them from here too.
+    static func yourPullRequests(_ open: [PullRequest], login: String) -> [PullRequest] {
+        open
+            .filter { $0.workers.contains(login) }
+            .sorted { a, b in
+                let (x, y) = (urgency(a), urgency(b))
+                return x != y ? x < y : a.updatedAt < b.updatedAt
+            }
     }
 
     private static func urgency(_ pr: PullRequest) -> Int {
@@ -697,18 +702,34 @@ struct Inbox {
         }.joined(separator: ", ")
     }
 
-    /// Where a PR of yours stands, in words and a colour.
-    static func standing(_ pr: PullRequest, needsReview: Bool = true) -> (text: String, color: Color) {
-        if pr.isDraft { return ("Draft", .secondary) }
+    /// How a standing is tinted. Named rather than a `Color`, so Gannin
+    /// Remote can send it to the phone.
+    enum Tone {
+        case quiet, warning, critical, good, info
+
+        var color: Color {
+            switch self {
+            case .quiet: .secondary
+            case .warning: .orange
+            case .critical: ChartPalette.critical
+            case .good: ChartPalette.good
+            case .info: ChartPalette.blue
+            }
+        }
+    }
+
+    /// Where a PR of yours stands, in words and a tone.
+    static func standing(_ pr: PullRequest, needsReview: Bool = true) -> (text: String, tone: Tone) {
+        if pr.isDraft { return ("Draft", .quiet) }
         switch pr.review {
-        case .changesRequested: return ("Changes requested", ChartPalette.critical)
-        case .approved: return ("Approved", ChartPalette.good)
+        case .changesRequested: return ("Changes requested", .critical)
+        case .approved: return ("Approved", .good)
         default:
-            if Workload.isStale(pr) { return ("Stale", .orange) }
-            if pr.hasBeenReviewed { return ("Commented", ChartPalette.blue) }
+            if Workload.isStale(pr) { return ("Stale", .warning) }
+            if pr.hasBeenReviewed { return ("Commented", .info) }
             let waiting = pr.requestedReviewers.map(\.displayName) + (pr.requestedTeams ?? []).map { "@\($0)" }
-            if waiting.isEmpty, !needsReview { return ("No review needed", .secondary) }
-            return (waiting.isEmpty ? "No reviewer" : "Waiting on \(waiting.joined(separator: ", "))", waiting.isEmpty ? .orange : ChartPalette.blue)
+            if waiting.isEmpty, !needsReview { return ("No review needed", .quiet) }
+            return (waiting.isEmpty ? "No reviewer" : "Waiting on \(waiting.joined(separator: ", "))", waiting.isEmpty ? .warning : .info)
         }
     }
 }

@@ -231,6 +231,17 @@ Review Again:
   it on the Mac and the prompt is sent once Claude is ready.
 - [ ] A watched review with new commits: Review Again clears "New commits since this review".
 
+Your pull requests:
+- [ ] The pull request button above a Mac's sessions opens Your pull requests, listing the same PRs in the
+  same order as the Inbox's Your pull requests for each org a window has shown, with the same standing
+  text. Back returns to the sessions; try the narrow and wide layouts, and folding with it open.
+- [ ] Hide one of your PRs on the Mac, and turn Exclude drafts on with a draft of yours open: both leave
+  the phone's list. A PR whose checks fail, or that gets changes requested, moves up and changes there.
+- [ ] Opening a session from the wide layout closes Your pull requests; locking and unlocking with it open
+  comes back to it. Tapping a PR opens it on GitHub.
+- [ ] Signed out on the Mac, or no window opened since launch: the list is empty and says where it comes
+  from, not "Loading" for ever.
+
 Finishing:
 - [ ] A work session whose PRs are all merged or closed has Finish and Clean Up; confirming stops claude
   and its helpers, removes the worktrees, closes the screen and drops the session from the list. Its

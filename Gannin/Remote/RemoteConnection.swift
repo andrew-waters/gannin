@@ -22,11 +22,13 @@ final class RemoteConnection {
     private let snapshot: @MainActor () -> [RemoteSession]
     private let requests: @MainActor () -> [RemoteReviewRequest]
     private let startReview: @MainActor (String) async -> RemoteStartReviewResult
+    private let ownPullRequests: @MainActor () -> [RemoteOwnPullRequest]
     private var decoder = FrameDecoder()
     private var limiter: IntentRateLimiter
     private var subscribed = false
     private var sent: [RemoteSession] = []
     private var sentRequests: [RemoteReviewRequest] = []
+    private var sentPullRequests: [RemoteOwnPullRequest] = []
     private(set) var isClosed = false
     var onClose: ((RemoteConnection) -> Void)?
 
@@ -40,7 +42,8 @@ final class RemoteConnection {
         limiter: IntentRateLimiter = IntentRateLimiter(),
         snapshot: @escaping @MainActor () -> [RemoteSession],
         requests: @escaping @MainActor () -> [RemoteReviewRequest] = { [] },
-        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) }
+        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) },
+        ownPullRequests: @escaping @MainActor () -> [RemoteOwnPullRequest] = { [] }
     ) {
         self.phone = phone
         self.fingerprint = fingerprint
@@ -52,6 +55,7 @@ final class RemoteConnection {
         self.snapshot = snapshot
         self.requests = requests
         self.startReview = startReview
+        self.ownPullRequests = ownPullRequests
     }
 
     func start() {
@@ -89,6 +93,13 @@ final class RemoteConnection {
         if !isClosed { sentRequests = requests }
     }
 
+    /// Sends your pull requests, whole, if they differ from what this phone was last sent.
+    func push(pullRequests: [RemoteOwnPullRequest]) {
+        guard subscribed, !isClosed, pullRequests != sentPullRequests else { return }
+        send(.ownPullRequests(pullRequests: pullRequests))
+        if !isClosed { sentPullRequests = pullRequests }
+    }
+
     func heartbeat() {
         guard !isClosed else { return }
         send(.heartbeat)
@@ -121,6 +132,9 @@ final class RemoteConnection {
             let asked = requests()
             send(.reviewRequests(requests: asked))
             if !isClosed { sentRequests = asked }
+            let yours = ownPullRequests()
+            send(.ownPullRequests(pullRequests: yours))
+            if !isClosed { sentPullRequests = yours }
         case .pairRequest, .pairProof:
             // Pairing is for an unpaired connection; a paired phone has no reason to send it.
             close()

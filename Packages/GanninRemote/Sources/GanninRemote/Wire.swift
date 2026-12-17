@@ -3,7 +3,7 @@ import Foundation
 /// What the Mac and the phone agree on before they say anything else.
 public enum RemoteProtocol {
     /// Bumped when a message changes in a way an older side can't read.
-    public static let version = 6
+    public static let version = 7
     /// The Bonjour service the Mac advertises.
     public static let serviceType = "_gannin._tcp"
     /// The largest frame either side accepts, length prefix excluded.
@@ -413,7 +413,7 @@ public enum RemoteReviewPreviewResult: Codable, Sendable, Equatable {
 /// A pull request whose review is asked of you, as the Mac's last check of GitHub found it, with no
 /// review of it running yet.
 public struct RemoteReviewRequest: Codable, Sendable, Equatable, Identifiable {
-    /// The most the Mac sends: with titles cut to `maxTitle`, they stay well inside one frame.
+    /// The most the Mac sends, and fewer when they don't fit one frame (`RemoteList.fitting`).
     public static let maxRequests = 50
     public static let maxTitle = 200
 
@@ -439,6 +439,51 @@ public struct RemoteReviewRequest: Codable, Sendable, Equatable, Identifiable {
         self.isDraft = isDraft
         self.updatedAt = updatedAt
         self.cannotStart = cannotStart
+    }
+}
+
+/// One of your open pull requests and where it stands, as the Mac's Inbox lists it under Your
+/// pull requests.
+public struct RemoteOwnPullRequest: Codable, Sendable, Equatable, Identifiable {
+    /// The most the Mac sends. With titles and standings cut to `maxText` in characters of up to
+    /// four bytes, they fit one frame; `RemoteList.fitting` drops those that don't.
+    public static let maxPullRequests = 100
+    public static let maxText = 200
+
+    /// How the standing is tinted, as the Inbox tints it.
+    public enum Tone: String, Codable, Sendable {
+        case quiet, warning, critical, good, info
+    }
+
+    /// The head commit's checks, nil when it has none.
+    public enum Checks: String, Codable, Sendable {
+        case passing, failing, running
+    }
+
+    /// The pull request's node ID.
+    public var id: String
+    /// The org or account whose workload it's in.
+    public var org: String
+    /// `owner/repo#123`.
+    public var reference: String
+    public var title: String
+    public var url: String
+    /// Where it stands, in the Inbox's words ("Changes requested", "Waiting on Sam").
+    public var standing: String
+    public var tone: Tone
+    public var checks: Checks?
+    public var updatedAt: Date
+
+    public init(id: String, org: String, reference: String, title: String, url: String, standing: String, tone: Tone, checks: Checks?, updatedAt: Date) {
+        self.id = id
+        self.org = org
+        self.reference = reference
+        self.title = title
+        self.url = url
+        self.standing = standing
+        self.tone = tone
+        self.checks = checks
+        self.updatedAt = updatedAt
     }
 }
 
@@ -592,6 +637,9 @@ public enum ServerMessage: Codable, Sendable, Equatable {
     /// again whenever it changes. At most `RemoteReviewRequest.maxRequests`.
     case reviewRequests(requests: [RemoteReviewRequest])
     case reviewStarted(id: String, result: RemoteStartReviewResult)
+    /// Your open pull requests, as the Mac's Inbox lists them, in full: sent after the snapshot
+    /// and again whenever they change. At most `RemoteOwnPullRequest.maxPullRequests`.
+    case ownPullRequests(pullRequests: [RemoteOwnPullRequest])
     case heartbeat
     /// The Mac's nonce, once the pairing secret has been spent on this connection.
     case pairChallenge(nonce: Data)
