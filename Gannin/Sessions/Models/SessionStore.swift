@@ -450,7 +450,9 @@ final class SessionStore {
             if changed { save() }
         }
     }
-    private(set) var states: [UUID: SessionState] = [:]
+    /// Each session's state, observed per session: a tab or composer showing
+    /// one doesn't re-run when another's changes.
+    @ObservationIgnored private let states = PerSession<SessionState>()
     /// A permission prompt's approval, sent but not yet confirmed: the
     /// tool's id just approved, so its card hides at once rather than
     /// waiting on the hook, and comes back if the state never leaves
