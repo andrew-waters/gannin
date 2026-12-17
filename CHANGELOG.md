@@ -27,6 +27,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh
 - The Overview's attention list (Act now, Today, Keep an eye on) finds the workflows that are red on their default branch without working out every Actions insight each time the page redraws, which shortens the pause when its rows change.
 - The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
+- A comment you add to a PR review on a line that a later push removes from the diff no longer blocks posting. It's shown at the top of its file as one that won't be posted, with the button to remove it, and is left out of what Post Review sends
 
 ## [0.0.7] - 2026-12-02
 
