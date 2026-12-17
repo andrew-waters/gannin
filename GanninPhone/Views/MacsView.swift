@@ -6,24 +6,46 @@ enum PhoneRoute: Hashable {
     case session(String)
 }
 
+/// Which Mac and session are open, and the connection to that Mac. Held by the app, above the
+/// lock and both layouts: the lock replaces `MacsView` while it's up, so unlocking comes back to
+/// the same place, and folding or turning the phone keeps it. The Mac is also kept across
+/// launches; the session isn't, as it may have ended on the Mac since.
+@MainActor
+@Observable
+final class OpenPlace {
+    static let macKey = "phone.openMac"
+
+    var macID: String? {
+        didSet { UserDefaults.standard.set(macID ?? "", forKey: Self.macKey) }
+    }
+    var sessionID: String?
+    /// The connection to the open Mac, while `MacsView` is showing. Screens read it from here, not
+    /// from a value captured when they were pushed: one pushed before the connection was made
+    /// would otherwise stay empty.
+    var client: RemoteClient?
+
+    init() {
+        let saved = UserDefaults.standard.string(forKey: Self.macKey) ?? ""
+        macID = saved.isEmpty ? nil : saved
+    }
+}
+
 /// The Macs this phone can control, their sessions and the session open.
 ///
 /// On a wide screen (an unfolded or landscape phone) the three sit side by side; on a narrow one
 /// each is pushed over the last. Which Mac and session are open, and the connection to the Mac,
-/// are kept here rather than in either layout, so folding or turning the phone keeps the place.
+/// are kept in `OpenPlace` rather than in either layout, so folding or turning the phone, or
+/// locking it, keeps the place.
 struct MacsView: View {
     @Environment(PairedMacs.self) private var macs
     @Environment(MacBrowser.self) private var browser
+    @Environment(OpenPlace.self) private var place
     @Environment(\.phoneServices) private var services
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var adding = false
     @State private var addressing: PairedMac?
-    @State private var macID: String?
-    @State private var sessionID: String?
-    @State private var client: RemoteClient?
-    /// The Mac open when the app was last left, reopened at launch; empty for the list of Macs.
-    /// Not the session: it may have ended on the Mac since.
-    @AppStorage("phone.openMac") private var lastMacID = ""
+
+    private var client: RemoteClient? { place.client }
 
     var body: some View {
         Group {
@@ -37,41 +59,43 @@ struct MacsView: View {
         .sheet(item: $addressing) { mac in MacAddressView(mac: mac) }
         .onAppear {
             browser.start()
-            if macID == nil, macs.mac(id: lastMacID) != nil { macID = lastMacID }
+            if let id = place.macID, macs.mac(id: id) == nil { place.macID = nil }
+            // Back from the lock or a launch: the Mac and session open before, reconnected.
+            if place.client == nil { connect(to: place.macID, keepingSession: true) }
         }
-        .onChange(of: macID) { _, id in
-            lastMacID = id ?? ""
-            connect(to: id)
+        .onChange(of: place.macID) { _, id in
+            connect(to: id, keepingSession: false)
         }
         .onChange(of: macs.macs) { _, list in
             // A Mac removed while open closes with it.
-            if let macID, !list.contains(where: { $0.id == macID }) { self.macID = nil }
+            if let macID = place.macID, !list.contains(where: { $0.id == macID }) { place.macID = nil }
         }
         .onDisappear {
-            client?.stop()
-            client = nil
+            place.client?.stop()
+            place.client = nil
         }
     }
 
     // MARK: Layouts
 
     private var columns: some View {
-        NavigationSplitView {
-            List(selection: $macID) {
+        @Bindable var place = place
+        return NavigationSplitView {
+            List(selection: $place.macID) {
                 macRows { mac in MacRow(mac: mac, reach: reach(mac)).tag(mac.id) }
             }
             .modifier(MacListChrome(adding: $adding))
         } content: {
             if let client {
-                SessionList(client: client, selection: $sessionID) { sessionID = $0 }
+                SessionList(client: client, selection: $place.sessionID) { place.sessionID = $0 }
                     .navigationTitle(client.mac.name)
             } else {
                 ContentUnavailableView("Choose a Mac", systemImage: "desktopcomputer")
             }
         } detail: {
             NavigationStack {
-                if let client, let sessionID {
-                    SessionView(client: client, sessionID: sessionID) { self.sessionID = nil }
+                if let client, let sessionID = place.sessionID {
+                    SessionView(client: client, sessionID: sessionID) { place.sessionID = nil }
                         // A new session starts on its own screen, not on whatever the last one had pushed.
                         .id(sessionID)
                 } else {
@@ -90,16 +114,7 @@ struct MacsView: View {
             }
             .modifier(MacListChrome(adding: $adding))
             .navigationDestination(for: PhoneRoute.self) { route in
-                switch route {
-                case .mac:
-                    if let client {
-                        // Opening a session pushes it, as the path follows `sessionID`.
-                        SessionList(client: client, selection: nil) { sessionID = $0 }
-                            .navigationTitle(client.mac.name)
-                    }
-                case .session(let id):
-                    if let client { SessionView(client: client, sessionID: id) { sessionID = nil } }
-                }
+                RouteScreen(place: place, route: route)
             }
         }
     }
@@ -107,8 +122,8 @@ struct MacsView: View {
     /// The one-column layout's screens, read from and written to the open Mac and session.
     private var path: Binding<[PhoneRoute]> {
         Binding {
-            guard let macID else { return [] }
-            return [.mac(macID)] + (sessionID.map { [.session($0)] } ?? [])
+            guard let macID = place.macID else { return [] }
+            return [.mac(macID)] + (place.sessionID.map { [.session($0)] } ?? [])
         } set: { routes in
             var mac: String?
             var session: String?
@@ -118,8 +133,8 @@ struct MacsView: View {
                 case .session(let id): session = id
                 }
             }
-            macID = mac
-            sessionID = mac == nil ? nil : session
+            place.macID = mac
+            place.sessionID = mac == nil ? nil : session
         }
     }
 
@@ -153,17 +168,18 @@ struct MacsView: View {
     // MARK: Connection
 
     /// One connection, to the Mac open now: a new one when another is chosen, none when none is.
-    private func connect(to id: String?) {
-        sessionID = nil
-        client?.stop()
-        client = nil
+    /// `keepingSession` keeps the session open, when reconnecting to the same Mac.
+    private func connect(to id: String?, keepingSession: Bool) {
+        if !keepingSession { place.sessionID = nil }
+        place.client?.stop()
+        place.client = nil
         guard let id, let mac = macs.mac(id: id) else { return }
         // On the same network Bonjour finds it; elsewhere, its address. Read each time, so an
         // address set or changed while connecting is used on the next try.
         let made = RemoteClient(mac: mac, security: services.security, endpoint: { [browser, macs] in
             browser.endpoint(for: mac.name) ?? macs.mac(id: mac.id)?.addressEndpoint
         })
-        client = made
+        place.client = made
         made.start()
     }
 
@@ -172,6 +188,28 @@ struct MacsView: View {
         if browser.endpoint(for: mac.name) != nil { return "On this network" }
         if let address = mac.addressLabel { return "By address, \(address)" }
         return "Not on this network"
+    }
+}
+
+/// A screen pushed in the one-column layout. It reads the connection from `place` in its own body,
+/// so one pushed before the connection was made fills in once it is.
+private struct RouteScreen: View {
+    let place: OpenPlace
+    let route: PhoneRoute
+
+    var body: some View {
+        if let client = place.client {
+            switch route {
+            case .mac:
+                // Opening a session pushes it, as the path follows `sessionID`.
+                SessionList(client: client, selection: nil) { place.sessionID = $0 }
+                    .navigationTitle(client.mac.name)
+            case .session(let id):
+                SessionView(client: client, sessionID: id) { place.sessionID = nil }
+            }
+        } else {
+            ProgressView("Connecting…")
+        }
     }
 }
 

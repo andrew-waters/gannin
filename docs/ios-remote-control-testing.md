@@ -302,6 +302,9 @@ Pull requests and reviews:
   kind and phone name; this isn't implemented yet: decide and add).
 - [ ] Face ID: asked at launch; not asked again within a minute of leaving; asked after a minute away;
   on a phone with no passcode the app stays locked with the message; cancelling Face ID leaves it locked.
+- [ ] With a session open, leave the app for over a minute and come back: after unlocking it shows that
+  session (briefly "Connecting…"), not a black screen, and Back goes to the Mac's sessions. Same with a
+  Mac's sessions open, in both layouts. After quitting the app, it opens on the Mac's sessions, not the session.
 - [ ] Task-switcher snapshot: the session list is visible in the app switcher thumbnail. Decide whether to blur it.
 - [ ] `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` for the phone's key (part of the TLS work).
 - [ ] Anything that can change `remote.enabled`, the name or the phones list without the user is a
