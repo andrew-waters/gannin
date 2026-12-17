@@ -98,12 +98,13 @@ extension SessionStore {
     /// `existingCommentsError` says so, as Post Review shows it.
     func fetchForPosting(_ id: UUID) async throws -> ReviewPostFetch {
         guard let reference = sessions[id]?.reviewOf, let api = api() else { throw ReviewPostError.unavailable }
+        let ids = currentReview(of: id)?.resolved ?? []
+        // Read alongside the PR, not after it, so the wait is the PR's alone.
+        async let threadsRead: [ReviewThread] = ids.isEmpty ? [] : ((try? api.resolvableThreads(ids, pullRequest: reference.id)) ?? [])
         let pull = try await RequestLimiter.interactive {
             try await api.reviewedPullRequest(repo: reference.repo, number: reference.number, lenientComments: true)
         }
-        let ids = currentReview(of: id)?.resolved ?? []
-        let threads = ids.isEmpty ? [] : ((try? await api.resolvableThreads(ids, pullRequest: reference.id)) ?? [])
-        let fetch = ReviewPostFetch(pull: pull, threads: threads)
+        let fetch = ReviewPostFetch(pull: pull, threads: await threadsRead)
         reviewPostFetches[id] = fetch
         return fetch
     }

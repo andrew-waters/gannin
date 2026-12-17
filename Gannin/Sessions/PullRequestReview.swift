@@ -591,9 +591,10 @@ extension GitHubAPI {
     /// With `lenientComments`, failing to fetch the PR's existing review
     /// comments doesn't fail the fetch: `existingCommentsError` says so instead.
     func reviewedPullRequest(repo: String, number: Int, lenientComments: Bool = false) async throws -> ReviewedPullRequest {
-        struct Pull: Decodable {
-            struct User: Decodable { let login: String }
-            struct Ref: Decodable { let sha: String }
+        // Nonisolated so decoding can run in the `async let` below, off the main actor.
+        nonisolated struct Pull: Decodable {
+            nonisolated struct User: Decodable { let login: String }
+            nonisolated struct Ref: Decodable { let sha: String }
             let title: String
             let body: String?
             let user: User?
@@ -610,13 +611,30 @@ extension GitHubAPI {
             let deletions: Int
             let patch: String?
         }
-        let pull: Pull = try await rest("repos/\(repo)/pulls/\(number)")
-        var batches: [File] = []
-        for page in 1...30 {
-            let batch: [File] = try await rest("repos/\(repo)/pulls/\(number)/files", query: ["per_page": "100", "page": "\(page)"])
-            batches += batch
-            if batch.count < 100 { break }
+        func fileBatches() async throws -> [File] {
+            var batches: [File] = []
+            for page in 1...30 {
+                let batch: [File] = try await rest("repos/\(repo)/pulls/\(number)/files", query: ["per_page": "100", "page": "\(page)"])
+                batches += batch
+                if batch.count < 100 { break }
+            }
+            return batches
         }
+        func discussion() async -> Result<([ReviewedPullRequest.ExistingComment], [PostedReview]), any Error> {
+            async let commentsRead = existingComments(repo: repo, number: number)
+            async let reviewsRead = reviews(repo: repo, number: number)
+            do {
+                return .success((try await commentsRead, try await reviewsRead))
+            } catch {
+                return .failure(error)
+            }
+        }
+        // Read at once rather than in turn: each is at least one round trip to GitHub, and
+        // opening a review and Post Review (on the Mac and the phone) wait for all of them.
+        async let pullRead: Pull = rest("repos/\(repo)/pulls/\(number)")
+        async let filesRead = fileBatches()
+        async let saidRead = discussion()
+        let batches = try await filesRead
         // Each file's own patch is enough for almost every PR, so the whole
         // diff is only fetched when something needs it: a binary file or
         // one with too many changes, which GitHub leaves `patch` out for
@@ -627,13 +645,14 @@ extension GitHubAPI {
             let diff = file.patch ?? sections[file.filename] ?? ""
             return ReviewedPullRequest.File(path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions, lines: GitDiff.lines(of: diff).0)
         }
+        let pull = try await pullRead
         var existing: [ReviewedPullRequest.ExistingComment] = []
         var earlier: [PostedReview] = []
         var existingError: String?
-        do {
-            existing = try await existingComments(repo: repo, number: number)
-            earlier = try await reviews(repo: repo, number: number)
-        } catch {
+        switch await saidRead {
+        case .success(let read):
+            (existing, earlier) = read
+        case .failure(let error):
             if !lenientComments { throw error }
             existingError = error.localizedDescription
         }
