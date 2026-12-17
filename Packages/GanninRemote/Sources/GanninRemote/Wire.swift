@@ -487,9 +487,67 @@ public struct RemoteOwnPullRequest: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// The Mac's answer to starting a review.
-public enum RemoteStartReviewResult: Codable, Sendable, Equatable {
-    /// The review's session: the one just started, or the one the pull request already had.
+/// An open issue assigned to you, as the Mac's Inbox lists it under Your issues, with what the
+/// phone may start on it.
+public struct RemoteOwnIssue: Codable, Sendable, Equatable, Identifiable {
+    /// The most the Mac sends. With titles, statuses and reasons cut to `maxText` in characters of
+    /// up to four bytes, they fit one frame (100 wouldn't); `RemoteList.fitting` drops those that don't.
+    public static let maxIssues = 50
+    public static let maxText = 200
+
+    /// The issue's node ID, which starting a session on it names.
+    public var id: String
+    /// The org or account whose issues it's in.
+    public var org: String
+    /// `owner/repo#123`.
+    public var reference: String
+    public var title: String
+    public var url: String
+    /// Its board status and how long it's had it, in the Inbox's words ("In progress, 3d").
+    public var status: String
+    public var inProgress: Bool
+    /// When its status last changed, else when it was opened.
+    public var movedAt: Date
+    /// Its Work on This session, when it has one the phone can open.
+    public var workSession: String?
+    /// Its planning session, when it has one the phone can open.
+    public var planSession: String?
+    /// Why the Mac can't start a session on it (no project covers its repository), nil when it can.
+    public var cannotStart: String?
+    /// The project Work on This would run in, when the Mac asks before committing the session's
+    /// brief and record there; nil when it records without asking. The phone asks in its place.
+    public var asksToRecordIn: String?
+
+    public init(
+        id: String, org: String, reference: String, title: String, url: String, status: String, inProgress: Bool, movedAt: Date,
+        workSession: String? = nil, planSession: String? = nil, cannotStart: String? = nil, asksToRecordIn: String? = nil
+    ) {
+        self.id = id
+        self.org = org
+        self.reference = reference
+        self.title = title
+        self.url = url
+        self.status = status
+        self.inProgress = inProgress
+        self.movedAt = movedAt
+        self.workSession = workSession
+        self.planSession = planSession
+        self.cannotStart = cannotStart
+        self.asksToRecordIn = asksToRecordIn
+    }
+}
+
+/// What the phone starts on an issue, as the Mac's buttons of the same names do.
+public enum RemoteIssueStart: String, Codable, Sendable, Equatable {
+    /// Work on This: Claude Code works on the issue.
+    case work
+    /// Plan This: a planning session about the issue.
+    case plan
+}
+
+/// The Mac's answer to starting a review, or a session on an issue.
+public enum RemoteStartResult: Codable, Sendable, Equatable {
+    /// The session: the one just started, or the one the pull request or issue already had.
     case started(session: String)
     case refused(reason: RemoteRefusal)
     case failed(message: String)
@@ -589,8 +647,12 @@ public enum RemoteRefusal: String, Codable, Sendable, Equatable, CaseIterable {
     case finishing
     /// The pull request no longer asks for your review, or the request was dismissed on the Mac.
     case notRequested
-    /// No project on the Mac covers the pull request's repository, so its review has nowhere to run.
+    /// No project on the Mac covers the pull request's or issue's repository, so its session has
+    /// nowhere to run.
     case noProject
+    /// The issue isn't one of yours the Mac lists: it was closed or unassigned, or its org's
+    /// issues aren't loaded on the Mac.
+    case notYourIssue
     /// The review's Claude is working, or waiting on a prompt of its own, so it can't be asked to
     /// review again now.
     case reviewBusy
@@ -617,6 +679,11 @@ public enum ClientMessage: Codable, Sendable, Equatable {
     /// Starts Claude's review of one of `ServerMessage.reviewRequests` (the pull request's ID), as
     /// Review with Claude does on the Mac; answered by `ServerMessage.reviewStarted` with the same `id`.
     case startReview(id: String, pullRequest: String)
+    /// Starts Work on This or Plan This on one of `ServerMessage.ownIssues` (the issue's ID);
+    /// answered by `ServerMessage.issueStarted` with the same `id`. `record` is the person's
+    /// answer to recording the session in its project, asked when `RemoteOwnIssue.asksToRecordIn`
+    /// is set; a plan isn't recorded.
+    case startIssue(id: String, issue: String, start: RemoteIssueStart, record: Bool)
     /// First message of pairing, the only one an unpaired phone may send. `nonce` is `PairingNonce.byteCount` random bytes.
     case pairRequest(name: String, nonce: Data)
     /// The phone's `PairingProof` (role phone), answering `ServerMessage.pairChallenge`.
@@ -636,10 +703,14 @@ public enum ServerMessage: Codable, Sendable, Equatable {
     /// Every review asked of you that has no review running, in full: sent after the snapshot and
     /// again whenever it changes. At most `RemoteReviewRequest.maxRequests`.
     case reviewRequests(requests: [RemoteReviewRequest])
-    case reviewStarted(id: String, result: RemoteStartReviewResult)
+    case reviewStarted(id: String, result: RemoteStartResult)
     /// Your open pull requests, as the Mac's Inbox lists them, in full: sent after the snapshot
     /// and again whenever they change. At most `RemoteOwnPullRequest.maxPullRequests`.
     case ownPullRequests(pullRequests: [RemoteOwnPullRequest])
+    /// The open issues assigned to you, as the Mac's Inbox lists them, in full: sent after the
+    /// snapshot and again whenever they change. At most `RemoteOwnIssue.maxIssues`.
+    case ownIssues(issues: [RemoteOwnIssue])
+    case issueStarted(id: String, result: RemoteStartResult)
     case heartbeat
     /// The Mac's nonce, once the pairing secret has been spent on this connection.
     case pairChallenge(nonce: Data)

@@ -242,6 +242,21 @@ Your pull requests:
 - [ ] Signed out on the Mac, or no window opened since launch: the list is empty and says where it comes
   from, not "Loading" for ever.
 
+Your issues:
+- [ ] The issue button opens Your issues, listing the same issues in the same order and with the same
+  status text as the Inbox's Your issues; moving one to In progress on the board moves it up.
+- [ ] Work on This on an issue with no session, in a project that asks before recording: the phone asks
+  "Record this session in …?". Commit to Harness commits brief.md and session.json before Claude starts;
+  Don't Record commits nothing. Either way the session opens on the phone and gets a tab on the Mac
+  without the Mac switching tabs.
+- [ ] With "Don't ask again" ticked for that project on the Mac, Work on This doesn't ask and records.
+- [ ] With sandboxing on, Work on This starts in a sandbox unless the Mac would put it on the Mac.
+- [ ] Plan This starts a planning session whose Claude reads the issue first; the issue's row then shows
+  Open Plan. Open Session and Open Plan after relaunching Gannin start Claude in that session.
+- [ ] Tapping Plan This doesn't also start Work on This, and the reverse (two buttons share a row).
+- [ ] An issue in a repository no project covers says why and has no buttons. Unassigning an issue on
+  GitHub, then tapping Work on This before the list updates, is refused, and nothing starts.
+
 Finishing:
 - [ ] A work session whose PRs are all merged or closed has Finish and Clean Up; confirming stops claude
   and its helpers, removes the worktrees, closes the screen and drops the session from the list. Its

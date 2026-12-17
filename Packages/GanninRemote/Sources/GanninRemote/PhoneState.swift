@@ -11,6 +11,8 @@ public struct RemoteSessionsState: Sendable, Equatable {
     public private(set) var reviewRequests: [RemoteReviewRequest] = []
     /// Your open pull requests, as the Mac's Inbox lists them; nil until the Mac has sent them.
     public private(set) var ownPullRequests: [RemoteOwnPullRequest]?
+    /// The open issues assigned to you, as the Mac's Inbox lists them; nil until the Mac has sent them.
+    public private(set) var ownIssues: [RemoteOwnIssue]?
 
     public init() {}
 
@@ -33,7 +35,9 @@ public struct RemoteSessionsState: Sendable, Equatable {
             reviewRequests = requests
         case .ownPullRequests(let pullRequests):
             ownPullRequests = pullRequests
-        case .result, .reviewPreview, .fullMessage, .reviewStarted, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
+        case .ownIssues(let issues):
+            ownIssues = issues
+        case .result, .reviewPreview, .fullMessage, .reviewStarted, .issueStarted, .heartbeat, .pairChallenge, .pairAccepted, .pairRejected:
             break
         }
     }
@@ -146,7 +150,8 @@ extension RemoteRefusal {
         case .cannotFinish: "That session can't be finished that way now: it was finished on the Mac, a pull request reopened, or it's been active again. It's been refreshed."
         case .finishing: "This session is already being finished."
         case .notRequested: "Your review isn't asked for on that pull request any more, or the request was dismissed on the Mac."
-        case .noProject: "No project on the Mac covers that repository, so its review has nowhere to run. Set one up in the org's Settings on the Mac."
+        case .noProject: "No project on the Mac covers that repository, so the session has nowhere to run. Set one up in the org's Settings on the Mac."
+        case .notYourIssue: "That issue isn't open and assigned to you any more, or the Mac no longer has its org's issues."
         case .reviewBusy: "Claude is busy with this review, or waiting on a prompt. Try again once it's your turn."
         }
     }

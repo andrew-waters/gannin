@@ -1,6 +1,6 @@
 ---
 title: Control sessions from your iPhone
-description: Answer Claude's questions and permission prompts, see each session's pull requests, start and post PR reviews, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
+description: Answer Claude's questions and permission prompts, see each session's pull requests, start and post PR reviews, start work or a plan on your issues, send a prompt, stop a session or switch its mode from your iPhone, over your local network.
 sidebar:
   order: 1
 ---
@@ -16,13 +16,14 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
 - Lists the pull requests your review is asked on under Reviews, and starts Claude's review of one. See [Start a review asked of you](#start-a-review-asked-of-you).
 - Lists your open pull requests and where each stands, as the Inbox's Your pull requests does on the Mac. See [Your pull requests](#your-pull-requests).
+- Lists the open issues assigned to you, as the Inbox's Your issues does on the Mac, and starts Work on This or Plan This on one. See [Your issues](#your-issues).
 - Shows a PR review's result (what Claude would do, merge risk, effort and how many findings) and whether it is on GitHub yet, and posts it. See [Post a review](#post-a-review).
 - Asks a PR review's Claude to review the pull request again, as Review Again does on the Mac. See [Review again](#review-again).
 - Sends a message to a session, interrupts it, and switches it between Attended and Unattended.
 - Finishes a session when the Mac would offer to. See [Finish a session](#finish-a-session).
 - On a wide screen, such as a foldable iPhone opened out or a large iPhone turned sideways, shows your Macs, a Mac's sessions and the open session side by side. Folding, unfolding or turning the phone keeps the Mac and session you have open.
 
-It does not approve plans, start sessions other than reviews asked of you, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
+It does not approve plans, start sessions other than reviews asked of you and work or plans on your issues, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
 
 ## Start a review asked of you
 
@@ -37,6 +38,19 @@ A pull request no project covers says so in place of Review: set its project up 
 The pull request button at the top of a Mac's sessions opens Your pull requests: the list the Inbox shows under Your pull requests on that Mac, in the same order. Those with changes asked for come first, then those with failing checks, then the rest, least recently updated first. Each shows where it stands in the Inbox's words (such as Changes requested, Approved, Stale or Waiting on a reviewer), how its checks are doing and when it was last updated. Tap one to open it on GitHub.
 
 It leaves out what the Inbox does: pull requests you've hidden, repositories and people the org's settings exclude, and drafts while Exclude drafts is on. It covers each org or account a window on your Mac has shown since Gannin opened, grouped by org when there's more than one, and is as up to date as the Mac's workload. A pull request's checks are as fresh as the Mac has them: the Inbox reads them again while it's open on the Mac.
+
+## Your issues
+
+The issue button beside it opens Your issues: the open issues assigned to you, as the Inbox lists them under Your issues on that Mac, in the same order. Those in progress on the org's board come first, then the rest, longest in their status first. Each shows its status, how long it has had it and when it last moved. Touch and hold one to open it on GitHub.
+
+Each issue has two buttons:
+
+- **Work on This** starts a Claude Code session on the issue, as Work on This does on the Mac: in the project whose harness covers the issue's repositories, with its brief, the team's default prompts and the workflow its routing picks, and in a sandbox when the Mac would put it in one. Where the Mac would ask whether to record the session in the harness, the phone asks instead: Commit to Harness commits its brief and session.json there before Claude starts. To pick other prompts or skills, or run a sandboxed session on the Mac itself, start it on the Mac.
+- **Plan This** starts a planning session about the issue, as Plan This does on the Mac, in the project covering its repository, with the team's default planning prompts. Claude reads the issue first. To give it documents, links or a prompt of your own, start it on the Mac.
+
+The session opens on the phone once your Mac lists it, and it gets a tab on the Mac, which isn't brought to the front. An issue that already has a session shows Open Session or Open Plan instead, which opens it and starts Claude in it if it isn't running. An issue no project covers says so in place of the buttons: set its project up in the org's Settings on the Mac.
+
+It covers each org or account whose issues a window on your Mac has loaded since Gannin opened, such as by showing its Inbox, grouped by org when there's more than one, and is as up to date as the Mac's copy of them.
 
 ## Post a review
 
@@ -104,6 +118,7 @@ A paired phone can approve commands that run as you, so treat it like your logge
 - A prompt you answer on the Mac first is refused on the phone with a message, so a late tap never lands on a different prompt.
 - Switching to Unattended is refused when Claude Code's auto mode isn't available for the session, as on the Mac.
 - Your pull requests lists up to 100.
+- Your issues lists up to 50.
 - The phone shows up to 60 sessions, with those needing you first, within a 256 KB update budget. Large prompts can reduce that number; a session whose question or options cannot fit is available on the Mac.
 
 ## Troubleshooting

@@ -36,6 +36,8 @@ private func roundTrip<M: Codable & Equatable>(_ message: M) throws -> M {
         .fullMessage(id: "10", session: "A"),
         .startReview(id: "12", pullRequest: "PR_1"),
         .intent(id: "13", session: "A", promptID: nil, intent: .reviewAgain),
+        .startIssue(id: "14", issue: "I_1", start: .work, record: true),
+        .startIssue(id: "15", issue: "I_1", start: .plan, record: false),
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
 }
@@ -95,6 +97,15 @@ private let preview = RemoteReviewPreview(
             RemoteOwnPullRequest(id: "PR_5", org: "sam", reference: "sam/dotfiles#2", title: "Tidy", url: "https://github.com/sam/dotfiles/pull/2",
                                  standing: "No review needed", tone: .quiet, checks: nil, updatedAt: Date(timeIntervalSince1970: 1_800_000_000)),
         ]),
+        .ownIssues(issues: [
+            RemoteOwnIssue(id: "I_1", org: "acme", reference: "acme/app#20", title: "Search is slow", url: "https://github.com/acme/app/issues/20",
+                           status: "In progress, 3d", inProgress: true, movedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                           workSession: "C", planSession: "D", asksToRecordIn: "acme/harness"),
+            RemoteOwnIssue(id: "I_2", org: "acme", reference: "acme/other#4", title: "Logo", url: "https://github.com/acme/other/issues/4",
+                           status: "Open", inProgress: false, movedAt: Date(timeIntervalSince1970: 1_800_000_000), cannotStart: "No project covers it."),
+        ]),
+        .issueStarted(id: "12", result: .started(session: "C")),
+        .issueStarted(id: "13", result: .refused(reason: .notYourIssue)),
         .heartbeat,
     ]
     for message in messages { #expect(try roundTrip(message) == message) }
@@ -130,6 +141,37 @@ private let preview = RemoteReviewPreview(
                              standing: long, tone: .info, checks: .running, updatedAt: Date(timeIntervalSince1970: 1_800_000_000))
     }
     #expect(try FrameCodec.encode(ServerMessage.ownPullRequests(pullRequests: pullRequests)).count <= RemoteProtocol.maxFrameBytes)
+}
+
+@Test func theMostIssuesAtTheLongestFitOneFrame() throws {
+    // At four bytes a character, as above. The project name is GitHub's longest owner and
+    // repository (39 and 100 characters).
+    let long = String(repeating: "😀", count: RemoteOwnIssue.maxText)
+    let project = String(repeating: "o", count: 39) + "/" + String(repeating: "r", count: 100)
+    let issues = (0..<RemoteOwnIssue.maxIssues).map { index in
+        RemoteOwnIssue(id: "I_kwDOAbCdEf\(index)", org: "acme-industries", reference: "acme-industries/platform-services#\(10_000 + index)",
+                       title: long, url: "https://github.com/acme-industries/platform-services/issues/\(10_000 + index)",
+                       status: long, inProgress: true, movedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                       workSession: UUID().uuidString, planSession: UUID().uuidString, cannotStart: long, asksToRecordIn: project)
+    }
+    #expect(try FrameCodec.encode(ServerMessage.ownIssues(issues: issues)).count <= RemoteProtocol.maxFrameBytes)
+}
+
+@Test func aListWhoseCharactersTakeManyBytesIsCutToFitOneFrame() throws {
+    // One character, as the caps count, of 25 bytes.
+    let family = String(repeating: "👨‍👩‍👧‍👦", count: RemoteOwnIssue.maxText)
+    let issues = (0..<RemoteOwnIssue.maxIssues).map { index in
+        RemoteOwnIssue(id: "I_\(index)", org: "acme", reference: "acme/app#\(index)", title: family, url: "https://github.com/acme/app/issues/\(index)",
+                       status: family, inProgress: false, movedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    }
+    #expect(family.count == RemoteOwnIssue.maxText)
+    #expect(throws: FrameError.self) { try FrameCodec.encode(ServerMessage.ownIssues(issues: issues)) }
+    let fitted = RemoteList.fitting(issues) { .ownIssues(issues: $0) }
+    #expect(!fitted.isEmpty)
+    #expect(fitted.count < issues.count)
+    #expect(fitted == Array(issues.prefix(fitted.count)))
+    _ = try FrameCodec.encode(ServerMessage.ownIssues(issues: fitted))
+    #expect(RemoteList.fitting(Array(issues.prefix(2))) { .ownIssues(issues: $0) }.count == 2)
 }
 
 @Test func aReplyTooLongForAFrameIsCutToFit() throws {
