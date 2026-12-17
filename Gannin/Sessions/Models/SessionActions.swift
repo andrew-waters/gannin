@@ -267,7 +267,9 @@ extension SessionStore {
                         self.lastFullPullRequestLook[id] = (fingerprints, .now)
                     }
                 }
-                let pending = self.pullRequestInfo.values.joined().contains { $0.state == "OPEN" && !$0.pending.isEmpty }
+                let pending = self.sessions.keys.contains { id in
+                    (self.pullRequestInfo[id] ?? []).contains { $0.state == "OPEN" && !$0.pending.isEmpty }
+                }
                 try? await Task.sleep(for: .seconds(SyncSettings.interval(pending ? .sessionChecks : .sessionPullRequests)))
             }
         }
