@@ -26,6 +26,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Gannin Remote lists the pull requests your review is asked on under Reviews, as the Mac's menu bar does, and Review starts Claude's review of one on the Mac, as Review with Claude does there. The review opens on the phone once it's running, and one finished before is resumed
 - Gannin Remote has Review Again in a PR review's Review section, which asks Claude to fetch the pull request and review it afresh, as the Mac's Review Again does. On the Mac, Review Again now also works when Claude isn't running in the review, resuming it, and is unavailable while a prompt of Claude's waits, where it would have been typed into the prompt
 - Gannin Remote has Your pull requests, from a button above a Mac's sessions: your open pull requests as that Mac's Inbox lists them, with where each stands and its checks, grouped by org, each opening on GitHub
+- Gannin Remote has Your issues, beside Your pull requests: the open issues assigned to you as that Mac's Inbox lists them, each with Work on This and Plan This, which start the session on the Mac as its buttons do and open it on the phone
 
 ### Changed
 - The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.

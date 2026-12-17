@@ -92,6 +92,17 @@ private func make(_ id: String, _ state: RemoteSessionState) -> RemoteSession {
     #expect(state.ownPullRequests == [])
 }
 
+@Test func yourIssuesAreUnknownUntilTheMacSendsThem() {
+    let issue = RemoteOwnIssue(id: "I_1", org: "acme", reference: "acme/app#2", title: "Search is slow", url: "https://github.com/acme/app/issues/2",
+                               status: "Open", inProgress: false, movedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    var state = RemoteSessionsState()
+    #expect(state.ownIssues == nil)
+    state.apply(.ownIssues(issues: [issue]))
+    #expect(state.ownIssues == [issue])
+    state.apply(.ownIssues(issues: []))
+    #expect(state.ownIssues == [])
+}
+
 @Test func aNewSnapshotReplacesEverything() {
     var state = RemoteSessionsState()
     state.apply(.snapshot(sessions: [make("A", .working)]))

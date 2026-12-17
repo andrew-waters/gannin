@@ -2200,7 +2200,12 @@ struct WorkOnThisLauncher: ViewModifier {
     }
 
     private func setup(for reference: IssueReference) -> HarnessConfig? {
-        configs.config(for: reference.org).harness(covering: Self.repos(reference, issues: issues))
+        Self.harness(for: reference, configs: configs, issues: issues)
+    }
+
+    /// The project the issue's session runs in by default: the one covering its repos.
+    static func harness(for reference: IssueReference, configs: OrgConfigStore, issues: IssueStore) -> HarnessConfig? {
+        configs.config(for: reference.org).harness(covering: repos(reference, issues: issues))
     }
 
     private func begin(_ reference: IssueReference) {
@@ -2224,8 +2229,12 @@ struct WorkOnThisLauncher: ViewModifier {
         }
     }
 
-    /// Where the session would run by default (R3, R8).
     private func placement(for reference: IssueReference) -> SandboxPlacement {
+        Self.placement(for: reference, configs: configs, issues: issues)
+    }
+
+    /// Where the session would run by default (R3, R8).
+    static func placement(for reference: IssueReference, configs: OrgConfigStore, issues: IssueStore) -> SandboxPlacement {
         SandboxPlacement.decide(
             enabled: SandboxCredentials.isEnabled, repos: Self.repos(reference, issues: issues),
             reposNeedingMac: configs.config(for: reference.org).reposNeedingMac, org: reference.org,
@@ -2263,25 +2272,12 @@ struct WorkOnThisLauncher: ViewModifier {
     }
 
     private func start(_ reference: IssueReference, recording: Bool, choice: PromptChoice?, setup: HarnessConfig?) {
-        let history = issues.history(for: reference.org)
-        let record = history?.issues[reference.id]
-        let parent = record?.parentID.flatMap { history?.issues[$0] }
-        let detail = details.detail(for: reference.id)
-        guard let setup, let path = SessionStore.harnessPath(org: reference.org, repo: setup.repo) else { return }
-        let index = harness.index(for: reference.org, setup)
-        let repos = Self.repos(reference, issues: issues)
-        // The project the session runs in, which outside a main window
-        // needn't be the one `configs` reads.
-        let goals = configs.scoped(setup.repo).config(for: reference.org).measurables
-        let instructions = sessions.launchInstructions(org: reference.org, setup: setup, use: .work, repos: repos, choice: choice, values: Self.values(reference))
+        guard let setup else { return }
         let decided = placement(for: reference)
         // Picked in the sheet: the Mac over a sandbox, never the other way.
         let chosen: SandboxPlacement = decided.isSandboxed && !sandboxed ? .host(SandboxPlacement.pickedHost) : decided
-        let session = sessions.start(reference, harness: setup, harnessPath: path, instructions: instructions, placement: chosen,
-                                     subject: sessions.codingSubject(reference, record: record),
-                                     workflow: sessions.pickedWorkflow(choice?.workflow, org: reference.org, setup: setup, activity: .work)) { session in
-            SessionBrief.make(session: session, record: record, detail: detail, parent: parent, harness: index, goals: goals)
-        }
+        guard let session = Self.makeSession(for: reference, setup: setup, choice: choice, placement: chosen,
+                                             sessions: sessions, issues: issues, details: details, harness: harness, configs: configs) else { return }
         guard recording else {
             sessions.show(session.id, with: openWindow)
             return
@@ -2291,6 +2287,30 @@ struct WorkOnThisLauncher: ViewModifier {
         Task {
             await sessions.record(session.id, startedBy: login)
             sessions.show(session.id, with: openWindow)
+        }
+    }
+
+    /// The issue's Work on This session, made with its brief, or the one it
+    /// already has: in `setup`, with `choice` (nil takes the team's defaults)
+    /// and run where `placement` says. Not recorded, shown or started. Nil
+    /// when `setup` isn't checked out on this Mac.
+    static func makeSession(for reference: IssueReference, setup: HarnessConfig, choice: PromptChoice?, placement: SandboxPlacement,
+                            sessions: SessionStore, issues: IssueStore, details: DetailStore, harness: HarnessStore, configs: OrgConfigStore) -> CodeSession? {
+        let history = issues.history(for: reference.org)
+        let record = history?.issues[reference.id]
+        let parent = record?.parentID.flatMap { history?.issues[$0] }
+        let detail = details.detail(for: reference.id)
+        guard let path = SessionStore.harnessPath(org: reference.org, repo: setup.repo) else { return nil }
+        let index = harness.index(for: reference.org, setup)
+        let repos = Self.repos(reference, issues: issues)
+        // The project the session runs in, which outside a main window
+        // needn't be the one `configs` reads.
+        let goals = configs.scoped(setup.repo).config(for: reference.org).measurables
+        let instructions = sessions.launchInstructions(org: reference.org, setup: setup, use: .work, repos: repos, choice: choice, values: Self.values(reference))
+        return sessions.start(reference, harness: setup, harnessPath: path, instructions: instructions, placement: placement,
+                              subject: sessions.codingSubject(reference, record: record),
+                              workflow: sessions.pickedWorkflow(choice?.workflow, org: reference.org, setup: setup, activity: .work)) { session in
+            SessionBrief.make(session: session, record: record, detail: detail, parent: parent, harness: index, goals: goals)
         }
     }
 }

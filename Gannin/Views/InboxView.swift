@@ -393,14 +393,13 @@ struct InboxView: View {
             )
         })) }
         if shown.contains(.issues) { sections.append((InboxSection.issues.rawValue, inbox.issues.map { item in
-            let status = item.signals.status ?? (item.record.isOpen ? "Open" : "Closed")
-            return InboxRow(
+            InboxRow(
                 id: "issue-\(item.record.id)", title: item.record.title, reference: Self.number(item.record.repo, item.record.number),
                 people: [], checks: nil,
-                state: item.signals.timeInStatus.map { "\(status), \($0.compactDuration)" } ?? status,
+                state: item.status,
                 stateColor: item.inProgress ? .primary : .secondary,
                 tint: item.inProgress ? ChartPalette.blue : .secondary.opacity(0.4),
-                since: item.record.statusChanges.last?.at ?? item.record.createdAt, sinceLabel: "Last moved",
+                since: item.movedAt, sinceLabel: "Last moved",
                 size: nil, page: .issueReference(IssueReference(org: org, record: item.record)), flags: item.signals.flags
             )
         })) }
@@ -620,6 +619,14 @@ struct Inbox {
         let record: IssueRecord
         let signals: IssueSignals
         let inProgress: Bool
+
+        /// Its board status and how long it's had it ("In progress, 3d").
+        var status: String {
+            let status = signals.status ?? (record.isOpen ? "Open" : "Closed")
+            return signals.timeInStatus.map { "\(status), \($0.compactDuration)" } ?? status
+        }
+
+        var movedAt: Date { record.statusChanges.last?.at ?? record.createdAt }
     }
 
     let reviews: [Review]
@@ -644,8 +651,15 @@ struct Inbox {
             .compactMap { pr in Self.changedSince(pr, login: login).map { Review(pr: pr, askedAt: $0) } }
             .sorted { ($0.askedAt ?? .distantPast) < ($1.askedAt ?? .distantPast) }
         pullRequests = Self.yourPullRequests(open, login: login)
+        issues = Self.yourIssues(history, login: login, workflow: workflow)
+    }
+
+    /// The open issues assigned to you in `history`, as Your issues lists
+    /// them: in progress first, then longest in their status. Gannin Remote
+    /// lists them from here too.
+    static func yourIssues(_ history: IssueHistory?, login: String, workflow: IssueWorkflow) -> [AssignedIssue] {
         let context = FieldContext(board: workflow.projectNumber, workflow: workflow, history: history)
-        issues = (history.map { Array($0.issues.values) } ?? [])
+        return (history.map { Array($0.issues.values) } ?? [])
             .filter { $0.isOpen && $0.assignees.contains(login) }
             .map { record in
                 let signals = context.signals(record)

@@ -21,14 +21,17 @@ final class RemoteConnection {
     private let macName: String
     private let snapshot: @MainActor () -> [RemoteSession]
     private let requests: @MainActor () -> [RemoteReviewRequest]
-    private let startReview: @MainActor (String) async -> RemoteStartReviewResult
+    private let startReview: @MainActor (String) async -> RemoteStartResult
     private let ownPullRequests: @MainActor () -> [RemoteOwnPullRequest]
+    private let ownIssues: @MainActor () -> [RemoteOwnIssue]
+    private let startIssue: @MainActor (String, RemoteIssueStart, Bool) async -> RemoteStartResult
     private var decoder = FrameDecoder()
     private var limiter: IntentRateLimiter
     private var subscribed = false
     private var sent: [RemoteSession] = []
     private var sentRequests: [RemoteReviewRequest] = []
     private var sentPullRequests: [RemoteOwnPullRequest] = []
+    private var sentIssues: [RemoteOwnIssue] = []
     private(set) var isClosed = false
     var onClose: ((RemoteConnection) -> Void)?
 
@@ -42,8 +45,10 @@ final class RemoteConnection {
         limiter: IntentRateLimiter = IntentRateLimiter(),
         snapshot: @escaping @MainActor () -> [RemoteSession],
         requests: @escaping @MainActor () -> [RemoteReviewRequest] = { [] },
-        startReview: @escaping @MainActor (String) async -> RemoteStartReviewResult = { _ in .refused(reason: .notRequested) },
-        ownPullRequests: @escaping @MainActor () -> [RemoteOwnPullRequest] = { [] }
+        startReview: @escaping @MainActor (String) async -> RemoteStartResult = { _ in .refused(reason: .notRequested) },
+        ownPullRequests: @escaping @MainActor () -> [RemoteOwnPullRequest] = { [] },
+        ownIssues: @escaping @MainActor () -> [RemoteOwnIssue] = { [] },
+        startIssue: @escaping @MainActor (String, RemoteIssueStart, Bool) async -> RemoteStartResult = { _, _, _ in .refused(reason: .notYourIssue) }
     ) {
         self.phone = phone
         self.fingerprint = fingerprint
@@ -56,6 +61,8 @@ final class RemoteConnection {
         self.requests = requests
         self.startReview = startReview
         self.ownPullRequests = ownPullRequests
+        self.ownIssues = ownIssues
+        self.startIssue = startIssue
     }
 
     func start() {
@@ -100,6 +107,13 @@ final class RemoteConnection {
         if !isClosed { sentPullRequests = pullRequests }
     }
 
+    /// Sends your issues, whole, if they differ from what this phone was last sent.
+    func push(issues: [RemoteOwnIssue]) {
+        guard subscribed, !isClosed, issues != sentIssues else { return }
+        send(.ownIssues(issues: issues))
+        if !isClosed { sentIssues = issues }
+    }
+
     func heartbeat() {
         guard !isClosed else { return }
         send(.heartbeat)
@@ -135,6 +149,9 @@ final class RemoteConnection {
             let yours = ownPullRequests()
             send(.ownPullRequests(pullRequests: yours))
             if !isClosed { sentPullRequests = yours }
+            let assigned = ownIssues()
+            send(.ownIssues(issues: assigned))
+            if !isClosed { sentIssues = assigned }
         case .pairRequest, .pairProof:
             // Pairing is for an unpaired connection; a paired phone has no reason to send it.
             close()
@@ -177,6 +194,18 @@ final class RemoteConnection {
                 guard self.phones.isPaired(self.fingerprint) else { return self.close() }
                 let result = await startReview(pullRequest)
                 self.send(.reviewStarted(id: id, result: result))
+            }
+        case .startIssue(let id, let issue, let start, let record):
+            // Starts a Claude Code session and may commit to the harness, so it counts against the limit.
+            guard limiter.allow() else {
+                send(.issueStarted(id: id, result: .refused(reason: .rateLimited)))
+                return
+            }
+            Task { [startIssue] in
+                guard !self.isClosed else { return }
+                guard self.phones.isPaired(self.fingerprint) else { return self.close() }
+                let result = await startIssue(issue, start, record)
+                self.send(.issueStarted(id: id, result: result))
             }
         }
     }

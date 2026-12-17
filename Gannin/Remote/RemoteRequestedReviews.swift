@@ -45,7 +45,7 @@ struct RemoteRequestedReviews {
     /// Starts the review of a PR still asking for yours. One it already has is returned as it is,
     /// or resumed if it was finished. Its tab is added on the Mac without being shown, and its
     /// Claude Code started, as nothing on the Mac is opening it.
-    func start(_ pullRequestID: String) async -> RemoteStartReviewResult {
+    func start(_ pullRequestID: String) async -> RemoteStartResult {
         guard let pr = waiting().first(where: { $0.id == pullRequestID })?.reference else { return .refused(reason: .notRequested) }
         if let existing = store.review(of: pr.id) {
             if existing.archivedAt != nil {

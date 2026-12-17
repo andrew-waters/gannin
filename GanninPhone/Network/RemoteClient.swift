@@ -38,7 +38,8 @@ final class RemoteClient {
     @ObservationIgnored private var waiting: [String: CheckedContinuation<RemoteResult, Error>] = [:]
     @ObservationIgnored private var waitingPreviews: [String: CheckedContinuation<RemoteReviewPreviewResult, Error>] = [:]
     @ObservationIgnored private var waitingMessages: [String: CheckedContinuation<(text: String?, cut: Bool), Error>] = [:]
-    @ObservationIgnored private var waitingStarts: [String: CheckedContinuation<RemoteStartReviewResult, Error>] = [:]
+    /// Reviews and sessions on issues being started, by request ID.
+    @ObservationIgnored private var waitingStarts: [String: CheckedContinuation<RemoteStartResult, Error>] = [:]
     @ObservationIgnored private var closeSignal: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
@@ -123,12 +124,23 @@ final class RemoteClient {
 
     /// Asks the Mac to start Claude's review of a pull request your review is asked on. Starting
     /// reads the PR's files from GitHub first, so it's given as long as posting.
-    func startReview(pullRequest: String) async throws -> RemoteStartReviewResult {
+    func startReview(pullRequest: String) async throws -> RemoteStartResult {
+        try await start { id in .startReview(id: id, pullRequest: pullRequest) }
+    }
+
+    /// Asks the Mac to start Work on This or Plan This on one of your issues. `record` answers
+    /// whether to record the session in its project, when the issue says the Mac would ask.
+    /// Recording commits to GitHub first, so it's given as long as posting.
+    func startIssue(_ issue: String, as start: RemoteIssueStart, record: Bool) async throws -> RemoteStartResult {
+        try await self.start { id in .startIssue(id: id, issue: issue, start: start, record: record) }
+    }
+
+    private func start(_ message: (String) -> ClientMessage) async throws -> RemoteStartResult {
         guard phase == .connected else { throw PhoneError.notConnected }
         let id = UUID().uuidString
         return try await withCheckedThrowingContinuation { continuation in
             waitingStarts[id] = continuation
-            send(.startReview(id: id, pullRequest: pullRequest))
+            send(message(id))
             Task { [self] in
                 try? await Task.sleep(for: .seconds(Self.gitHubSeconds))
                 waitingStarts.removeValue(forKey: id)?.resume(throwing: PhoneError.timedOut)
@@ -237,7 +249,7 @@ final class RemoteClient {
                     waitingPreviews.removeValue(forKey: id)?.resume(returning: result)
                 case .fullMessage(let id, let text, let cut):
                     waitingMessages.removeValue(forKey: id)?.resume(returning: (text, cut))
-                case .reviewStarted(let id, let result):
+                case .reviewStarted(let id, let result), .issueStarted(let id, let result):
                     waitingStarts.removeValue(forKey: id)?.resume(returning: result)
                 default:
                     break

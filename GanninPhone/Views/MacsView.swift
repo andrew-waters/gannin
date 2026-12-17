@@ -6,15 +6,19 @@ enum PhoneRoute: Hashable {
     case session(String)
     /// Your pull requests on the open Mac.
     case pullRequests
+    /// Your issues on the open Mac.
+    case issues
 }
 
 /// A list shown in place of a session.
 enum PhoneList: Hashable {
     case pullRequests
+    case issues
 
     var route: PhoneRoute {
         switch self {
         case .pullRequests: .pullRequests
+        case .issues: .issues
         }
     }
 }
@@ -31,11 +35,11 @@ final class OpenPlace {
     var macID: String? {
         didSet { UserDefaults.standard.set(macID ?? "", forKey: Self.macKey) }
     }
-    /// The open session. Opening one closes Your pull requests, which takes the same place.
+    /// The open session. Opening one closes Your pull requests or Your issues, which take the same place.
     var sessionID: String? {
         didSet { if sessionID != nil { list = nil } }
     }
-    /// Your pull requests, when it's open in place of a session.
+    /// Your pull requests or Your issues, when one is open in place of a session.
     var list: PhoneList? {
         didSet { if list != nil { sessionID = nil } }
     }
@@ -121,6 +125,8 @@ struct MacsView: View {
                         .id(sessionID)
                 } else if let client, place.list == .pullRequests {
                     OwnPullRequestsView(client: client)
+                } else if let client, place.list == .issues {
+                    OwnIssuesView(client: client) { place.sessionID = $0 }
                 } else {
                     ContentUnavailableView("Choose a session", systemImage: "terminal")
                 }
@@ -157,6 +163,7 @@ struct MacsView: View {
                 case .mac(let id): mac = id
                 case .session(let id): session = id
                 case .pullRequests: list = .pullRequests
+                case .issues: list = .issues
                 }
             }
             place.macID = mac
@@ -195,8 +202,8 @@ struct MacsView: View {
     // MARK: Connection
 
     /// One connection, to the Mac open now: a new one when another is chosen, none when none is.
-    /// `keepingSession` keeps the session (or Your pull requests) open, when reconnecting to the
-    /// same Mac.
+    /// `keepingSession` keeps the session (or Your pull requests or Your issues) open, when
+    /// reconnecting to the same Mac.
     private func connect(to id: String?, keepingSession: Bool) {
         if !keepingSession {
             place.sessionID = nil
@@ -240,6 +247,9 @@ private struct RouteScreen: View {
                 SessionView(client: client, sessionID: id) { place.sessionID = nil }
             case .pullRequests:
                 OwnPullRequestsView(client: client)
+            case .issues:
+                // A session opened from here replaces the list, as the path follows `sessionID`.
+                OwnIssuesView(client: client) { place.sessionID = $0 }
             }
         } else {
             ProgressView("Connecting…")
@@ -247,14 +257,15 @@ private struct RouteScreen: View {
     }
 }
 
-/// Opens Your pull requests from the session list, in both layouts: through `place`, so the
-/// one-column path and the wide layout's detail column both follow it.
+/// Opens Your pull requests or Your issues from the session list, in both layouts: through
+/// `place`, so the one-column path and the wide layout's detail column both follow it.
 private struct ListButtons: ViewModifier {
     let place: OpenPlace
 
     func body(content: Content) -> some View {
         content.toolbar {
             Button("Your pull requests", systemImage: "arrow.triangle.pull") { place.list = .pullRequests }
+            Button("Your issues", systemImage: "smallcircle.filled.circle") { place.list = .issues }
         }
     }
 }

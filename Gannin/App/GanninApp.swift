@@ -238,6 +238,7 @@ struct GanninApp: App {
             store: sessions,
             reviewRequests: .live(store: sessions, watch: watch, configs: orgConfigs),
             ownPullRequests: RemoteOwnPullRequests(orgs: orgs, hidden: hidden, configs: orgConfigs, details: details, auth: auth),
+            ownIssues: RemoteOwnIssues(orgs: orgs, issues: issues, configs: orgConfigs, sessions: sessions, details: details, harness: harness, auth: auth),
             security: KeychainTransportSecurity()
         )
         _remote = State(initialValue: remote)

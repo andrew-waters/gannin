@@ -40,6 +40,9 @@ final class RemoteHost {
     @ObservationIgnored private let reviewRequests: RemoteRequestedReviews?
     /// Your pull requests as the Inbox lists them; nil sends none.
     @ObservationIgnored private let ownPullRequests: RemoteOwnPullRequests?
+    /// The issues assigned to you as the Inbox lists them, which a phone can start work or a plan
+    /// on; nil sends none.
+    @ObservationIgnored private let ownIssues: RemoteOwnIssues?
     @ObservationIgnored private let security: any RemoteTransportSecurity
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var listener: NWListener?
@@ -53,10 +56,11 @@ final class RemoteHost {
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var defaultsObserver: (any NSObjectProtocol)?
 
-    init(store: SessionStore, reviewRequests: RemoteRequestedReviews? = nil, ownPullRequests: RemoteOwnPullRequests? = nil, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
+    init(store: SessionStore, reviewRequests: RemoteRequestedReviews? = nil, ownPullRequests: RemoteOwnPullRequests? = nil, ownIssues: RemoteOwnIssues? = nil, phones: PairedPhones = PairedPhones(), security: any RemoteTransportSecurity = UnconfiguredTransportSecurity(), defaults: UserDefaults = .standard, confirmPairing: @escaping @MainActor (String) async -> Bool = PairingConfirmation.ask) {
         self.store = store
         self.reviewRequests = reviewRequests
         self.ownPullRequests = ownPullRequests
+        self.ownIssues = ownIssues
         self.confirmPairing = confirmPairing
         self.phones = phones
         self.security = security
@@ -184,7 +188,11 @@ final class RemoteHost {
                 startReview: { [reviewRequests = self.reviewRequests] id in
                     await reviewRequests?.start(id) ?? .refused(reason: .notRequested)
                 },
-                ownPullRequests: { [ownPullRequests = self.ownPullRequests] in ownPullRequests?.pullRequests() ?? [] }
+                ownPullRequests: { [ownPullRequests = self.ownPullRequests] in ownPullRequests?.pullRequests() ?? [] },
+                ownIssues: { [ownIssues = self.ownIssues] in ownIssues?.list() ?? [] },
+                startIssue: { [ownIssues = self.ownIssues] id, start, record in
+                    await ownIssues?.start(id, as: start, record: record) ?? .refused(reason: .notYourIssue)
+                }
             )
             link.onData = { [weak remote] data in remote?.receive(data) }
             link.onClose = { [weak remote] in remote?.linkClosed() }
@@ -247,13 +255,13 @@ final class RemoteHost {
 
     // MARK: Keeping phones up to date
 
-    /// Reads the sessions, the reviews asked of you and your pull requests, noting what that read
-    /// touched, so the next change in any of it schedules another. Connected phones are sent what
-    /// differs.
+    /// Reads the sessions, the reviews asked of you, your pull requests and your issues, noting
+    /// what that read touched, so the next change in any of it schedules another. Connected phones
+    /// are sent what differs.
     private func refresh() {
         guard listener != nil else { return }
-        let (sessions, requests, pullRequests) = withObservationTracking {
-            (RemoteSessionMirror(store: store).sessions(), reviewRequests?.requests() ?? [], ownPullRequests?.pullRequests() ?? [])
+        let (sessions, requests, pullRequests, issues) = withObservationTracking {
+            (RemoteSessionMirror(store: store).sessions(), reviewRequests?.requests() ?? [], ownPullRequests?.pullRequests() ?? [], ownIssues?.list() ?? [])
         } onChange: { [weak self] in
             Task { @MainActor in self?.scheduleRefresh() }
         }
@@ -261,6 +269,7 @@ final class RemoteHost {
             connection.push(sessions)
             connection.push(requests: requests)
             connection.push(pullRequests: pullRequests)
+            connection.push(issues: issues)
         }
         // The terminal screen isn't observable. Keep reading until a pending prompt's
         // choices have drawn, even if the transcript and session state stay unchanged.

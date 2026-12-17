@@ -97,8 +97,10 @@ extension SessionStore {
     /// takes the defaults for planning.
     /// `guidance` is the org's planning prompt (`HarnessAuthoring`), its
     /// placeholders still to fill.
+    /// `reveals` false adds the session without showing it: one started from
+    /// the phone, which shouldn't switch the tab showing on the Mac.
     func startPlanning(org: String, topic: String, documentPath: String?, issue: IssueReference? = nil, harness setup: HarnessConfig, harnessPath: String, guidance: String, choice: PromptChoice? = nil,
-                       documents: [PlanningInfo.Document] = [], links: [PlanningLink] = [], sources: String? = nil, filing: IssueStrategy = IssueStrategy()) -> CodeSession {
+                       documents: [PlanningInfo.Document] = [], links: [PlanningLink] = [], sources: String? = nil, filing: IssueStrategy = IssueStrategy(), reveals: Bool = true) -> CodeSession {
         let slug = Self.slug(topic)
         let branch = "plan-\(slug)"
         var info = PlanningInfo(topic: topic, documentPath: documentPath, slug: slug, issue: issue)
@@ -120,7 +122,7 @@ extension SessionStore {
             + (issue.map { "Planning \($0.reference): \($0.title)\n" } ?? "")
         try? Data(brief.utf8).write(to: directory.appending(path: "brief.md"))
         add(session)
-        reveal(session.id)
+        if reveals { reveal(session.id) }
         return session
     }
 
