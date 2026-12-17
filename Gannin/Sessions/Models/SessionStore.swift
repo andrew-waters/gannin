@@ -508,7 +508,9 @@ final class SessionStore {
     /// (`startStackReviews`).
     @ObservationIgnored var stackReviewRuns: [String: Task<Void, Never>] = [:]
     /// What each session's transcript says, read while its terminal runs.
-    var transcripts: [UUID: SessionTranscript] = [:]
+    /// Observed per session, so one session's turn doesn't re-run the views
+    /// showing another's.
+    @ObservationIgnored let transcripts = PerSession<SessionTranscript>()
     @ObservationIgnored var readers: [UUID: any TranscriptParsing] = [:]
     @ObservationIgnored var transcriptFiles: [UUID: URL] = [:]
     @ObservationIgnored var readingTranscript: Set<UUID> = []
