@@ -231,6 +231,19 @@ Review Again:
   it on the Mac and the prompt is sent once Claude is ready.
 - [ ] A watched review with new commits: Review Again clears "New commits since this review".
 
+Needs you:
+- [ ] With prompts waiting in both a work session and a review, the hand button's badge counts both, and
+  Needs you lists both with their command or question, whichever tab the session list shows. On a
+  narrow phone the badge is visible beside the other two toolbar buttons, not hidden in an overflow menu.
+- [ ] Allow on a permission prompt there runs the command, and the session leaves the list; Deny and
+  answering a question do the same. The badge goes down.
+- [ ] A prompt answered on the Mac first leaves the list; a tap that arrives late is refused with a
+  message, not sent to the next prompt.
+- [ ] Tapping a session's name opens the session; Back returns to the sessions. Try the narrow and wide
+  layouts, and locking and unlocking with Needs you open.
+- [ ] Offline, the list stays with its buttons turned off and says Not connected; it comes back on
+  reconnecting. Nothing waiting: it says so.
+
 Your pull requests:
 - [ ] The pull request button above a Mac's sessions opens Your pull requests, listing the same PRs in the
   same order as the Inbox's Your pull requests for each org a window has shown, with the same standing

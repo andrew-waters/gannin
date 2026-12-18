@@ -8,17 +8,21 @@ enum PhoneRoute: Hashable {
     case pullRequests
     /// Your issues on the open Mac.
     case issues
+    /// The open Mac's sessions waiting on you.
+    case needsYou
 }
 
 /// A list shown in place of a session.
 enum PhoneList: Hashable {
     case pullRequests
     case issues
+    case needsYou
 
     var route: PhoneRoute {
         switch self {
         case .pullRequests: .pullRequests
         case .issues: .issues
+        case .needsYou: .needsYou
         }
     }
 }
@@ -35,11 +39,12 @@ final class OpenPlace {
     var macID: String? {
         didSet { UserDefaults.standard.set(macID ?? "", forKey: Self.macKey) }
     }
-    /// The open session. Opening one closes Your pull requests or Your issues, which take the same place.
+    /// The open session. Opening one closes Your pull requests, Your issues or Needs you, which take
+    /// the same place.
     var sessionID: String? {
         didSet { if sessionID != nil { list = nil } }
     }
-    /// Your pull requests or Your issues, when one is open in place of a session.
+    /// Your pull requests, Your issues or Needs you, when one is open in place of a session.
     var list: PhoneList? {
         didSet { if list != nil { sessionID = nil } }
     }
@@ -127,6 +132,8 @@ struct MacsView: View {
                     OwnPullRequestsView(client: client)
                 } else if let client, place.list == .issues {
                     OwnIssuesView(client: client) { place.sessionID = $0 }
+                } else if let client, place.list == .needsYou {
+                    NeedsYouView(client: client) { place.sessionID = $0 }
                 } else {
                     ContentUnavailableView("Choose a session", systemImage: "terminal")
                 }
@@ -164,6 +171,7 @@ struct MacsView: View {
                 case .session(let id): session = id
                 case .pullRequests: list = .pullRequests
                 case .issues: list = .issues
+                case .needsYou: list = .needsYou
                 }
             }
             place.macID = mac
@@ -202,7 +210,7 @@ struct MacsView: View {
     // MARK: Connection
 
     /// One connection, to the Mac open now: a new one when another is chosen, none when none is.
-    /// `keepingSession` keeps the session (or Your pull requests or Your issues) open, when
+    /// `keepingSession` keeps the session (or Your pull requests, Your issues or Needs you) open, when
     /// reconnecting to the same Mac.
     private func connect(to id: String?, keepingSession: Bool) {
         if !keepingSession {
@@ -250,6 +258,9 @@ private struct RouteScreen: View {
             case .issues:
                 // A session opened from here replaces the list, as the path follows `sessionID`.
                 OwnIssuesView(client: client) { place.sessionID = $0 }
+            case .needsYou:
+                // Opening a session from here replaces the list, as for Your issues.
+                NeedsYouView(client: client) { place.sessionID = $0 }
             }
         } else {
             ProgressView("Connecting…")
@@ -257,13 +268,16 @@ private struct RouteScreen: View {
     }
 }
 
-/// Opens Your pull requests or Your issues from the session list, in both layouts: through
-/// `place`, so the one-column path and the wide layout's detail column both follow it.
+/// Opens Needs you, Your pull requests or Your issues from the session list, in both layouts:
+/// through `place`, so the one-column path and the wide layout's detail column both follow it.
 private struct ListButtons: ViewModifier {
     let place: OpenPlace
 
     func body(content: Content) -> some View {
         content.toolbar {
+            // Badged with the count from every tab, so a prompt under the tab not shown isn't missed.
+            Button("Needs you", systemImage: "hand.raised") { place.list = .needsYou }
+                .badge(place.client?.state.needsYou.count ?? 0)
             Button("Your pull requests", systemImage: "arrow.triangle.pull") { place.list = .pullRequests }
             Button("Your issues", systemImage: "smallcircle.filled.circle") { place.list = .issues }
         }

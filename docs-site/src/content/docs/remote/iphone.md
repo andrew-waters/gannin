@@ -13,6 +13,7 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - Shows the start of Claude's last reply in each session. Tap it to read the whole reply.
 - Shows a permission prompt with the tool and the whole command, so you can read what you are allowing, and the prompt's own choices, such as Yes and Yes, and don't ask again. Deny tells Claude no and waits for what you say next, so the prompt's own No isn't shown again beside it. A command cut short for the phone says so.
 - Answers Claude's questions with their options, or an answer of your own.
+- Lists every prompt and question waiting on you, from every session on the Mac, in one place to answer them. See [Needs you](#needs-you).
 - Shows each session's pull requests as your Mac last read them: open, draft, merged or closed, the review decision, how its checks are doing, and whether it conflicts with its base branch.
 - Lists the pull requests your review is asked on under Reviews, and starts Claude's review of one. See [Start a review asked of you](#start-a-review-asked-of-you).
 - Lists your open pull requests and where each stands, as the Inbox's Your pull requests does on the Mac. See [Your pull requests](#your-pull-requests).
@@ -24,6 +25,10 @@ Gannin Remote is an iPhone app that shows the Claude Code sessions running on yo
 - On a wide screen, such as a foldable iPhone opened out or a large iPhone turned sideways, shows your Macs, a Mac's sessions and the open session side by side. Folding, unfolding or turning the phone keeps the Mac and session you have open.
 
 It does not approve plans, start sessions other than reviews asked of you and work or plans on your issues, show diffs, or let you edit a finding's text or write comments of your own. For those, use Gannin on your Mac.
+
+## Needs you
+
+The hand button at the top of a Mac's sessions opens Needs you: every session on that Mac waiting on you, from both Work and Reviews, each with its permission prompt or question. Its badge counts them. Allow, deny or answer each one there, as on the session's own screen. A session leaves the list once your Mac reports it has moved on. Tap a session's name to open it, for its last reply, its pull requests or its other controls.
 
 ## Start a review asked of you
 

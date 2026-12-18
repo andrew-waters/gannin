@@ -52,7 +52,9 @@ struct SessionView: View {
                 }
             }
 
-            promptSection(session)
+            PromptSection(session: session, busy: busy) { intent, promptID in
+                perform(intent, promptID: promptID)
+            }
 
             if let review = session.review {
                 ReviewSection(client: client, session: session, review: review)
@@ -136,28 +138,6 @@ struct SessionView: View {
         }
     }
 
-    @ViewBuilder
-    private func promptSection(_ session: RemoteSession) -> some View {
-        if let prompt = session.prompt {
-            switch prompt {
-            case .question(let id, let items):
-                QuestionCard(items: items, busy: busy) { answers in
-                    perform(.answer(answers: answers), promptID: id)
-                }
-                .id(id)
-            case .permission(let id, let tool, let command, let truncated, let choices):
-                PermissionCard(tool: tool, command: command, truncated: truncated, choices: choices, busy: busy) { number in
-                    perform(.choose(number: number), promptID: id)
-                } deny: {
-                    perform(.deny, promptID: id)
-                }
-                .id(id)
-            }
-        } else if session.state == .needsYou {
-            Section { ProgressView("Waiting for the prompt…") }
-        }
-    }
-
     private func modeButton(_ title: String, _ mode: RemoteMode, _ session: RemoteSession) -> some View {
         let selected = session.mode == mode
         let allowed = session.prompt == nil && (mode != .unattended || session.canGoUnattended) && isRunning(session)
@@ -182,19 +162,28 @@ struct SessionView: View {
                 busy = false
                 onDone()
             }
-            do {
-                switch try await client.perform(intent, session: sessionID, promptID: promptID) {
-                case .ok:
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onOK()
-                case .refused(let reason):
-                    notice = reason.explanation
-                case .failed(let message):
-                    notice = message
-                }
-            } catch {
-                notice = error.localizedDescription
+            notice = await client.attempt(intent, session: sessionID, promptID: promptID)
+            if notice == nil { onOK() }
+        }
+    }
+}
+
+extension RemoteClient {
+    /// Sends the intent, with a light tap when the Mac did it. Returns why it wasn't done, or nil
+    /// when it was.
+    func attempt(_ intent: RemoteIntent, session: String, promptID: String?) async -> String? {
+        do {
+            switch try await perform(intent, session: session, promptID: promptID) {
+            case .ok:
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                return nil
+            case .refused(let reason):
+                return reason.explanation
+            case .failed(let message):
+                return message
             }
+        } catch {
+            return error.localizedDescription
         }
     }
 }
