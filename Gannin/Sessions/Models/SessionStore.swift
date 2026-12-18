@@ -528,7 +528,10 @@ final class SessionStore {
     /// Observed per session, so a tab or pane showing one session's PRs doesn't
     /// re-run when another's checks change.
     @ObservationIgnored let pullRequestInfo = PerSession<[SessionPullRequest]>()
-    var pullRequestErrors: [UUID: String] = [:]
+    /// Why a session's PRs couldn't be read. A read that works clears it, so
+    /// `PerSession` ignoring an equal write keeps that from re-running the PRs
+    /// pane each time.
+    @ObservationIgnored let pullRequestErrors = PerSession<String>()
     /// The URLs of each session's PRs its branch search found last time,
     /// which needn't be looked up by URL as well.
     @ObservationIgnored var foundBySearch: [UUID: Set<URL>] = [:]
