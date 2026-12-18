@@ -525,7 +525,9 @@ final class SessionStore {
     @ObservationIgnored private var transcriptWaiters: [UUID: [() -> Void]] = [:]
     /// Each session's PRs, watched in the background so failing checks and
     /// new reviews flag it like a question would.
-    var pullRequestInfo: [UUID: [SessionPullRequest]] = [:]
+    /// Observed per session, so a tab or pane showing one session's PRs doesn't
+    /// re-run when another's checks change.
+    @ObservationIgnored let pullRequestInfo = PerSession<[SessionPullRequest]>()
     var pullRequestErrors: [UUID: String] = [:]
     /// The URLs of each session's PRs its branch search found last time,
     /// which needn't be looked up by URL as well.
