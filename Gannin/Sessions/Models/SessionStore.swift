@@ -462,8 +462,9 @@ final class SessionStore {
     /// A permission prompt's approval, sent but not yet confirmed: the
     /// tool's id just approved, so its card hides at once rather than
     /// waiting on the hook, and comes back if the state never leaves
-    /// `needsYou` (`confirmApproval`).
-    var optimisticApprovals: [UUID: String] = [:]
+    /// `needsYou` (`confirmApproval`). Observed per session, so approving in
+    /// one doesn't re-run the views of another that is also at a prompt.
+    @ObservationIgnored let optimisticApprovals = PerSession<String>()
     /// Sessions whose terminal showed a permission prompt on the last look.
     @ObservationIgnored private var promptSeen: Set<UUID> = []
     /// claude's permission mode in each session, as its terminal's footer
