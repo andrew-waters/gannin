@@ -1795,7 +1795,12 @@ struct TerminalHost: View {
         // pass that showed the tab: swapping the terminal's view in there
         // re-lays out the window within the same pass.
         .task {
-            view = sessions.open(session)
+            let shown = view ?? sessions.terminal(session.id)?.container
+            let opened = sessions.open(session)
+            // Setting `view` to the container the first pass already showed
+            // would run the body again for no change. The body falls back to
+            // the store's terminal, so it keeps showing it.
+            if shown !== opened { view = opened }
             sessions.terminal(session.id)?.focus()
         }
         // Resume swaps the terminal inside the same container, so only the
