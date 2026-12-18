@@ -1,6 +1,36 @@
 import GanninRemote
 import SwiftUI
 
+/// What a session is waiting on, to answer: its permission prompt or question, or a spinner while
+/// it needs you and the Mac hasn't read the prompt yet. `answer` gets the intent and the id of the
+/// prompt it answers. Shown on the session's own screen and in Needs you.
+struct PromptSection: View {
+    let session: RemoteSession
+    let busy: Bool
+    let answer: (RemoteIntent, String) -> Void
+
+    var body: some View {
+        if let prompt = session.prompt {
+            switch prompt {
+            case .question(let id, let items):
+                QuestionCard(items: items, busy: busy) { answers in
+                    answer(.answer(answers: answers), id)
+                }
+                .id(id)
+            case .permission(let id, let tool, let command, let truncated, let choices):
+                PermissionCard(tool: tool, command: command, truncated: truncated, choices: choices, busy: busy) { number in
+                    answer(.choose(number: number), id)
+                } deny: {
+                    answer(.deny, id)
+                }
+                .id(id)
+            }
+        } else if session.state == .needsYou {
+            Section { ProgressView("Waiting for the prompt…") }
+        }
+    }
+}
+
 /// A permission prompt: the tool and the whole command Claude wants to run, then the
 /// prompt's own choices. Deny is last and never the default.
 struct PermissionCard: View {
