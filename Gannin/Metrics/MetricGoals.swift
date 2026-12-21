@@ -3,7 +3,7 @@ import SwiftUI
 /// Targets for delivery, for the whole org and per team, set in the org's
 /// Settings and shown on the Dashboard as on track or not. Every target is
 /// optional; a team without its own uses the org's.
-struct MetricGoals: Codable, Hashable {
+nonisolated struct MetricGoals: Codable, Hashable {
     struct Targets: Codable, Hashable {
         /// Median cycle time, in hours.
         var cycleTimeHours: Double?
@@ -65,7 +65,7 @@ struct GoalResult: Identifiable, Hashable {
     var id: String { name }
 }
 
-extension MetricGoals.Targets {
+nonisolated extension MetricGoals.Targets {
     /// "10", or "2.5".
     static func count(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(0...1))) }
 

@@ -4,7 +4,7 @@ import SwiftUI
 /// month, quarter or year (this one so far, or the last whole one), each
 /// with the period before to compare with. Kept in scene storage as a
 /// number: days when positive, a calendar period when negative.
-struct MetricsWindow: Hashable {
+nonisolated struct MetricsWindow: Hashable, Sendable {
     enum Period {
         case month, quarter, year
 

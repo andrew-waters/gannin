@@ -19,11 +19,66 @@ struct ActionsView: View {
     let org: String
     @Binding var selection: DetailSelection?
 
+    /// What the page's numbers are built from. The histories are too large to
+    /// compare, so their stores' revisions stand in for them. The metrics read
+    /// the current time, so the key moves on once an hour.
+    private struct MetricsKey: Equatable, Sendable {
+        var org: String
+        var windowDays: Int
+        var config: OrgConfig
+        var hour: Int
+        var actionsRevision: Int
+        var metricsRevision: Int
+        var pullRequestsRevision: Int
+    }
+
+    private struct Built: Sendable {
+        let key: MetricsKey
+        let metrics: ActionsMetrics
+        let ci: PullRequestCIMetrics
+    }
+
+    /// The last numbers built, kept on show while the next are worked out.
+    @State private var built: Built?
+
+    private var metricsKey: MetricsKey {
+        MetricsKey(
+            org: org, windowDays: windowDays, config: configs.config(for: org), hour: WindowModel.Inputs.hour(),
+            actionsRevision: store.revision, metricsRevision: metricsStore.revision, pullRequestsRevision: orgs.revision(for: org)
+        )
+    }
+
     var body: some View {
         dashboard
             .syncOffNotice(.actions)
             .outsideReposNotice(org: org)
             .task(id: "\(org) \(windowDays)") { await sync(force: false) }
+            .task(id: metricsKey) { await rebuild(metricsKey) }
+    }
+
+    /// Builds the page's metrics off the main actor. The inputs are read here,
+    /// on it, and handed over as values, so the stores aren't touched from the
+    /// background.
+    private func rebuild(_ key: MetricsKey) async {
+        guard let history = store.history(for: org) else {
+            built = nil
+            return
+        }
+        let merged = metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? []
+        let open = orgs.openPullRequests(for: org)
+        let window = MetricsWindow(code: key.windowDays)
+        let config = key.config
+        let result = await Task.detached(priority: .userInitiated) {
+            Built(
+                key: key,
+                metrics: ActionsMetrics(history: history, window: window, config: config),
+                ci: PullRequestCIMetrics(history: history, merged: merged, open: open, window: window, config: config)
+            )
+        }.value
+        // A newer key restarts this task, but a detached build isn't
+        // cancelled with it, so a stale one mustn't replace a newer result.
+        guard !Task.isCancelled else { return }
+        built = result
     }
 
     private func navigate(_ route: DetailSelection) {
@@ -33,15 +88,16 @@ struct ActionsView: View {
     private var dashboard: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if let history = store.history(for: org) {
-                    let window = MetricsWindow(code: windowDays)
-                    let config = configs.config(for: org)
-                    let metrics = ActionsMetrics(history: history, window: window, config: config)
-                    let ci = PullRequestCIMetrics(
-                        history: history, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                        open: orgs.openPullRequests(for: org), window: window, config: config
-                    )
-                    content(metrics, ci: ci)
+                if let built, built.key.org == org {
+                    content(built.metrics, ci: built.ci)
+                } else if store.history(for: org) != nil {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Working out the numbers.").foregroundStyle(.secondary)
+                        }
+                        .sectionContent()
+                    }
                 } else {
                     Section {
                         Group {
