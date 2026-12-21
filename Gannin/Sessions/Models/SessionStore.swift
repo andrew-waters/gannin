@@ -125,6 +125,10 @@ struct CodeSession: Codable, Identifiable, Hashable {
     /// started with (`SessionStore.wantsGate` when they were written). Nil for
     /// a session started before it was kept, or one never started here.
     var gateInstalled: Bool? = nil
+    /// Branches other than `branch` that were checked out when a push reached
+    /// the local review gate, so the PRs of a branch the agent made itself are
+    /// searched for too. Nil until the gate has seen one.
+    var pushedBranches: [String]? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -196,6 +200,39 @@ extension CodeSession {
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
         localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
         gateInstalled = try? container.decodeIfPresent(Bool.self, forKey: .gateInstalled)
+        pushedBranches = try? container.decodeIfPresent([String].self, forKey: .pushedBranches)
+    }
+
+    /// Every branch to search GitHub for this session's PRs on: its own, then
+    /// those the gate saw pushed.
+    var searchedBranches: [String] {
+        [branch] + (pushedBranches ?? []).filter { $0 != branch }
+    }
+
+    /// Branch names never recorded as pushed: a search for `head:main` matches
+    /// any PR whose head is a branch of that name, a fork's included.
+    static let unrecordedBranches: Set<String> = ["main", "master"]
+
+    /// Whether `notePushedBranch` would change the list, so a caller can skip
+    /// a save that changes nothing: a branch that isn't kept yet, or one kept
+    /// but not the newest.
+    func wouldRecord(pushedBranch pushed: String) -> Bool {
+        !pushed.isEmpty && pushed != branch && !Self.unrecordedBranches.contains(pushed) && pushedBranches?.last != pushed
+    }
+
+    /// Keeps `pushed` as the newest branch to be searched for, unless it is
+    /// the session's own, a default branch name or empty. A branch already
+    /// kept moves to the end, so one pushed again isn't the next to drop. Only
+    /// the newest `SessionPRLimits.branches - 1` are kept, so the session's
+    /// own branch and every kept one fit in one search; the oldest drops
+    /// first, as the branch just pushed is the PR that is likely missing.
+    /// Returns whether the list changed.
+    @discardableResult
+    mutating func notePushedBranch(_ pushed: String) -> Bool {
+        guard wouldRecord(pushedBranch: pushed) else { return false }
+        let others = (pushedBranches ?? []).filter { $0 != pushed }
+        pushedBranches = Array((others + [pushed]).suffix(SessionPRLimits.branches - 1))
+        return true
     }
 }
 

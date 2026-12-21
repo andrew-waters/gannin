@@ -286,9 +286,10 @@ extension SessionStore {
         let requests = watched.map { session in
             let searched = foundBySearch[session.id] ?? []
             return SessionPRProbeRequest(
-                id: session.id, org: session.org, branch: session.branch,
+                id: session.id, org: session.org, branches: session.searchedBranches,
                 urls: session.pullRequests.filter { !searched.contains($0) },
-                repos: [session.issue.repo, session.repo]
+                repos: [session.issue.repo, session.repo],
+                tracking: trackedPullRequestCount(session)
             )
         }
         do {
@@ -327,6 +328,12 @@ extension SessionStore {
     /// sees no change.
     nonisolated static let fullLookInterval: TimeInterval = 10 * 60
 
+    /// How many PRs the session has: the larger of those read last and those
+    /// recorded, so the probe and the full read size their searches alike.
+    private func trackedPullRequestCount(_ session: CodeSession) -> Int {
+        max(pullRequestInfo[session.id]?.count ?? 0, session.pullRequests.count)
+    }
+
     private func needsWatching(_ session: CodeSession) -> Bool {
         guard session.archivedAt == nil else { return false }
         return isRunning(session.id) || (pullRequestInfo[session.id] ?? []).contains { $0.state == "OPEN" }
@@ -343,9 +350,13 @@ extension SessionStore {
         // only the others are looked up by URL.
         let searched = foundBySearch[id] ?? []
         let urls = session.pullRequests.filter { !searched.contains($0) }
+        let tracking = trackedPullRequestCount(session)
         do {
             let result = try await chargingTo(.sessionPullRequests) {
-                try await api.sessionPullRequests(org: session.org, branch: session.branch, urls: urls, repos: [session.issue.repo, session.repo])
+                try await api.sessionPullRequests(
+                    org: session.org, branches: session.searchedBranches, urls: urls,
+                    repos: [session.issue.repo, session.repo], tracking: tracking
+                )
             }
             let found = result.pullRequests
             foundBySearch[id] = result.searched

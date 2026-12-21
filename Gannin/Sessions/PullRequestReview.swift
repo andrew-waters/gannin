@@ -1247,7 +1247,7 @@ struct PullRequestReviewView: View {
     private func loadStatus() async {
         guard let api = auth.api else { return }
         let found = try? await chargingTo(.sessionPullRequests) {
-            try await api.sessionPullRequests(org: reference.org, branch: SessionStore.reviewBranch(reference), urls: [reference.url])
+            try await api.sessionPullRequests(org: reference.org, branches: [SessionStore.reviewBranch(reference)], urls: [reference.url])
         }
         if let found { status = found.pullRequests.first { $0.id == reference.id } }
     }
