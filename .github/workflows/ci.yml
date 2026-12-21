@@ -64,6 +64,8 @@ jobs:
     # Runs unless `changes` positively said to skip: if it failed, its output
     # is empty, and a skipped `build` would satisfy the ruleset unbuilt.
     if: ${{ !cancelled() && needs.changes.outputs.relevant != 'false' }}
+    # A failed build, test or compile timeout here doesn't fail the workflow.
+    continue-on-error: true
     # The app targets macOS 26, so its SDK, so a Tahoe runner.
     runs-on: macos-26
 

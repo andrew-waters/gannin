@@ -2298,7 +2298,6 @@ struct WorkOnThisLauncher: ViewModifier {
 /// The org's sessions, for the sidebar: each opens its tab.
 struct SessionSidebarRows: View {
     @Environment(SessionStore.self) private var sessions
-    @Environment(\.openWindow) private var openWindow
     let org: String
     @AppStorage("sidebarSessionsIssues") private var issuesExpanded = true
     @AppStorage("sidebarSessionsReviews") private var reviewsExpanded = true
@@ -2333,7 +2332,7 @@ struct SessionSidebarRows: View {
             let hasHistory = listsHistory && list.contains { $0.archivedAt != nil }
             DisclosureGroup(isExpanded: expanded) {
                 ForEach(list) { session in
-                    row(session)
+                    SessionSidebarRow(session: session, showingReviewHistory: $showingReviewHistory)
                 }
             } label: {
                 Label(title, systemImage: symbol)
@@ -2347,23 +2346,25 @@ struct SessionSidebarRows: View {
         }
     }
 
-    private func isPosted(_ session: CodeSession) -> Bool {
-        (sessions.reviewDrafts[session.id] ?? session.reviewDraft)?.postedLatest ?? false
-    }
+}
 
-    /// Approved, Changes requested or Commented, as posted.
-    private func postedText(_ session: CodeSession) -> String {
-        (sessions.reviewDrafts[session.id] ?? session.reviewDraft)?.postedLabel?.text ?? "Posted"
-    }
+/// One session in the sidebar. It is a view of its own so that reading the
+/// session's state here re-runs only this row: read in `SessionSidebarRows`,
+/// any session's state change re-ran that body and made the sidebar's list
+/// diff every row again.
+private struct SessionSidebarRow: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(\.openWindow) private var openWindow
+    let session: CodeSession
+    @Binding var showingReviewHistory: Bool
 
-    @ViewBuilder
-    private func row(_ session: CodeSession) -> some View {
+    var body: some View {
         if session.isAsk {
-            rowButton(session).askContextMenu(session)
+            button.askContextMenu(session)
         } else if session.isPlanning {
-            rowButton(session).planningContextMenu(session)
+            button.planningContextMenu(session)
         } else {
-            rowButton(session).contextMenu {
+            button.contextMenu {
                 if session.archivedAt != nil {
                     Button("Resume Review") {
                         sessions.resumeReview(session.id)
@@ -2379,10 +2380,15 @@ struct SessionSidebarRows: View {
         }
     }
 
-    private func rowButton(_ session: CodeSession) -> some View {
+    private var draft: ReviewDraft? { sessions.reviewDrafts[session.id] ?? session.reviewDraft }
+
+    /// Approved, Changes requested or Commented, as posted.
+    private var postedText: String { draft?.postedLabel?.text ?? "Posted" }
+
+    private var button: some View {
         let state = sessions.state(session.id)
         let finished = session.archivedAt != nil
-        let posted = isPosted(session)
+        let posted = draft?.postedLatest ?? false
         let working = sessions.isRunning(session.id) && (state == .working || state == .starting)
         return Button {
             sessions.show(session.id, with: openWindow)
@@ -2397,7 +2403,7 @@ struct SessionSidebarRows: View {
             }
         }
         .buttonStyle(.plain)
-        .badge(Text(finished ? (posted ? postedText(session) : "Done") : posted && !working ? postedText(session) : state.label))
+        .badge(Text(finished ? (posted ? postedText : "Done") : posted && !working ? postedText : state.label))
         .help("\(session.issue.number > 0 ? session.issue.reference + ": " : "")\(state.label)")
     }
 }
