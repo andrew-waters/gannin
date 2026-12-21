@@ -19,6 +19,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Harness › Workflows offers **Rounds** for a reviewer step in a `local` stage, from 1 to 5, and its card shows them (three when the step sets none). A step set to 1 round keeps 1 instead of reading as unset, which means three. A finding holds the push only while some local reviewer has a round left after the current one, so a lone reviewer with 1 round sends the session its findings without holding the push
 
 ### Changed
+- The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.
 - Changing an issue's labels, assignees, status or board fields now redraws only the pages showing that org's issues or that board, not every issue and board page, so the change shows straight away on large orgs.
 - Avatars are downloaded at the size they're shown (twice it, for Retina) instead of GitHub's 460px original, which cuts memory and network use on pages with many people.
 - Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.

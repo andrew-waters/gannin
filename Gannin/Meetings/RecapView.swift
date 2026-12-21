@@ -2,7 +2,7 @@ import SwiftUI
 
 /// How often the team recaps: periods of `days`, back and forward from a
 /// day one started on, so "every other Monday" lands on the right Mondays.
-struct RecapCadence: Codable, Hashable {
+nonisolated struct RecapCadence: Codable, Hashable {
     var days = 14
     /// A day a period started on, at local midnight.
     var anchor = RecapCadence.defaultAnchor

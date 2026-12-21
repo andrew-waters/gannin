@@ -5,7 +5,7 @@ import Foundation
 /// one of several layouts with a measure beside each group. Gannin's own,
 /// not a copy of a GitHub project view. Kept per org in
 /// `OrgConfig.fieldViews`, so it syncs like the rest of the settings.
-struct FieldView: Codable, Hashable, Identifiable {
+nonisolated struct FieldView: Codable, Hashable, Identifiable {
     var id = UUID()
     var name: String
     /// The board whose fields can be grouped, filtered and set; nil is
@@ -30,7 +30,7 @@ struct FieldView: Codable, Hashable, Identifiable {
 }
 
 /// What issues are ordered by. Issues without a value go last either way.
-struct FieldSort: Codable, Hashable {
+nonisolated struct FieldSort: Codable, Hashable {
     enum By: Codable, Hashable {
         case created
         case title
@@ -59,7 +59,7 @@ struct FieldSort: Codable, Hashable {
     var descending = true
 
     /// Orders by `by`, with ties newest first so the order is stable.
-    func sorted(_ issues: [IssueRecord], context: FieldContext) -> [IssueRecord] {
+    @MainActor func sorted(_ issues: [IssueRecord], context: FieldContext) -> [IssueRecord] {
         func compare(_ a: IssueRecord, _ b: IssueRecord) -> Bool? {
             switch by {
             case .created:
@@ -100,19 +100,19 @@ struct FieldSort: Codable, Hashable {
     }
 }
 
-enum FieldGroupOrder: String, Codable, CaseIterable {
+nonisolated enum FieldGroupOrder: String, Codable, CaseIterable {
     case value = "Board order"
     case count = "Count"
     case measure = "Measure"
 }
 
-enum FieldViewState: String, Codable, CaseIterable {
+nonisolated enum FieldViewState: String, Codable, CaseIterable {
     case open = "Open"
     case closed = "Closed"
     case all = "All"
 }
 
-enum FieldViewLayout: String, Codable, CaseIterable {
+nonisolated enum FieldViewLayout: String, Codable, CaseIterable {
     case outline = "Outline"
     case board = "Board"
     case table = "Table"
@@ -136,7 +136,7 @@ enum FieldViewLayout: String, Codable, CaseIterable {
 }
 
 /// What a group's number says, beside its count.
-enum FieldMeasure: String, Codable, CaseIterable {
+nonisolated enum FieldMeasure: String, Codable, CaseIterable {
     case count = "Count"
     /// How long the issues have been in their board status, median.
     case ageInStatus = "Time in status"
@@ -144,7 +144,7 @@ enum FieldMeasure: String, Codable, CaseIterable {
     case inProgress = "Time in progress"
 
     /// The group's value, in seconds for the times; nil when no issue has one.
-    func value(_ issues: [IssueRecord], context: FieldContext) -> Double? {
+    @MainActor func value(_ issues: [IssueRecord], context: FieldContext) -> Double? {
         switch self {
         case .count:
             return Double(issues.count)
@@ -171,7 +171,7 @@ enum FieldMeasure: String, Codable, CaseIterable {
 
 /// Only issues whose value for `key` is one of `values` (by name; nil in
 /// the set is no value).
-struct FieldFilter: Codable, Hashable, Identifiable {
+nonisolated struct FieldFilter: Codable, Hashable, Identifiable {
     var id = UUID()
     var key: FieldKey
     var values: Set<String?>
@@ -180,7 +180,7 @@ struct FieldFilter: Codable, Hashable, Identifiable {
 /// Something an issue can be grouped or filtered by: one of the board's
 /// fields by name, an attribute of the issue, or something Gannin works out
 /// (how long it's sat, and whether the board and the code disagree).
-enum FieldKey: Codable, Hashable {
+nonisolated enum FieldKey: Codable, Hashable {
     case field(String)
     case repository
     case issueType
@@ -232,7 +232,7 @@ enum FieldKey: Codable, Hashable {
 
     /// The issue's values: one for most, several for assignees, labels and
     /// attention, and `.none` when it has none.
-    func values(of issue: IssueRecord, in context: FieldContext) -> [FieldValue] {
+    @MainActor func values(of issue: IssueRecord, in context: FieldContext) -> [FieldValue] {
         let found: [FieldValue]
         switch self {
         case .field(let name):
@@ -291,7 +291,7 @@ extension FieldKey {
 }
 
 /// Time in status in bands, so it can be grouped and gridded.
-enum AgeBucket: Int, CaseIterable {
+nonisolated enum AgeBucket: Int, CaseIterable {
     case day, fewDays, week, fortnight, month, older
 
     init(seconds: TimeInterval) {
@@ -322,7 +322,7 @@ enum AgeBucket: Int, CaseIterable {
 
 /// One value a group is for, ordered as the board orders it: options by
 /// position, iterations by start, anything else by name; no value last.
-struct FieldValue: Hashable, Comparable {
+nonisolated struct FieldValue: Hashable, Comparable {
     static let none = FieldValue(name: nil, order: .infinity)
 
     /// nil is no value.
@@ -399,7 +399,7 @@ final class FieldContext {
 }
 
 /// How long an issue has sat, and where the board and the code disagree.
-struct IssueSignals {
+nonisolated struct IssueSignals {
     /// Where the board and the code disagree, each with the move that
     /// would put it right.
     enum Flag: String, CaseIterable {
@@ -571,7 +571,7 @@ extension FieldView {
     }
 }
 
-extension FieldView {
+nonisolated extension FieldView {
     /// Tolerates views saved before a field existed.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)

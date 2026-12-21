@@ -2,7 +2,7 @@ import Foundation
 
 /// An issue with the history issue metrics are built from: project status
 /// changes, assignments, reopenings, sub-issues and the PRs that close it.
-struct IssueRecord: Codable, Hashable, Identifiable {
+nonisolated struct IssueRecord: Codable, Hashable, Identifiable {
     let id: String
     let number: Int
     let title: String
@@ -147,7 +147,7 @@ nonisolated struct IssueLinkedPullRequest: Codable, Hashable, Sendable {
 }
 
 /// Issues per org: those closed since `coveredFrom`, and every open one.
-struct IssueHistory: Codable {
+nonisolated struct IssueHistory: Codable {
     /// Bumped when the stored shape gains fields old caches can't fill in,
     /// so they're fetched again.
     static let currentVersion = 1
@@ -183,7 +183,7 @@ struct IssueHistory: Codable {
 }
 
 /// How an org's issues move through its board, for cycle time.
-struct IssueWorkflow: Codable, Hashable {
+nonisolated struct IssueWorkflow: Codable, Hashable {
     /// Only this project's statuses count; nil means any project.
     var projectNumber: Int?
     /// Statuses that count as work in progress. Compared case-insensitively.
@@ -204,7 +204,7 @@ struct IssueWorkflow: Codable, Hashable {
 /// Where an org files its issues (Org settings › Issues › Where issues go).
 /// A missing field or a kind this Gannin doesn't know reads as per repo, so
 /// the file still decodes.
-struct IssueStrategy: Codable, Hashable {
+nonisolated struct IssueStrategy: Codable, Hashable {
     enum Kind: String, Codable, CaseIterable, Identifiable {
         /// Each issue in the repo it touches, collected on a board.
         case perRepo

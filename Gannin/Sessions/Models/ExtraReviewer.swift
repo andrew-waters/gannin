@@ -11,7 +11,7 @@ import Foundation
 enum ExtraReviewer: String, CaseIterable, Identifiable, Codable, Hashable {
     case junie
 
-    var id: String { rawValue }
+    nonisolated var id: String { rawValue }
 
     /// As the panel and settings name it.
     var title: String {

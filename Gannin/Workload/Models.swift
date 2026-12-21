@@ -61,7 +61,7 @@ nonisolated struct LinkedItem: Codable, Hashable, Identifiable, Sendable {
 
 /// One reviewer on a PR and where their review stands.
 struct ReviewerEntry: Hashable, Identifiable {
-    enum Standing: Hashable {
+    nonisolated enum Standing: Hashable {
         /// Asked, and hasn't reviewed since.
         case waiting
         case approved
@@ -96,7 +96,7 @@ struct ReviewerEntry: Hashable, Identifiable {
     var id: String { person.login }
 }
 
-struct PullRequest: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct PullRequest: Codable, Hashable, Identifiable, Sendable {
     enum ReviewState: String, Codable, Sendable {
         case approved = "APPROVED"
         case changesRequested = "CHANGES_REQUESTED"

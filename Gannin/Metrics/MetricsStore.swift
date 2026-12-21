@@ -216,7 +216,7 @@ final class MetricsStore {
         return parts.joined(separator: ", ")
     }
 
-    static func weeks(from start: Date, to end: Date) -> [Date] {
+    nonisolated static func weeks(from start: Date, to end: Date) -> [Date] {
         var weeks: [Date] = []
         var week = Calendar.metrics.startOfWeek(for: start)
         while week <= end {
