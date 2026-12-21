@@ -435,6 +435,9 @@ extension SessionStore {
         /// repository, isn't there, or whose repository git didn't answer for
         /// in time.
         var isRepository: Bool
+        /// The branch checked out there; nil on a detached HEAD, or when
+        /// `isRepository` is false or git didn't say.
+        var branch: String? = nil
     }
 
     /// How long git is given to name a repository's top level.
@@ -448,24 +451,32 @@ extension SessionStore {
         of directory: String, timeout: TimeInterval = repositoryTopTimeout, git: [String] = ["/usr/bin/env", "git"]
     ) async -> RepositoryTop {
         await Task.detached {
-            let process = Process()
-            process.executableURL = URL(filePath: git[0])
-            process.arguments = Array(git.dropFirst()) + ["rev-parse", "--show-toplevel"]
-            process.currentDirectoryURL = URL(filePath: directory, directoryHint: .isDirectory)
-            process.environment = ProcessInfo.processInfo.environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { $1 }
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() } catch { return RepositoryTop(path: directory, isRepository: false) }
-            // Reading to the end blocks until git exits, so a git that hangs is stopped from here.
-            let stopper = DispatchWorkItem { if process.isRunning { process.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stopper)
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            stopper.cancel()
-            let top = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-            guard process.terminationStatus == 0, !top.isEmpty else { return RepositoryTop(path: directory, isRepository: false) }
-            return RepositoryTop(path: top, isRepository: true)
+            /// git's output in `folder`, nil if it failed or timed out.
+            func run(_ arguments: [String], in folder: String) -> String? {
+                let process = Process()
+                process.executableURL = URL(filePath: git[0])
+                process.arguments = Array(git.dropFirst()) + arguments
+                process.currentDirectoryURL = URL(filePath: folder, directoryHint: .isDirectory)
+                process.environment = ProcessInfo.processInfo.environment.merging(["GIT_OPTIONAL_LOCKS": "0"]) { $1 }
+                let output = Pipe()
+                process.standardOutput = output
+                process.standardError = FileHandle.nullDevice
+                do { try process.run() } catch { return nil }
+                // Reading to the end blocks until git exits, so a git that hangs is stopped from here.
+                let stopper = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stopper)
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                stopper.cancel()
+                guard process.terminationStatus == 0 else { return nil }
+                return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            }
+            guard let top = run(["rev-parse", "--show-toplevel"], in: directory), !top.isEmpty else {
+                return RepositoryTop(path: directory, isRepository: false)
+            }
+            // `symbolic-ref` fails on a detached HEAD, which has no branch to record.
+            let branch = run(["symbolic-ref", "--short", "-q", "HEAD"], in: top).flatMap { $0.isEmpty ? nil : $0 }
+            return RepositoryTop(path: top, isRepository: true, branch: branch)
         }.value
     }
 
@@ -514,6 +525,11 @@ extension SessionStore {
                 text: "Gannin's local review only covers this session's worktree, \(path). That push ran in \(top.path), so nothing was reviewed and it is still held. If you can push from inside \(path) (cd into it, or use git -C with its path), do that. If you can't (a plan pushed from the harness root, say), don't push it again: the person running the session can let it through with Push Anyway in the Local review section of the session's Activity pane, and you'll be told when they have. Say in your reply that it is waiting."
             )
             return
+        }
+        // A branch the agent made for itself isn't the session's, so its PR
+        // wouldn't be found by the session's branch search.
+        if let pushed = top.branch, !session.searchedBranches.contains(pushed) {
+            update(id) { $0.pushedBranches = ($0.pushedBranches ?? []) + [pushed] }
         }
         startLocalRound(id, LocalReviewGate.Request(token: request.token, worktree: top.path, sha: request.sha))
     }

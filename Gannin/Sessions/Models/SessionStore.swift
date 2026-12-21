@@ -125,6 +125,10 @@ struct CodeSession: Codable, Identifiable, Hashable {
     /// started with (`SessionStore.wantsGate` when they were written). Nil for
     /// a session started before it was kept, or one never started here.
     var gateInstalled: Bool? = nil
+    /// Branches other than `branch` that were checked out when a push reached
+    /// the local review gate, so the PRs of a branch the agent made itself are
+    /// searched for too. Nil until the gate has seen one.
+    var pushedBranches: [String]? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -196,6 +200,13 @@ extension CodeSession {
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
         localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
         gateInstalled = try? container.decodeIfPresent(Bool.self, forKey: .gateInstalled)
+        pushedBranches = try? container.decodeIfPresent([String].self, forKey: .pushedBranches)
+    }
+
+    /// Every branch to search GitHub for this session's PRs on: its own, then
+    /// those the gate saw pushed.
+    var searchedBranches: [String] {
+        [branch] + (pushedBranches ?? []).filter { $0 != branch }
     }
 }
 

@@ -2655,6 +2655,44 @@ struct LocalReviewSessionTests {
         if !none.isRepository { #expect(none.path == outside.path) }
     }
 
+    @Test func aRepositoryTopNamesTheBranchCheckedOutAndNoneOnADetachedHead() async throws {
+        defer { clean() }
+        let repository = folder.appending(path: "repo", directoryHint: .isDirectory)
+        try makeRepository(at: repository)
+        let named = await SessionStore.repositoryTop(of: repository.path)
+        #expect(named.isRepository && named.branch?.isEmpty == false)
+        let detach = Process()
+        detach.executableURL = URL(filePath: "/usr/bin/env")
+        detach.arguments = ["git", "checkout", "--detach", "--quiet"]
+        detach.currentDirectoryURL = repository
+        try detach.run()
+        detach.waitUntilExit()
+        let detached = await SessionStore.repositoryTop(of: repository.path)
+        #expect(detached.isRepository && detached.branch == nil)
+    }
+
+    @Test func aBranchTheAgentMadeIsRecordedOnceWhenItsPushReachesTheGate() async {
+        let sessions = store(), calls = Calls(), made = session()
+        defer { clean(made.id) }
+        sessions.localReviewRunner = fake(calls, replies: [empty, empty, empty])
+        let own = made.branch
+        let current = Switch(false)
+        sessions.localReviewTop = { SessionStore.RepositoryTop(path: $0, isRepository: true, branch: current.value ? own : "agent/extra") }
+        sessions.add(made)
+        prepare(made.id)
+        sessions.localReviewRequestRead(request("tok-1", "aaaaaaa1111"), for: made.id)
+        #expect(await eventually { sessions.sessions[made.id]?.pushedBranches == ["agent/extra"] })
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-1" && $0?.status == .clear })
+        // The same branch again adds nothing, and the session's own is never listed.
+        sessions.localReviewRequestRead(request("tok-2", "bbbbbbb2222"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-2" && $0?.status == .clear })
+        current.value = true
+        sessions.localReviewRequestRead(request("tok-3", "ccccccc3333"), for: made.id)
+        #expect(await wait(sessions, made.id) { $0?.requestToken == "tok-3" && $0?.status == .clear })
+        #expect(sessions.sessions[made.id]?.pushedBranches == ["agent/extra"])
+        #expect(sessions.sessions[made.id]?.searchedBranches == [own, "agent/extra"])
+    }
+
     // MARK: One check per repository
 
     @Test func eachRepositoryOfAHarnessSessionKeepsItsOwnCheck() async throws {
