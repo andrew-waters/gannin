@@ -451,8 +451,12 @@ extension SessionStore {
         of directory: String, timeout: TimeInterval = repositoryTopTimeout, git: [String] = ["/usr/bin/env", "git"]
     ) async -> RepositoryTop {
         await Task.detached {
-            /// git's output in `folder`, nil if it failed or timed out.
+            let deadline = Date.now.addingTimeInterval(timeout)
+            // git's output in `folder`, nil if it failed or didn't finish by
+            // the shared deadline, so both calls together stay within `timeout`.
             func run(_ arguments: [String], in folder: String) -> String? {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { return nil }
                 let process = Process()
                 process.executableURL = URL(filePath: git[0])
                 process.arguments = Array(git.dropFirst()) + arguments
@@ -464,7 +468,7 @@ extension SessionStore {
                 do { try process.run() } catch { return nil }
                 // Reading to the end blocks until git exits, so a git that hangs is stopped from here.
                 let stopper = DispatchWorkItem { if process.isRunning { process.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stopper)
+                DispatchQueue.global().asyncAfter(deadline: .now() + remaining, execute: stopper)
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 stopper.cancel()
@@ -528,8 +532,10 @@ extension SessionStore {
         }
         // A branch the agent made for itself isn't the session's, so its PR
         // wouldn't be found by the session's branch search.
-        if let pushed = top.branch, !session.searchedBranches.contains(pushed) {
-            update(id) { $0.pushedBranches = ($0.pushedBranches ?? []) + [pushed] }
+        // Checked again inside the write, on the session as it is then, so two
+        // requests resolved together can't both add it.
+        if let pushed = top.branch, session.wouldRecord(pushedBranch: pushed) {
+            update(id) { $0.notePushedBranch(pushed) }
         }
         startLocalRound(id, LocalReviewGate.Request(token: request.token, worktree: top.path, sha: request.sha))
     }

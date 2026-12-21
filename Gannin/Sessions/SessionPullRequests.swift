@@ -664,7 +664,7 @@ struct ProbeResponse: Decodable {
 }
 
 /// The search's nodes and each looked-up URL, keyed `u0`, `u1` and so on.
-private struct SessionPRResponse: Decodable {
+struct SessionPRResponse: Decodable {
     let pullRequests: [SessionRawPullRequest]
     /// The search's alone.
     let searched: [SessionRawPullRequest]

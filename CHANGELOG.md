@@ -24,8 +24,8 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.
 
 ### Fixed
-- A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push and searches GitHub for each one
-- A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included
+- A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push (not `main` or `master`, and the newest four) and searches GitHub for each one.
+- A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included.
 - An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh
 - The Overview's attention list (Act now, Today, Keep an eye on) finds the workflows that are red on their default branch without working out every Actions insight each time the page redraws, which shortens the pause when its rows change.
 - The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
