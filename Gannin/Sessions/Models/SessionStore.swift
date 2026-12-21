@@ -213,22 +213,25 @@ extension CodeSession {
     /// any PR whose head is a branch of that name, a fork's included.
     static let unrecordedBranches: Set<String> = ["main", "master"]
 
-    /// Whether `notePushedBranch` would keep the branch, so a caller can skip
-    /// a save that changes nothing.
+    /// Whether `notePushedBranch` would change the list, so a caller can skip
+    /// a save that changes nothing: a branch that isn't kept yet, or one kept
+    /// but not the newest.
     func wouldRecord(pushedBranch pushed: String) -> Bool {
-        !pushed.isEmpty && !Self.unrecordedBranches.contains(pushed) && !searchedBranches.contains(pushed)
+        !pushed.isEmpty && pushed != branch && !Self.unrecordedBranches.contains(pushed) && pushedBranches?.last != pushed
     }
 
-    /// Keeps `pushed` to be searched for, unless it is already searched, is a
-    /// default branch name or is empty. Only the newest
-    /// `SessionPRLimits.branches - 1` are kept, so the session's own branch
-    /// and every kept one fit in one search; the oldest drops first, as the
-    /// branch just pushed is the PR that is likely missing. Returns whether
-    /// anything was added.
+    /// Keeps `pushed` as the newest branch to be searched for, unless it is
+    /// the session's own, a default branch name or empty. A branch already
+    /// kept moves to the end, so one pushed again isn't the next to drop. Only
+    /// the newest `SessionPRLimits.branches - 1` are kept, so the session's
+    /// own branch and every kept one fit in one search; the oldest drops
+    /// first, as the branch just pushed is the PR that is likely missing.
+    /// Returns whether the list changed.
     @discardableResult
     mutating func notePushedBranch(_ pushed: String) -> Bool {
         guard wouldRecord(pushedBranch: pushed) else { return false }
-        pushedBranches = Array(((pushedBranches ?? []) + [pushed]).suffix(SessionPRLimits.branches - 1))
+        let others = (pushedBranches ?? []).filter { $0 != pushed }
+        pushedBranches = Array((others + [pushed]).suffix(SessionPRLimits.branches - 1))
         return true
     }
 }

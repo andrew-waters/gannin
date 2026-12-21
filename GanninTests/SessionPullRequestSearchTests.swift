@@ -63,4 +63,15 @@ import Testing
         #expect(made.searchedBranches == ["own", "c", "d", "e", "f"])
         #expect(made.searchedBranches.count == SessionPRLimits.branches)
     }
+
+    @Test func aBranchPushedAgainMovesToTheEndSoItIsNotTheNextToDrop() {
+        var made = session()
+        for name in ["a", "b", "c", "d"] { made.notePushedBranch(name) }
+        let moved = made.notePushedBranch("a")
+        let unchanged = made.notePushedBranch("a")
+        made.notePushedBranch("e")
+        #expect(moved && !unchanged)
+        // `b`, the oldest, drops; `a`, pushed again, stays.
+        #expect(made.searchedBranches == ["own", "c", "d", "a", "e"])
+    }
 }
