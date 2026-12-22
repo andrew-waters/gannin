@@ -118,7 +118,7 @@ A paired phone can approve commands that run as you, so treat it like your logge
 
 ## Limits
 
-- **No push notifications.** iOS suspends the app soon after you leave it, so you only see "Needs you" while the app is open. Keep it open, or check the Mac's own notifications.
+- **No push notifications.** After you leave the app it stays connected only as long as iOS lets it finish its work, which iOS decides (usually around half a minute). Then it disconnects, and it reconnects as soon as you come back. So you only see "Needs you" while the app is open, or just after you leave it. Keep it open, or check the Mac's own notifications.
 - **Your Mac has to be awake** and on the network. Gannin does not keep it awake.
 - A prompt you answer on the Mac first is refused on the phone with a message, so a late tap never lands on a different prompt.
 - Switching to Unattended is refused when Claude Code's auto mode isn't available for the session, as on the Mac.

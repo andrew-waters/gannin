@@ -18,8 +18,12 @@ struct GanninPhoneApp: App {
                 .environment(place)
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
-                    case .background: lock.wentToBackground()
-                    case .active: lock.becameActive()
+                    case .background:
+                        lock.wentToBackground()
+                        place.client?.wentToBackground()
+                    case .active:
+                        lock.becameActive()
+                        place.client?.becameActive()
                     default: break
                     }
                 }

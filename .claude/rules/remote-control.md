@@ -44,6 +44,7 @@ An iPhone app that answers Claude Code sessions on this Mac over the local netwo
 
 ## Phone app
 - There is no push: iOS suspends the app soon after it leaves the screen, so "Needs you" shows only while it's open. Don't claim background alerts.
+- End `RemoteClient`'s background task in its expiry handler, and every path that leaves the background: iOS kills an app whose background task is still open when its time runs out.
 - Built in Swift 6 with main-actor default isolation, as the Mac app. Models and the security seams are `nonisolated` so they cross into `Network` callbacks.
 - Keep the open Mac, the open session (or Needs you, Your pull requests or Your issues, `OpenPlace.list`, which take its place) and the `RemoteClient` in `OpenPlace`, which the app holds above the lock and both of `MacsView`'s layouts (three columns when the horizontal size class is regular, a stack otherwise), and push a Mac or session only by `PhoneRoute` value: folding, unfolding or turning the phone swaps the layout, and the lock replaces `MacsView` altogether, so state kept inside either, or a push by destination, is lost.
 - A pushed screen reads the client from `OpenPlace` in its own body (`RouteScreen`), never from a value its `navigationDestination` closure captured: after unlocking, the Mac's screen was pushed before the connection existed, and it stayed black until Back.

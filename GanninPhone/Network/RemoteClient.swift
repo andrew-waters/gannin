@@ -45,6 +45,10 @@ final class RemoteClient {
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var lastHeard = Date()
     @ObservationIgnored private var attempts = 0
+    /// Held while the app is in the background, so the connection lasts as long as iOS allows.
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// Set when the connection was closed because iOS was about to suspend the app.
+    @ObservationIgnored private var pausedInBackground = false
 
     init(mac: PairedMac, security: any ClientTransportSecurity, endpoint: @escaping @MainActor () -> NWEndpoint?) {
         self.mac = mac
@@ -70,6 +74,45 @@ final class RemoteClient {
         closeSignal = nil
         failWaiting()
         phase = .idle
+    }
+
+    /// Keeps the connection open after the app leaves the screen, for as long as iOS gives a
+    /// background task, then closes it before the app is suspended. Closing it then tells the Mac
+    /// the phone has gone, rather than leaving it a connection that no longer answers.
+    func wentToBackground() {
+        guard backgroundTask == .invalid else { return }
+        // Holds the client strongly: a task left unended when iOS's time runs out gets the app killed,
+        // and the closure is let go once it has run.
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Stay connected to \(mac.name)") { [self] in
+            MainActor.assumeIsolated {
+                if self.loop != nil {
+                    self.stop()
+                    self.pausedInBackground = true
+                }
+                self.endBackgroundTask()
+            }
+        }
+    }
+
+    /// Back on screen: reconnects at once if the connection was closed in the background or
+    /// dropped while there, instead of waiting out the retry delay.
+    func becameActive() {
+        endBackgroundTask()
+        if pausedInBackground {
+            pausedInBackground = false
+            attempts = 0
+            start()
+        } else if loop != nil, case .offline = phase {
+            stop()
+            attempts = 0
+            start()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     /// Carries an intent to the Mac and returns what it said. Throws when there's no
