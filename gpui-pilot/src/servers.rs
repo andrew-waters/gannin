@@ -369,13 +369,34 @@ fn watched() -> &'static Mutex<HashMap<String, Watched>> {
 /// helper, and never a prompt (see `start_command`).
 pub const GIT_ENV: &str = "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1=credential.https://github.com.helper 'GIT_CONFIG_VALUE_1=!gh auth git-credential' GIT_TERMINAL_PROMPT=0";
 
+/// Marker written into the local session folder when SSH couldn't reach the
+/// server to upload or start the session, so the UI can show Try Again even if
+/// `pull` still has an older remote `state`.
+pub const CONNECT_FAILED: &str = "connect-failed";
+
 /// The shell command that starts a session on its server: copies the
 /// session's folder up (not the files the server writes back), sets its
 /// state, then runs `start.sh` there in a login shell with a terminal.
 pub fn start_command(server: &Server, launch: &crate::launch::Launch) -> String {
     let local = launch.dir();
+    let local_q = crate::launch::quote(&local.to_string_lossy());
     let remote = crate::launch::quote_path(&local);
-    let keep = ["state", "started", "changed", "pr", "tool.json", "agent_id", "transcript_path", "transcript.jsonl", "risk.json", "auto-posted", "posted.json", "decisions.json", "gate"];
+    let keep = [
+        "state",
+        "started",
+        "changed",
+        "pr",
+        "tool.json",
+        "agent_id",
+        "transcript_path",
+        "transcript.jsonl",
+        "risk.json",
+        "auto-posted",
+        "posted.json",
+        "decisions.json",
+        "gate",
+        CONNECT_FAILED,
+    ];
     let excludes: String = keep.iter().map(|f| format!(" --exclude {}", crate::launch::quote(&format!("./{f}")))).collect();
     let unpack = format!("mkdir -p {remote} && tar -C {remote} -xf - && printf starting > {remote}/state");
     // git's own helper there is the macOS keychain, which ssh can't unlock
@@ -384,13 +405,13 @@ pub fn start_command(server: &Server, launch: &crate::launch::Launch) -> String 
     // session's git (the harness pull, worktrees, claude's pushes) uses gh
     // for github.com, and never prompts. The server's git config is left as it is.
     let run = format!(r#"exec env {GIT_ENV} "${{SHELL:-/bin/bash}}" -lic 'exec bash "$0"' {remote}/start.sh"#);
+    let failed = crate::launch::quote(&format!("Couldn't reach {} to start the session. Check it from the server button in the title bar.", server.name()));
+    let mark_failed = format!("printf 1 > {local_q}/{CONNECT_FAILED}; printf exited > {local_q}/state; printf '\\033[31mGannin: %s\\033[0m\\n' {failed}; exec \"${{SHELL:-/bin/zsh}}\" -l");
     format!(
-        "printf '\\033[90m%s\\033[0m\\n' {note} && COPYFILE_DISABLE=1 tar -C {local}{excludes} -cf - . | {upload} {unpack} || {{ printf '\\033[31mGannin: %s\\033[0m\\n' {failed}; exec \"${{SHELL:-/bin/zsh}}\" -l; }}; exec {terminal} {run}",
+        "printf '\\033[90m%s\\033[0m\\n' {note} && COPYFILE_DISABLE=1 tar -C {local_q}{excludes} -cf - . | {upload} {unpack} || {{ {mark_failed}; }}; {terminal} {run}; if [ \"$?\" -eq 255 ]; then {mark_failed}; fi",
         note = crate::launch::quote(&format!("Starting on {}", server.name())),
-        local = crate::launch::quote(&local.to_string_lossy()),
         upload = server.ssh_command(false),
         unpack = crate::launch::quote(&unpack),
-        failed = crate::launch::quote(&format!("Couldn't reach {} to start the session. Check it from the server button in the title bar.", server.name())),
         terminal = server.ssh_command(true),
         run = crate::launch::quote(&run),
     )
@@ -545,5 +566,15 @@ mod tests {
         assert_eq!(server.name(), "mini");
         assert!(Server::parse("ssh -t mini", "").is_err());
         assert_eq!(Server::parse("mini", "").unwrap().key(), "mini");
+    }
+
+    #[test]
+    fn start_command_marks_connect_failed_on_ssh_errors() {
+        let server = Server::parse("mini", "mini").unwrap();
+        let launch = crate::launch::Launch::new(crate::launch::Flow::Work, "Test".into(), "org", "org/harness", "branch".into(), None);
+        let cmd = start_command(&server, &launch);
+        assert!(cmd.contains("--exclude './connect-failed'"));
+        assert!(cmd.contains("/connect-failed; printf exited > "));
+        assert!(cmd.contains("if [ \"$?\" -eq 255 ]"));
     }
 }

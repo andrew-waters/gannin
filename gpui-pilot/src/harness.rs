@@ -117,6 +117,33 @@ impl Doc {
         }
         text
     }
+
+    /// Skill names listed in the document's `skills` front matter field.
+    pub fn skills(&self) -> Vec<String> {
+        self.front_matter
+            .iter()
+            .find(|(k, _)| k == "skills")
+            .map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Builds the opening prompt message for a session started from this
+    /// harness prompt document, filling `{{branch}}` and `{{title}}` and
+    /// appending any skills listed in its front matter.
+    pub fn prompt_message(&self, branch: &str) -> String {
+        let title = if self.title.trim().is_empty() {
+            crate::launch::short_title(&self.path)
+        } else {
+            self.title.clone()
+        };
+        let skills = self.skills();
+        let combined = crate::schedule::combine_prompt(self.body(), &skills, "", &title, branch);
+        if combined.is_empty() {
+            format!("Read and follow the harness prompt at `{}`.", self.path)
+        } else {
+            combined
+        }
+    }
 }
 
 /// Every document in the org's harnesses. Fetches and runs git: call off
@@ -128,6 +155,68 @@ pub fn load(org: &str) -> Vec<Doc> {
         .collect();
     // Newest first; undated ones after, by title.
     docs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+    docs
+}
+
+/// Reads `prompts/*.md` from a local harness checkout directory, skipping
+/// `README.md` and `_template.md` via `harness_doc::parse`.
+fn local_prompts_in(root: &std::path::Path, harness_repo: &str) -> Vec<Doc> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, harness_repo: &str, out: &mut Vec<Doc>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, harness_repo, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(base) else { continue };
+            let rel_path = rel.to_string_lossy().replace('\\', "/");
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            if let Some(doc) = crate::harness_doc::parse(&rel_path, &raw, harness_repo, "local") {
+                if doc.kind == HarnessKind::Prompts {
+                    out.push(doc);
+                }
+            }
+        }
+    }
+    let prompts_dir = root.join("prompts");
+    let mut out = Vec::new();
+    if prompts_dir.is_dir() {
+        walk(root, &prompts_dir, harness_repo, &mut out);
+    }
+    out
+}
+
+/// Every prompt in the org's harnesses' `prompts/` directories (both committed
+/// on the default branch and any present in local harness checkouts), sorted
+/// alphabetically by title. Call off the main thread.
+pub fn load_prompts(org: &str) -> Vec<Doc> {
+    let mut docs: Vec<Doc> = load(org).into_iter().filter(|d| d.kind == HarnessKind::Prompts).collect();
+    for repo in crate::projects::harness_repos(org) {
+        let root = crate::launch::harness_path(org, &repo);
+        for local in local_prompts_in(&root, &repo) {
+            if let Some(existing) = docs.iter_mut().find(|d| d.harness.eq_ignore_ascii_case(&local.harness) && d.path == local.path) {
+                let branch = existing.branch.clone();
+                *existing = Doc { branch, ..local };
+            } else {
+                docs.push(local);
+            }
+        }
+    }
+    docs.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.harness.to_lowercase().cmp(&b.harness.to_lowercase()))
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
     docs
 }
 
@@ -145,11 +234,65 @@ pub struct OpenDoc(pub Doc);
 
 impl EventEmitter<OpenDoc> for HarnessPage {}
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortColumn {
+    Title,
+    Area,
+    Status,
+    Tasks,
+    Date,
+}
+
+impl SortColumn {
+    fn default_descending(self) -> bool {
+        matches!(self, SortColumn::Tasks | SortColumn::Date)
+    }
+}
+
+fn compare_docs(a: &Doc, b: &Doc, column: SortColumn, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let flip = |ord: Ordering| if descending { ord.reverse() } else { ord };
+    let opt_str = |x: Option<&str>, y: Option<&str>| match (x.filter(|s| !s.is_empty()), y.filter(|s| !s.is_empty())) {
+        (Some(x), Some(y)) => flip(x.to_lowercase().cmp(&y.to_lowercase())),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    let primary = match column {
+        SortColumn::Title => flip(a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        SortColumn::Area => opt_str(a.area.as_deref(), b.area.as_deref()),
+        SortColumn::Status => {
+            let sa = a.status.as_deref().map(|s| status_label(Some(s)));
+            let sb = b.status.as_deref().map(|s| status_label(Some(s)));
+            opt_str(sa.as_deref(), sb.as_deref())
+        }
+        SortColumn::Tasks => match (a.tasks > 0, b.tasks > 0) {
+            (true, true) => {
+                let ratio = (a.tasks_done as i128 * b.tasks as i128).cmp(&(b.tasks_done as i128 * a.tasks as i128));
+                flip(ratio.then_with(|| a.tasks.cmp(&b.tasks)))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => Ordering::Equal,
+        },
+        SortColumn::Date => match (a.date, b.date) {
+            (Some(da), Some(db)) => flip(da.cmp(&db)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+    };
+    primary
+        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
 pub struct HarnessPage {
     org: Option<String>,
     kind: HarnessKind,
     docs: Arc<Vec<Doc>>,
     rows: Vec<usize>,
+    sort: (SortColumn, bool),
     search: Entity<editor::Editor>,
     /// The window's Filter box, narrowing the list with the search.
     outer: String,
@@ -171,7 +314,18 @@ impl HarnessPage {
                 cx.notify();
             }
         });
-        let mut page = Self { org, kind, docs: Arc::new(Vec::new()), rows: Vec::new(), search, outer: String::new(), loading: true, generation: 0, _subscription: subscription };
+        let mut page = Self {
+            org,
+            kind,
+            docs: Arc::new(Vec::new()),
+            rows: Vec::new(),
+            sort: (SortColumn::Date, true),
+            search,
+            outer: String::new(),
+            loading: true,
+            generation: 0,
+            _subscription: subscription,
+        };
         page.load(cx);
         page
     }
@@ -235,6 +389,19 @@ impl HarnessPage {
             })
             .map(|(i, _)| i)
             .collect();
+        let (column, descending) = self.sort;
+        self.rows.sort_by(|&a, &b| compare_docs(&self.docs[a], &self.docs[b], column, descending));
+    }
+
+    fn toggle_sort(&mut self, column: SortColumn, cx: &mut Context<Self>) {
+        self.sort = if self.sort.0 == column {
+            (column, !self.sort.1)
+        } else {
+            (column, column.default_descending())
+        };
+        let (col, descending) = self.sort;
+        self.rows.sort_by(|&a, &b| compare_docs(&self.docs[a], &self.docs[b], col, descending));
+        cx.notify();
     }
 
     fn row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -470,6 +637,21 @@ impl Render for HarnessPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_window(window);
         let plans = self.kind == HarnessKind::Plans;
+        let (sort_col, sort_desc) = self.sort;
+        let col_header = |id: &'static str, title: &'static str, col: SortColumn, width: Option<f32>, cx: &mut Context<Self>| {
+            let active = sort_col == col;
+            let marker = if active { if sort_desc { " ↓" } else { " ↑" } } else { "" };
+            div()
+                .id(id)
+                .when_some(width, |d, w| d.w(px(w)).flex_none())
+                .when(width.is_none(), |d| d.flex_1().min_w_0())
+                .rounded_sm()
+                .cursor_pointer()
+                .when(active, |d| d.text_color(theme.fg))
+                .hover(|s| s.text_color(theme.fg))
+                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.toggle_sort(col, cx)))
+                .child(div().truncate().child(format!("{title}{marker}")))
+        };
         let header = div()
             .flex_none()
             .h(px(28.))
@@ -483,11 +665,11 @@ impl Render for HarnessPage {
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.secondary)
-            .child(div().flex_1().child("Title"))
-            .child(div().w(px(130.)).flex_none().child("Area"))
-            .child(div().w(px(110.)).flex_none().child("Status"))
-            .when(plans, |d| d.child(div().w(px(70.)).flex_none().child("Tasks")))
-            .child(div().w(px(96.)).flex_none().child("Date"));
+            .child(col_header("harness-sort-title", "Title", SortColumn::Title, None, cx))
+            .child(col_header("harness-sort-area", "Area", SortColumn::Area, Some(130.), cx))
+            .child(col_header("harness-sort-status", "Status", SortColumn::Status, Some(110.), cx))
+            .when(plans, |d| d.child(col_header("harness-sort-tasks", "Tasks", SortColumn::Tasks, Some(70.), cx)))
+            .child(col_header("harness-sort-date", "Date", SortColumn::Date, Some(96.), cx));
         let body = if self.loading {
             div().p_4().text_color(theme.secondary).child("Loading").into_any_element()
         } else if self.rows.is_empty() {
@@ -524,5 +706,87 @@ impl Render for HarnessPage {
             )
             .child(header)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_doc_builds_message_with_skills_and_placeholders() {
+        let raw = "---\ntype: prompt\nsummary: Triage issues\nskills: [triage, prioritize]\n---\n\n# Daily Triage\n\nRun {{title}} in {{branch}}.\n";
+        let doc = crate::harness_doc::parse("prompts/daily-triage.md", raw, "acme/harness", "main").unwrap();
+        assert_eq!(doc.kind, HarnessKind::Prompts);
+        assert_eq!(doc.skills(), vec!["triage", "prioritize"]);
+        assert_eq!(
+            doc.prompt_message("ask-2026-12-02-abcd1234"),
+            "# Daily Triage\n\nRun Daily Triage in ask-2026-12-02-abcd1234.\n\nSkills to use: triage, prioritize."
+        );
+    }
+
+    #[test]
+    fn prompt_doc_falls_back_when_body_is_empty() {
+        let raw = "---\ntype: prompt\nsummary: Empty prompt\n---\n";
+        let doc = crate::harness_doc::parse("prompts/empty.md", raw, "acme/harness", "main").unwrap();
+        assert!(doc.skills().is_empty());
+        assert_eq!(
+            doc.prompt_message("ask-2026-12-02-abcd1234"),
+            "Read and follow the harness prompt at `prompts/empty.md`."
+        );
+    }
+
+    #[test]
+    fn compare_docs_sorts_by_date_and_other_columns_with_blanks_last() {
+        let a = crate::harness_doc::parse(
+            "plans/2026-07-10-beta.md",
+            "---\ntype: plan\nstatus: in-progress\ndomains: [billing]\n---\n# Beta\n- [x] one\n- [ ] two\n",
+            "acme/h",
+            "main",
+        )
+        .unwrap();
+        let b = crate::harness_doc::parse(
+            "plans/2026-07-20-alpha.md",
+            "---\ntype: plan\nstatus: draft\ndomains: [api]\n---\n# Alpha\n- [x] one\n- [x] two\n",
+            "acme/h",
+            "main",
+        )
+        .unwrap();
+        let c = crate::harness_doc::parse("plans/gamma.md", "---\ntype: plan\n---\n# Gamma\n", "acme/h", "main").unwrap();
+
+        let order = |col: SortColumn, desc: bool| -> Vec<&str> {
+            let mut docs = [&a, &b, &c];
+            docs.sort_by(|x, y| compare_docs(x, y, col, desc));
+            docs.into_iter().map(|d| d.title.as_str()).collect()
+        };
+
+        assert_eq!(order(SortColumn::Date, true), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(order(SortColumn::Date, false), vec!["Beta", "Alpha", "Gamma"]);
+        assert_eq!(order(SortColumn::Title, false), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(order(SortColumn::Title, true), vec!["Gamma", "Beta", "Alpha"]);
+        assert_eq!(order(SortColumn::Area, false), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(order(SortColumn::Area, true), vec!["Beta", "Alpha", "Gamma"]);
+        assert_eq!(order(SortColumn::Status, false), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(order(SortColumn::Status, true), vec!["Beta", "Alpha", "Gamma"]);
+        assert_eq!(order(SortColumn::Tasks, true), vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(order(SortColumn::Tasks, false), vec!["Beta", "Alpha", "Gamma"]);
+    }
+
+    #[test]
+    fn local_prompts_reads_markdown_and_skips_readme_and_templates() {
+        let tmp = std::env::temp_dir().join(format!("gannin-local-prompts-test-{}", std::process::id()));
+        let prompts_dir = tmp.join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join("README.md"), "# Prompts\n").unwrap();
+        std::fs::write(prompts_dir.join("_template.md"), "---\ntype: prompt\n---\n# Template\n").unwrap();
+        std::fs::write(prompts_dir.join("ticket.md"), "---\ntype: prompt\nsummary: Pick up a ticket\n---\n\n# Ticket pickup\n\nFollow the checklist.\n").unwrap();
+
+        let docs = local_prompts_in(&tmp, "acme/harness");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].path, "prompts/ticket.md");
+        assert_eq!(docs[0].title, "Ticket pickup");
+        assert_eq!(docs[0].summary.as_deref(), Some("Pick up a ticket"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

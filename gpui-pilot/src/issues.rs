@@ -1250,6 +1250,11 @@ impl IssuesPage {
         self.issues.iter().find(|i| i.id == id).cloned()
     }
 
+    /// All currently open synced issues (used by Factory Blueprint label triggers).
+    pub fn open_issues(&self) -> Vec<IssueItem> {
+        self.issues.iter().filter(|i| i.is_open()).cloned().collect()
+    }
+
     /// The synced issues that a PR closes or that mention it, from their
     /// linked and mentioned PRs: no GitHub call.
     pub fn about_pull(&self, repo: &str, number: i64, url: &str) -> Vec<crate::pull_page::LocalIssue> {

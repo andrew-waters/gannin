@@ -547,6 +547,7 @@ impl MarraView {
                 cx.notify();
             }),
             Act::Confirm(id, send) => self.marra.update(cx, |m, cx| m.confirm(id, send, cx)),
+            Act::BlueprintGate(run_id, approved) => self.marra.update(cx, |m, cx| m.decide_blueprint_gate(run_id, approved, cx)),
             Act::Reply(errand, action) => {
                 self.marra.update(cx, |m, cx| {
                     if let Some(e) = m.errands.iter_mut().find(|e| e.saved.id == errand) {
@@ -2088,6 +2089,8 @@ impl MarraView {
             });
         let row = |todo: crate::todos::Todo, cx: &mut Context<Self>| {
             let (toggle_id, remove_id) = (todo.id.clone(), todo.id.clone());
+            let session_todo = todo.clone();
+            let has_session = todo.session_id.is_some();
             let is_done = todo.done.is_some();
             // What it's about, each opening where it lives.
             let mut todo_links = crate::links::parse_all(&todo.links);
@@ -2171,18 +2174,53 @@ impl MarraView {
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("todo-remove-{}", todo.id)))
                         .flex_none()
-                        .px_1()
-                        .text_sm()
-                        .text_color(theme.tertiary)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme.fg))
-                        .child("×")
-                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Remove".into())).into())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.notes.update(cx, |store, cx| store.remove_todo(&remove_id, cx));
-                        })),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .when(!is_done || has_session, |d| {
+                            let tip = if has_session { "Resume session" } else { "Open session to work on this reminder" };
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("todo-session-{}", todo.id)))
+                                    .flex_none()
+                                    .size(px(22.))
+                                    .rounded_md()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .map(|d| {
+                                        if has_session {
+                                            d.bg(theme.selected.opacity(0.15)).border_color(theme.selected.opacity(0.4)).hover(|s| s.bg(theme.selected.opacity(0.25)))
+                                        } else {
+                                            d.border_color(theme.border).hover(|s| s.bg(theme.row_selected))
+                                        }
+                                    })
+                                    .child(gpui::svg().path("icons/sparkle.svg").size(px(12.)).text_color(if has_session { theme.selected } else { theme.secondary }))
+                                    .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.into())).into())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.open_todo_session(session_todo.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("todo-remove-{}", todo.id)))
+                                .flex_none()
+                                .px_1()
+                                .text_sm()
+                                .text_color(theme.tertiary)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme.fg))
+                                .child("×")
+                                .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Remove".into())).into())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.notes.update(cx, |store, cx| store.remove_todo(&remove_id, cx));
+                                })),
+                        ),
                 )
                 .into_any_element()
         };
@@ -2240,10 +2278,21 @@ impl MarraView {
             let editor = cx.new(|cx| crate::todo_editor::TodoEditor::new(id, window, cx));
             let events = cx.subscribe(&editor, |this: &mut Self, _, event: &crate::todo_editor::TodoEvent, cx| match event {
                 crate::todo_editor::TodoEvent::Open(link) => this.open_link(link.clone(), cx),
+                crate::todo_editor::TodoEvent::OpenSession(id) => {
+                    if let Some(todo) = this.notes.read(cx).todo(id).cloned() {
+                        this.open_todo_session(todo, cx);
+                    }
+                }
                 crate::todo_editor::TodoEvent::Removed => this.open_thread("todos".into(), cx),
             });
             self.todo_editor = Some((editor, events));
         }
+    }
+
+    /// Opens or resumes a coding session for a reminder in the best matching Gannin window.
+    fn open_todo_session(&mut self, todo: crate::todos::Todo, cx: &mut Context<Self>) {
+        // After this window's update: a docked Marra's window is lent out until then.
+        cx.defer(move |cx| crate::shell::open_todo_session(todo, cx));
     }
 
     /// A note opens here; a PR or issue in the front Gannin window's drawer.

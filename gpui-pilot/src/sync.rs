@@ -224,6 +224,13 @@ pub fn sync_org(token: &str, org: &str, viewer: Option<&str>, force_full: bool, 
     write_synced(org, &Synced { at: Some(now), full_at: if report.full { Some(now) } else { previous.full_at }, lookback_days: lookback });
     finish(progress, "Saving", None);
 
+    let repos = crate::projects::harness_repos(org);
+    if !repos.is_empty() {
+        begin(progress, &["Harness"]);
+        let files = crate::harness_git::sync_org(org, |done, total| advance(progress, "Harness", done, total));
+        finish(progress, "Harness", Some(files));
+    }
+
     // The longer histories Scorecards and Activity read, each when it's due.
     let base = format!("{}:{org}", if viewer == Some(org) { "user" } else { "org" });
     crate::history::sync_people(token, org, viewer == Some(org), force_full, progress)?;

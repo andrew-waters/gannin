@@ -11,11 +11,12 @@
 //!   harness's default branch (or a pull request where it needs one),
 //!   keeping the file's other keys.
 //!
-//! Boards, the harness's branch and prompts aren't here yet.
+//! Boards and the harness's branch aren't here yet.
 
 use crate::charts::Theme;
+use crate::harness::Doc;
 use crate::issues::Tooltip;
-use crate::projects::Project;
+use crate::projects::{Project, WorkPrompt};
 use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight, SharedString, Subscription, Window};
 use serde_json::json;
 use std::collections::HashMap;
@@ -52,7 +53,16 @@ pub struct SettingsPage {
     checking: bool,
     /// What happened last, and whether it went wrong.
     note: Option<(String, bool)>,
+    /// Selected harness prompt for picking up a ticket (Work on This).
+    work_prompt: Option<WorkPrompt>,
+    /// Prompt options loaded from the org's harnesses' `prompts/` directories.
+    harness_prompts: Vec<Doc>,
+    prompts_loading: bool,
+    picking_prompt: bool,
     generation: u64,
+    sounds: crate::sounds::SoundPrefs,
+    available_sounds: Vec<crate::sounds::NativeSound>,
+    picking_sound: Option<crate::sounds::SoundEvent>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,7 +136,14 @@ impl SettingsPage {
             saving: false,
             checking: false,
             note: None,
+            work_prompt: None,
+            harness_prompts: Vec::new(),
+            prompts_loading: false,
+            picking_prompt: false,
             generation: 0,
+            sounds: crate::sounds::prefs(),
+            available_sounds: crate::sounds::available(),
+            picking_sound: None,
             _subscriptions: subscriptions,
         };
         page.load(window, cx);
@@ -139,31 +156,42 @@ impl SettingsPage {
             self.selected = None;
             self.account_repos = None;
             self.picking = None;
+            self.picking_prompt = false;
+            self.work_prompt = None;
+            self.harness_prompts.clear();
             self.note = None;
             self.load(window, cx);
         }
     }
 
-    /// Reads the org's projects off the main thread (it runs git).
+    /// Reads the org's projects and harness prompts off the main thread (it runs git).
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(org) = self.org.clone() else {
             self.loading = false;
+            self.prompts_loading = false;
             return;
         };
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
+        self.prompts_loading = true;
+        self.work_prompt = crate::projects::work_prompt(&org);
         cx.notify();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let projects = cx.background_executor().spawn(async move { crate::projects::load(&org).projects }).await;
+            let (projects, prompts) = cx
+                .background_executor()
+                .spawn(async move { (crate::projects::load(&org).projects, crate::harness::load_prompts(&org)) })
+                .await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
                 let _ = this.update(cx, |page, cx| {
                     if page.generation != generation {
                         return;
                     }
                     page.loading = false;
+                    page.prompts_loading = false;
                     page.projects = projects;
+                    page.harness_prompts = prompts;
                     let keep = page.selected.clone().filter(|id| page.projects.iter().any(|p| &p.id == id));
                     // An edit under way survives a reload of the same project.
                     if keep.is_none() || !page.changed(cx) {
@@ -172,6 +200,36 @@ impl SettingsPage {
                     }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    fn set_work_prompt(&mut self, choice: Option<WorkPrompt>, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        self.picking_prompt = false;
+        self.work_prompt = choice.clone();
+        crate::projects::set_work_prompt(&org, choice.as_ref());
+        cx.notify();
+    }
+
+    fn reload_prompts(&mut self, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        if self.prompts_loading {
+            return;
+        }
+        let generation = self.generation;
+        self.prompts_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let prompts = cx.background_executor().spawn(async move { crate::harness::load_prompts(&org) }).await;
+            let _ = this.update(cx, |page, cx| {
+                if page.generation != generation {
+                    return;
+                }
+                page.prompts_loading = false;
+                page.harness_prompts = prompts;
+                cx.notify();
             });
         })
         .detach();
@@ -658,6 +716,340 @@ impl SettingsPage {
                     ),
             )
     }
+    fn sounds_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::sounds::{SoundEvent, SoundPrefs, VOLUME_STEPS};
+        let enabled = self.sounds.enabled;
+        let volume = self.sounds.volume;
+        let changed_from_defaults = self.sounds != SoundPrefs::default();
+        let source_hint = if cfg!(target_os = "macos") {
+            "Uses macOS system sounds in /System/Library/Sounds and custom files in ~/Library/Sounds."
+        } else {
+            "Uses system sounds in /usr/share/sounds/freedesktop/stereo and custom files in ~/.local/share/sounds."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("Sounds"))
+                    .when(changed_from_defaults, |d| {
+                        d.child(
+                            Self::button("sounds-reset", "Reset Defaults", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                page.sounds = SoundPrefs::default();
+                                page.picking_sound = None;
+                                crate::sounds::save(&page.sounds);
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        Self::button("sounds-toggle", if enabled { "On" } else { "Muted" }, enabled, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                            page.sounds.enabled = !page.sounds.enabled;
+                            crate::sounds::save(&page.sounds);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Play native sounds on this machine when PRs, reviews, or agents need you — including for sessions running on remote servers. Held during Focus mode and quiet hours (22:00–07:00).",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .when(!enabled, |d| d.opacity(0.55))
+                    .child(div().text_sm().text_color(theme.secondary).child("Volume"))
+                    .children(VOLUME_STEPS.into_iter().map(|(pct, label)| {
+                        Self::button(format!("sound-vol-{pct}"), label, volume == pct, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.sounds.volume = pct;
+                            crate::sounds::save(&page.sounds);
+                            if let Some(sample) = SoundEvent::ALL.into_iter().find_map(|e| page.sounds.sound_for(e)) {
+                                crate::sounds::preview(&sample, pct);
+                            }
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .when(!enabled, |d| d.opacity(0.55))
+                    .children(SoundEvent::ALL.into_iter().enumerate().map(|(i, event)| {
+                        let chosen = self.sounds.sound_for(event);
+                        let open = self.picking_sound == Some(event);
+                        let chosen_label = chosen.as_deref().unwrap_or("Off");
+                        let test_sound = chosen.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(i > 0, |d| d.border_t_1().border_color(theme.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(event.label()))
+                                            .child(div().text_xs().text_color(theme.secondary).child(event.description())),
+                                    )
+                                    .when_some(test_sound, |d, name| {
+                                        d.child(
+                                            Self::button(format!("sound-test-{}", event.key()), "Test", false, theme)
+                                                .tooltip(|_, cx| cx.new(|_| Tooltip("Preview this sound".into())).into())
+                                                .on_click(cx.listener(move |page, _: &ClickEvent, _, _| {
+                                                    crate::sounds::preview(&name, page.sounds.volume);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Self::button(format!("sound-pick-{}", event.key()), format!("{chosen_label} ▾"), open, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                            if page.picking_sound == Some(event) {
+                                                page.picking_sound = None;
+                                            } else {
+                                                page.available_sounds = crate::sounds::available();
+                                                page.picking_sound = Some(event);
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .when(open, |d| {
+                                let is_off = chosen.is_none();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(theme.tile)
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            Self::button(format!("sound-opt-{}-off", event.key()), "Off", is_off, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                page.sounds.set_sound(event, None);
+                                                crate::sounds::save(&page.sounds);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .children(self.available_sounds.iter().enumerate().map(|(j, native)| {
+                                            let selected = chosen.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&native.name));
+                                            let name = native.name.clone();
+                                            let label = if native.custom { format!("{} · custom", native.name) } else { native.name.clone() };
+                                            Self::button(format!("sound-opt-{}-{j}", event.key()), label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                page.sounds.set_sound(event, Some(name.clone()));
+                                                crate::sounds::save(&page.sounds);
+                                                crate::sounds::preview(&name, page.sounds.volume);
+                                                cx.notify();
+                                            }))
+                                        }))
+                                        .when(self.available_sounds.is_empty(), |d| {
+                                            d.child(div().text_xs().text_color(theme.secondary).child("No native sound files found on this machine."))
+                                        }),
+                                )
+                            })
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.tertiary).child(source_hint))
+    }
+
+    fn work_prompt_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let matched = self.work_prompt.as_ref().and_then(|sel| {
+            self.harness_prompts
+                .iter()
+                .find(|d| d.path == sel.path && sel.harness.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(&d.harness)))
+        });
+        let multi_harness = {
+            let mut harnesses: Vec<String> = self.harness_prompts.iter().map(|d| d.harness.to_lowercase()).collect();
+            harnesses.sort();
+            harnesses.dedup();
+            harnesses.len() > 1
+        };
+        let label = match (&self.work_prompt, matched) {
+            (None, _) => "None (Gannin's default)".to_string(),
+            (Some(_), Some(doc)) => doc.title.clone(),
+            (Some(sel), None) => sel.path.rsplit('/').next().unwrap_or(&sel.path).to_string(),
+        };
+        let has_selection = self.work_prompt.is_some();
+        let row = |id: String, title: String, subtitle: Option<String>, selected: bool| {
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(theme.row_selected))
+                .hover(|s| s.bg(theme.row_selected))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_sm().font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).truncate().child(title))
+                        .when_some(subtitle, |d, sub| d.child(div().text_xs().text_color(theme.secondary).truncate().child(sub))),
+                )
+                .when(selected, |d| d.child(div().flex_none().text_xs().text_color(theme.selected).child("✓")))
+        };
+
+        let picker = self.picking_prompt.then(|| {
+            let mut list = div()
+                .id("work-prompt-picker-list")
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    row(
+                        "work-prompt-none".into(),
+                        "None (Gannin's default)".into(),
+                        Some("Use only Gannin's built-in opening prompt".into()),
+                        self.work_prompt.is_none(),
+                    )
+                    .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.set_work_prompt(None, cx))),
+                )
+                .child(div().mx_2().my_1().h(px(1.)).bg(theme.border));
+
+            if self.prompts_loading && self.harness_prompts.is_empty() {
+                list = list.child(div().px_2p5().py_1p5().text_xs().text_color(theme.secondary).child("Reading harness prompts…"));
+            } else if self.harness_prompts.is_empty() {
+                list = list.child(div().px_2p5().py_1p5().text_xs().text_color(theme.secondary).child("No prompts found in the harness's prompts/ folder."));
+            } else {
+                for (i, doc) in self.harness_prompts.iter().enumerate() {
+                    let is_selected = self.work_prompt.as_ref().is_some_and(|sel| {
+                        sel.path == doc.path && sel.harness.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(&doc.harness))
+                    });
+                    let sub = match (&doc.summary, multi_harness) {
+                        (Some(sum), true) => Some(format!("{} · {sum}", doc.harness)),
+                        (Some(sum), false) => Some(sum.clone()),
+                        (None, true) => Some(format!("{} · {}", doc.harness, doc.path)),
+                        (None, false) => Some(doc.path.clone()),
+                    };
+                    let choice = WorkPrompt { path: doc.path.clone(), harness: Some(doc.harness.clone()) };
+                    list = list.child(
+                        row(format!("work-prompt-opt-{i}"), doc.title.clone(), sub, is_selected)
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.set_work_prompt(Some(choice.clone()), cx))),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .p_1p5()
+                .w(px(460.))
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .child(list)
+        });
+
+        let caption = self.work_prompt.as_ref().map(|sel| {
+            if let Some(doc) = matched {
+                let path = if multi_harness { format!("{} · {}", doc.harness, doc.path) } else { doc.path.clone() };
+                match &doc.summary {
+                    Some(sum) => div().text_xs().text_color(theme.secondary).child(format!("{path} — {sum}")),
+                    None => div().text_xs().text_color(theme.secondary).child(path),
+                }
+            } else if self.prompts_loading {
+                div().text_xs().text_color(theme.secondary).child(sel.path.clone())
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(theme.orange())
+                    .child(format!("Not in the harness right now — will still try to read {} when starting a ticket.", sel.path))
+            }
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Ticket Pickup Prompt"))
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Prompt from the harness's prompts/ folder injected when you start working on a ticket (Work on This).",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("work-prompt-toggle")
+                            .min_w(px(280.))
+                            .max_w(px(460.))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if self.picking_prompt || has_selection { theme.selected } else { theme.border })
+                            .bg(theme.tile)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.row_selected))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                page.picking_prompt = !page.picking_prompt;
+                                if page.picking_prompt {
+                                    page.reload_prompts(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                            .child(div().flex_none().text_xs().text_color(theme.secondary).child(if self.picking_prompt { "▴" } else { "▾" })),
+                    )
+                    .when(has_selection, |d| {
+                        d.child(
+                            Self::button("work-prompt-clear", "Clear", false, theme)
+                                .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.set_work_prompt(None, cx))),
+                        )
+                    }),
+            )
+            .when_some(picker, |d, p| d.child(p))
+            .when_some(caption, |d, c| d.child(c))
+    }
+
     fn agent_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = crate::agent::default_provider();
         div()
@@ -694,24 +1086,31 @@ impl Render for SettingsPage {
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .max_w(px(760.))
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Projects"))
-                .child(div().text_sm().text_color(theme.secondary).child(
-                    "A project is a harness and the code repos it's for. Its name and repos are kept in its harness; which harnesses are projects, and which is home, is this Mac's own. Home's harness also keeps the org's data: people's dates and time off, the working week, repos and people left out.",
-                ))
-                .when(self.loading && self.projects.is_empty(), |d| d.child(div().text_sm().text_color(theme.secondary).child("Reading the harnesses")))
-                .when(!self.projects.is_empty(), |d| d.child(self.projects_list(&theme, cx)))
+                .gap_5()
+                .child(self.work_prompt_section(&theme, cx))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(Self::button("add-project", "Add Project", false, &theme).tooltip(|_, cx| cx.new(|_| Tooltip("Make one of the account's repos, or one typed as owner/name, a project's harness".into())).into()).on_click(cx.listener(|page, _: &ClickEvent, window, cx| page.open_picker(Picking::Project, window, cx))))
-                        .when(self.picking == Some(Picking::Project), |d| d.child(self.picker(Picking::Project, &theme, cx))),
+                        .gap_3()
+                        .max_w(px(760.))
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Projects"))
+                        .child(div().text_sm().text_color(theme.secondary).child(
+                            "A project is a harness and the code repos it's for. Its name and repos are kept in its harness; which harnesses are projects, and which is home, is this Mac's own. Home's harness also keeps the org's data: people's dates and time off, the working week, repos and people left out.",
+                        ))
+                        .when(self.loading && self.projects.is_empty(), |d| d.child(div().text_sm().text_color(theme.secondary).child("Reading the harnesses")))
+                        .when(!self.projects.is_empty(), |d| d.child(self.projects_list(&theme, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(Self::button("add-project", "Add Project", false, &theme).tooltip(|_, cx| cx.new(|_| Tooltip("Make one of the account's repos, or one typed as owner/name, a project's harness".into())).into()).on_click(cx.listener(|page, _: &ClickEvent, window, cx| page.open_picker(Picking::Project, window, cx))))
+                                .when(self.picking == Some(Picking::Project), |d| d.child(self.picker(Picking::Project, &theme, cx))),
+                        )
+                        .when_some(self.note.clone(), |d, (note, error)| d.child(div().text_sm().text_color(if error { theme.critical() } else { theme.secondary }).child(note)))
+                        .when_some(selected, |d, project| d.child(self.details(&project, &theme, cx))),
                 )
-                .when_some(self.note.clone(), |d, (note, error)| d.child(div().text_sm().text_color(if error { theme.critical() } else { theme.secondary }).child(note)))
-                .when_some(selected, |d, project| d.child(self.details(&project, &theme, cx)))
                 .into_any_element()
         };
         div()
@@ -721,7 +1120,7 @@ impl Render for SettingsPage {
             .bg(theme.bg)
             .text_color(theme.fg)
             .p_6()
-            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(body))
+            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(self.sounds_section(&theme, cx)).child(body))
     }
 }
 
