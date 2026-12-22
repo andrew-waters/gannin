@@ -339,7 +339,8 @@ struct EngineerMenu: View {
     private static let maxHeight: CGFloat = 560
 
     var body: some View {
-        let waiting = sessions.sessions.values.filter { sessions.attention[$0.id] != nil }
+        // A session asking while its tab is in front isn't flagged, but its prompt still waits.
+        let waiting = sessions.sessions.values.filter { sessions.attention[$0.id] != nil || SessionQuestionCard.isAsking($0, in: sessions) }
             .sorted { (sessions.attention[$0.id] ?? .now) < (sessions.attention[$1.id] ?? .now) }
         let needing = watch.myPullRequests.filter { $0.needs != nil }
         let others = watch.myPullRequests.filter { $0.needs == nil }
@@ -354,14 +355,23 @@ struct EngineerMenu: View {
                     if !waiting.isEmpty {
                         section("Agents waiting on you", symbol: "sparkle", count: waiting.count, tint: .orange) {
                             ForEach(waiting) { session in
-                                MenuRow(
-                                    symbol: sessions.state(session.id) == .needsYou ? "questionmark.bubble.fill" : "text.bubble.fill",
-                                    tint: sessions.state(session.id).color,
-                                    title: session.title,
-                                    detail: "\(sessions.state(session.id).label)\(sessions.attention[session.id].map { " · \($0.formatted(.relative(presentation: .named)))" } ?? "")"
-                                ) {
-                                    sessions.show(session.id, with: openWindow)
-                                    NSApp.activate()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    MenuRow(
+                                        symbol: sessions.state(session.id) == .needsYou ? "questionmark.bubble.fill" : "text.bubble.fill",
+                                        tint: sessions.state(session.id).color,
+                                        title: session.title,
+                                        detail: "\(sessions.state(session.id).label)\(sessions.attention[session.id].map { " · \($0.formatted(.relative(presentation: .named)))" } ?? "")"
+                                    ) {
+                                        sessions.show(session.id, with: openWindow)
+                                        NSApp.activate()
+                                    }
+                                    if SessionQuestionCard.isAsking(session, in: sessions) {
+                                        MenuPrompt(session: session)
+                                            // Under the row's title, past its icon.
+                                            .padding(.leading, 36)
+                                            .padding(.trailing, 6)
+                                            .padding(.bottom, 4)
+                                    }
                                 }
                             }
                         }
@@ -553,6 +563,127 @@ struct EngineerMenu: View {
 
     static func short(_ repo: String) -> String {
         repo.split(separator: "/").last.map(String.init) ?? repo
+    }
+}
+
+/// Under a waiting session in the menu: its permission prompt, to allow or deny there, or its
+/// question, answered there when it's a lone one picking one option and in the session otherwise.
+/// Answers go as the session's own card sends them (`SessionQuestionCard`).
+private struct MenuPrompt: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(\.openWindow) private var openWindow
+    let session: CodeSession
+    /// The permission prompt's own choices, read off the terminal once it's drawn.
+    @State private var choices: [PermissionChoice] = []
+    /// The question just answered, so a second click doesn't send another answer.
+    @State private var answered: String?
+
+    var body: some View {
+        let transcript = sessions.transcripts[session.id]
+        VStack(alignment: .leading, spacing: 6) {
+            if let question = transcript?.question {
+                questionContent(question)
+            } else {
+                permissionContent(transcript?.pendingTool)
+            }
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func questionContent(_ question: SessionTranscript.Question) -> some View {
+        if question.items.count == 1, let item = question.items.first, !item.multiSelect, !item.options.isEmpty {
+            Text(item.question)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { options(item, of: question) }
+                VStack(alignment: .leading, spacing: 4) { options(item, of: question) }
+            }
+        } else {
+            Text(question.items.count == 1 ? (question.items.first?.question ?? "") : "Claude has \(question.items.count) questions.")
+                .font(.caption)
+                .lineLimit(2)
+            Button("Answer in Gannin") {
+                sessions.show(session.id, with: openWindow)
+                NSApp.activate()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func options(_ item: SessionTranscript.Question.Item, of question: SessionTranscript.Question) -> some View {
+        ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
+            let label = option.label.replacingOccurrences(of: " (Recommended)", with: "")
+            Button {
+                answered = question.id
+                sessions.answer([(item.question, label)], to: session.id)
+            } label: {
+                Text(label).lineLimit(1)
+            }
+            .help(option.description.isEmpty ? label : option.description)
+            .disabled(answered == question.id)
+        }
+    }
+
+    @ViewBuilder
+    private func permissionContent(_ tool: SessionTranscript.Event?) -> some View {
+        if let tool, !tool.text.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                if case .tool(let name) = tool.kind {
+                    Text(name).font(.caption.weight(.semibold))
+                }
+                Text(tool.text)
+                    .font(.caption.monospaced())
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+        }
+        // A choice that doesn't ask again can name the command, too long for a row in the menu,
+        // so the buttons stack when they don't fit across.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                permissionButtons
+            }
+            VStack(alignment: .trailing, spacing: 4) { permissionButtons }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .task(id: tool?.id) {
+            choices = []
+            // The prompt can take a moment to draw after the hook that flags it.
+            for _ in 0..<6 {
+                let found = sessions.permissionChoices(for: session.id)
+                if !found.isEmpty {
+                    choices = found
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+
+    /// As on the session's card: Deny, the prompt's choices between its first and last (the last
+    /// is a "No", which Deny covers), then its first.
+    @ViewBuilder
+    private var permissionButtons: some View {
+        Button("Deny") { sessions.sendKeys("\u{1B}", to: session.id) }
+            .help("Esc: say no, then tell claude what to do instead")
+        ForEach(choices.dropFirst().dropLast()) { choice in
+            Button { sessions.approvePermission(choice.number, for: session.id) } label: {
+                Text(choice.label).lineLimit(1)
+            }
+            .help(choice.label)
+        }
+        Button { sessions.approvePermission(choices.first?.number ?? 1, for: session.id) } label: {
+            Text(choices.first?.label ?? "Allow").lineLimit(1)
+        }
+        .buttonStyle(.borderedProminent)
+        .help("Return, on the prompt's first choice")
     }
 }
 

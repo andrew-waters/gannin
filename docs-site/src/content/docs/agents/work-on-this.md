@@ -54,6 +54,8 @@ When Claude asks a question, the question and its options float over the termina
 
 A session that moves to Needs you, or finishes its turn while you aren't looking at its tab, is flagged: its tab is marked, the Dock icon counts it, and a notification opens the tab. Notifications follow Settings › General › Agent (Notify when a session needs you). The tab bar's waiting count, or ⇧⌘J, goes to the session that has waited longest.
 
+Gannin's menu bar window lists every session waiting on you, from every org, under Agents waiting on you. One waiting on a permission prompt shows the command with Deny and the prompt's own choices, to answer it there without opening the session. A single question with one answer to pick shows its options as buttons; several questions, or one that takes more than one answer, have Answer in Gannin, which opens the session. Click a session's name to open it.
+
 ## Finishing
 
 Once every PR is merged or closed, or the session has been idle for three days, Finish and Clean Up removes its worktrees and forgets the session. Forget removes it without cleaning up.
