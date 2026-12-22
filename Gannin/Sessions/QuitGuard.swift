@@ -79,13 +79,18 @@ final class GanninAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     }
 
     /// Writes what is waiting to be saved and waits for it to land: the
-    /// session list, and the PR and issue stores, whose files are written
-    /// off the main actor. SIGTERM exits without posting
-    /// `applicationWillTerminate`, so both ways out come here.
+    /// session list, the PR and issue stores and the workload snapshots,
+    /// whose files are written off the main actor. SIGTERM exits without posting
+    /// `applicationWillTerminate`, so both ways out come here. Also stops the
+    /// processes of local review rounds (after the save, which keeps them
+    /// `running` so the next launch runs them again).
     private static func flushSaves() {
         sessions?.flushSave()
+        sessions?.stopLocalRoundsForQuit()
         PullRequestStore.shared.flush()
         SharedIssueStore.shared.flush()
+        // After the stores, so the file never lists PRs they haven't written.
+        OrgSnapshotCache.shared.flush()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

@@ -134,7 +134,7 @@ struct RDSettingsSection: View {
             }
             .task { await projects.loadBoards(org: org) }
             if number != 0 {
-                let fields = projects.cache(org: org, number: number)?.board.fields.filter { $0.dataType == "SINGLE_SELECT" }
+                let fields = projects.board(org: org, number: number)?.fields.filter { $0.dataType == "SINGLE_SELECT" }
                 Picker("Field", selection: Binding {
                     field
                 } set: { newField in

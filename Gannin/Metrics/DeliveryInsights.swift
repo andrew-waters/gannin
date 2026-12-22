@@ -356,7 +356,7 @@ enum WeeklyDigest {
         lines.append("- \(metrics.merged.count) PRs merged\(previous.map { ", \($0.merged) the week before" } ?? "")")
         lines.append("- Cycle time median \(duration(metrics.cycleTime.median))\(previous.map { ", was \(duration($0.cycleTime.median))" } ?? "")")
         lines.append("- First review median \(duration(metrics.timeToFirstReview.median))\(previous.map { ", was \(duration($0.timeToFirstReview.median))" } ?? "")")
-        if !metrics.mergedWithoutReview.isEmpty { lines.append("- \(metrics.mergedWithoutReview.count) merged without review") }
+        if metrics.mergedWithoutReviewCount > 0 { lines.append("- \(metrics.mergedWithoutReviewCount) merged without review") }
         for goal in goals {
             lines.append("- Goal, \(goal.name.lowercased()): \(goal.actual) against \(goal.target)\(goal.onTrack == false ? " (off track)" : goal.onTrack == true ? " (on track)" : "")")
         }
@@ -553,13 +553,13 @@ struct DigestSheet: View {
 
     private func build() -> String {
         guard let history = metricsStore.history(for: org) else { return "No metrics yet." }
-        let snapshot = orgs.snapshot(for: org)
+        let members = orgs.members(for: org)
         let config = configs.config(for: org)
-        let metrics = OrgMetrics(history: history, window: MetricsWindow(code: 7), team: team, members: snapshot?.members ?? [], hidden: hidden.keys, config: config)
+        let metrics = OrgMetrics(history: history, window: MetricsWindow(code: 7), team: team, members: members, hidden: hidden.keys, config: config)
         let actions = actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: 7), config: config) }
         return WeeklyDigest.markdown(
             org: orgs.org(login: org)?.displayName ?? org, metrics: metrics, issues: issueStore.history(for: org), config: config,
-            actions: actions, people: peopleDates.all(in: org), members: snapshot?.members ?? [],
+            actions: actions, people: peopleDates.all(in: org), members: members,
             goals: config.goals?.targets(for: team).results(for: metrics) ?? []
         )
     }

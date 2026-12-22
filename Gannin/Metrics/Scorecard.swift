@@ -793,7 +793,7 @@ struct ScorecardView: View {
         let usesMetrics = measurables.contains { !$0.isManual }
         let earliest = earliest(measurables)
         let periods = resolution.periods(count: range, earliest: earliest)
-        let teams = orgs.snapshot(for: org)?.teams ?? []
+        let teams = orgs.teams(for: org)
         VStack(spacing: 0) {
             bar(all, ofCadence: ofCadence, teams: teams)
             Divider()
@@ -812,7 +812,7 @@ struct ScorecardView: View {
             } else {
                 let history = metricsStore.history(for: org)
                 let sources = Scorecard.Sources(
-                    openPullRequests: orgs.snapshot(for: org)?.openPullRequests ?? [],
+                    openPullRequests: orgs.openPullRequests(for: org),
                     runs: actionsStore.history(for: org).map { Array($0.runs.values) },
                     defaultBranches: actionsStore.history(for: org)?.repositories.compactMapValues(\.defaultBranch) ?? [:],
                     issues: issueStore.history(for: org),
@@ -922,7 +922,7 @@ struct ScorecardView: View {
                 .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
             return orgSection + teamSections
         case .owner:
-            let members = orgs.snapshot(for: org)?.members ?? []
+            let members = orgs.members(for: org)
             let byOwner = Dictionary(grouping: measurables) { $0.owner ?? "" }
             let owned = byOwner.filter { !$0.key.isEmpty }
                 .map { login, items in Section(title: members.first { $0.login == login }?.displayName ?? login, symbol: "person.crop.circle", measurables: items) }
@@ -1031,7 +1031,7 @@ struct ScorecardView: View {
     @ViewBuilder
     private func ownerMenu(_ measurables: [Measurable]) -> some View {
         let counts = Dictionary(grouping: measurables.filter { matches($0, except: "owner") }) { $0.owner ?? "" }.mapValues(\.count)
-        let members = orgs.snapshot(for: org)?.members ?? []
+        let members = orgs.members(for: org)
         let me = auth.viewer?.login
         let leading = [
             me.flatMap { me in counts[me].map { FilterOption(value: me, title: "Me", count: $0) } },
@@ -1059,7 +1059,7 @@ struct ScorecardView: View {
                 headerRow(data.periods)
                 ForEach(section.measurables) { measurable in
                     Divider()
-                    MeasurableRow(org: org, measurable: measurable, data: data, members: orgs.snapshot(for: org)?.members ?? [], teamName: teamName(measurable), sticky: sticky) {
+                    MeasurableRow(org: org, measurable: measurable, data: data, members: orgs.members(for: org), teamName: teamName(measurable), sticky: sticky) {
                         editing = measurable
                     }
                 }
@@ -1073,7 +1073,7 @@ struct ScorecardView: View {
 
     private func teamName(_ measurable: Measurable) -> String? {
         guard grouping != .team, let slug = measurable.team else { return nil }
-        return orgs.snapshot(for: org)?.teams.first { $0.slug == slug }?.name ?? slug
+        return orgs.teams(for: org).first { $0.slug == slug }?.name ?? slug
     }
 
     private func headerRow(_ periods: [DateInterval]) -> some View {

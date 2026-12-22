@@ -617,7 +617,7 @@ struct NewQuickChangeView: View {
     }
 
     private func boardDefinition(_ workflow: IssueWorkflow) -> Board? {
-        workflow.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        workflow.projectNumber.flatMap { projects.board(org: org, number: $0) }
     }
 
     /// The board's first Status option that counts as in progress.

@@ -10,6 +10,7 @@ paths:
 
 ## Providers (`Gannin/Agents/`)
 - Never run claude from a feature directly: start a session through `CodeSession.agent` (`InteractiveProvider`) and ask one-off questions through `AgentProviders.asking`, so another provider can take its place.
+- The one exception is a reviewer of a worktree (a local review's Claude Code step), which runs through `ClaudeCodeProvider.reviewScript`: `ask` runs in a folder of its own, so it can't see the worktree, and neither it nor `oneShotCommand` has a copy, time limit or cancel. Never run that reviewer in the worktree itself. Its git allow rules let `git diff --output=` write files, so "can't edit" rests on the throwaway copy (`WorktreeCopy`), as it does for pair review's extras.
 - The Claude provider's start scripts, settings and sandbox scripts are pinned byte for byte by `ProviderSnapshotTests` (`GanninTests/Snapshots/`). Change one only on purpose: delete its snapshot, run the test once to write it, and read the diff before committing.
 - `CodeSession.provider` nil means Claude Code. Decode it with `try?`, so a provider a newer build knows doesn't lose the session.
 
@@ -36,5 +37,12 @@ paths:
 - Never make the session's folder from the upload: the start script takes an existing folder for a checkout, and a harness clone needs an empty one. Retry on start instead (`retryAttachments`).
 - Mark one sent only when `submit(_:withAttachmentsTo:)` has put a prompt naming it in the terminal.
 
+## Pull request order
+- Keep `SessionBrief.dependsOnNote` (the "Depends on" line sessions are told to write) matching what `PullRequestDependencies.written` reads: a session that writes a form the reader skips shows no order, with nothing to say why.
+- Never infer a dependency from a mention of a PR number or from branch names across repos: the order is shown as fact and a guessed one would send people to merge in the wrong order.
+- Never say in a list (the Inbox's stack icon, `stackNotes`) that a PR waits for one that isn't in the list: its state isn't known, and a "Depends on #12" for a PR that merged long ago would mark a PR as stacked for good. The session PRs pane shows it, as it holds its PRs' states.
+
+- Start a stack's reviews one at a time, each after the one before has a result (`startStackReviews`): a review's brief carries the findings the earlier ones gave, and starting them together would brief every one with none. Walk a stack only up from the start and down from the start (`ReviewStack.walk`), never down from an ancestor, or siblings come in. Stack lookups are reads; Review Stack posts nothing.
+
 ## Testing
-`SessionModeTests` covers mode parsing, `TranscriptReader`'s permission mode and `TerminalKeys.encode`; `SessionRulesTests` covers session rules; `SessionAttachmentsTests` covers attachment names, paths, the upload script and the prompt. Nothing covers the copy to a box, `SessionTerminal.press` or the rest of transcript parsing (Activity, cost, questions, plans); check those by hand in a running session.
+`ReviewStackTests` covers the walk and the brief. `PullRequestDependenciesTests` covers reading and ordering PR dependencies. `SessionModeTests` covers mode parsing, `TranscriptReader`'s permission mode and `TerminalKeys.encode`; `SessionRulesTests` covers session rules; `SessionAttachmentsTests` covers attachment names, paths, the upload script and the prompt. Nothing covers the copy to a box, `SessionTerminal.press` or the rest of transcript parsing (Activity, cost, questions, plans); check those by hand in a running session.

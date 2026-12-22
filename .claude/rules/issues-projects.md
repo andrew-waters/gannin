@@ -19,6 +19,7 @@ paths:
 - Refetch open issues in full hourly or on Full Refresh only (`refetchOpen`): board moves don't touch `updatedAt`. Reading boards needs the `project` scope.
 - Unreadable outside repos come from the workload snapshot (`unreadableRepos`), never a fresh GitHub call. Until it has loaded, treat readability as unknown and skip the repo that round (`outsideRepoPlan`), so nothing is pruned on a guess.
 - Pages that let outside repos through use `repoExclusion`; Issue flow, Investments, Recap, Scorecards, Standup and the Weekly Digest call `excludesForIssueHistoryPages` so `outsideReposNotice` stays accurate. Keep new pages on the right side of that split.
+- Never copy an org's `IssueHistory` out of its `IssueHistoryBox` and write it back, or put a new box in for an org that already has one: the copy-out invalidates every reader of every org, and a new box leaves views reading the old one stale. Edit in place (`change`, `rewriteFieldValues`) and assign a fetched or loaded history through `setHistory`.
 - `PullRequest.changedFiles` stays optional so old caches load (`lacksFileCounts`, `filledChangedFiles` backfill them).
 
 ## Images on issues
@@ -30,10 +31,11 @@ paths:
 - Never draw `BoardTableView`'s rows with `StatsTable`: it builds every row at once, which froze the app for seconds on a board of thousands of items. Rows stay in the one lazy stack, flattened by `BoardTableModel`. Its header, cell framing and row look are a copy of `StatsTable`'s, so change both when one changes.
 - Keep `BoardTableView`'s rows and headers as their own `Equatable` views applied with `.equatable()`, with only plain values in `==` and the closures left out: a row drawn by a method in `body`, or compared through a closure, re-runs on every table change. Cells are concrete views, never `AnyView`.
 - Read and write the board cache through `ProjectStore.loadCached` and `save` only: they decode and encode off the main actor, one write per board at a time. `clear` goes through `BoardCacheFiles.reset`, which stops a write started before it landing after it; a write still waiting is flushed at quit. The `BoardCache` types are `nonisolated` so they can encode there.
+- Never replace a board's `BoardCacheBox` (or an org's `IssueHistoryBox`) with a new one: views already reading it stop updating. Edit it in place (`editItems`, `edit`) and assign a fetched or loaded value through `setCache` / `setHistory`. A view that shows only a board's fields or views reads `board(org:number:)`: `cache(org:number:)` reads the items and redraws on every item edit.
 
 ## Markdown
 - `MarkdownText` rewrites HTML tag names only, never inside code.
 
 ## Testing
-- Covered: `BoardTableModelTests` (the table's flattening, grouping and sort), `BoardTableColumnTests` (the table's columns, their widths and sort keys), `IssueHistoryOutsideRepoTests`, `OutsideRepo*Tests`, `UnreadableReposTests`, `IssueImagesTests`, `PrioritySchemeTests`, `FieldViewFiltersTests` (how a view's filters combine).
+- Covered: `BoardTableModelTests` (the table's flattening, grouping and sort), `BoardTableColumnTests` (the table's columns, their widths and sort keys), `IssueHistoryOutsideRepoTests`, `OutsideRepo*Tests`, `UnreadableReposTests`, `IssueImagesTests`, `PrioritySchemeTests`, `FieldViewFiltersTests` (how a view's filters combine), `IssueStoreObservationTests` and `ProjectStoreObservationTests` (what an edit invalidates).
 - Not covered: the rest of FieldViews, board writes, `IssueWorkflow`; check by hand in the app.

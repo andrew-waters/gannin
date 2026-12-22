@@ -200,9 +200,12 @@ enum SessionScript {
 
     /// The start script's line writing `ready-for-review` into the folder's
     /// `.gannin` (`folder`, a shell expression), for an issue's own session
-    /// only. Ends with a newline, as it's laid in before the next line.
+    /// only, and not one whose local review's reviewers take the place of the
+    /// second agent (`CodeSession.gateReplacesPairReview`, known before the
+    /// session starts): it has nothing to ask. Ends with a newline, as it's
+    /// laid in before the next line.
     private static func readyForReviewStep(_ session: CodeSession, directory: String, into folder: String) -> String {
-        guard session.canPairReview else { return "" }
+        guard session.canPairReview, !session.gateReplacesPairReview else { return "" }
         let script = Data(readyForReview(session, directory: directory).utf8).base64EncodedString()
         return "printf %s \(script) | base64 -d > \(folder)/ready-for-review && chmod +x \(folder)/ready-for-review\n"
     }
@@ -321,6 +324,9 @@ enum SessionScript {
 /// The issue as claude first reads it: what Gannin already knows, so a
 /// session starts with the context instead of going looking for it.
 enum SessionBrief {
+    /// Gannin reads this line from a PR's description to show which PRs merge first
+    /// (`PullRequestDependencies.written`), so the wording must keep matching it.
+    static let dependsOnNote = "- When a pull request can't merge until another has (one stacked on another's branch, or changes in different repos where one must land first), put a line in its description for each one it needs, as `Depends on owner/repo#123` (or `Depends on #123` in the same repo). Gannin reads those lines to show the merge order."
     /// A plan or requirement about the issue is included whole, up to this.
     private static let maxDocumentLength = 30_000
 
@@ -421,10 +427,12 @@ enum SessionBrief {
         }
 
         lines += goalsSection(goals)
+        lines += localReviewSection(session, harness: harness)
 
         var working = ["## Working here", ""]
         // The PR step repeats the review request above so it isn't skipped. A draft is fine before the review.
-        let reviewFirst = session.canPairReview ? " Before opening it as ready for review, and before CI is run on it, run `\(session.readyForReviewScript) \"<what changed and where to look>\"` and wait for its outcome (opening it as a draft first is fine)." : ""
+        // A session whose workflow has reviewers check the work before it's pushed has no separate pair review.
+        let reviewFirst = session.canPairReview && !session.gateReplacesPairReview ? " Before opening it as ready for review, and before CI is run on it, run `\(session.readyForReviewScript) \"<what changed and where to look>\"` and wait for its outcome (opening it as a draft first is fine)." : ""
         if session.isInHarness, let harnessPath = session.harnessPath, let harnessRepo = session.harnessRepo {
             let folder = ".worktrees/\(session.branch)"
             // Where linked PRs were opened: likely where the code is.
@@ -448,7 +456,7 @@ enum SessionBrief {
                     : "  If the branch already exists, leave out `-b` and `origin/HEAD`. If a repo isn't under `projects/` yet, clone it there first with `gh repo clone <owner>/<name> projects/<name>`.",
                 "- If the harness has no `projects/` folder, it's the code repo too: the code is \(harnessRepo) itself. Don't work in its checkout; give it one worktree in the issue's folder the same way, with `git -C . fetch origin` and `git -C . worktree add \"$PWD/\(folder)/\(harnessRepo.split(separator: "/").last ?? "")\" -b \(session.branch) origin/HEAD`, and do everything there, the plan included.",
             ]
-            if session.canPairReview {
+            if session.canPairReview && !session.gateReplacesPairReview {
                 working.append(readyForReviewNote(session))
             }
             if !linkedRepos.isEmpty {
@@ -467,6 +475,7 @@ enum SessionBrief {
             let create = limit == .draftPR ? "a draft pull request with `gh pr create --draft`" : "a pull request with `gh pr create`"
             let createEach = limit == .draftPR ? "a draft pull request per repo with `gh pr create --draft`" : "a pull request per repo with `gh pr create`"
             let noIssueNote = session.isMaintenance ? "Routine maintenance, no issue." : "Quick change, no issue."
+            if limit != .localOnly { working.append(Self.dependsOnNote) }
             working += [
                 limit == .localOnly
                     ? "- Commit in each worktree, and stop there: this run is Local only, so don't push or open a pull request (see Scheduled run)."
@@ -479,7 +488,7 @@ enum SessionBrief {
                     ? "- Maintenance needs no plan document. Say what you changed and why in the commit messages."
                     : limit == .localOnly
                     ? "- A plan for this issue goes in its folder as `\(folder)/plan.md`, with `issues: [\(reference.reference)]` and a summary in its front matter as `\(harnessPath)/STANDARDS.md` sets out, if the harness has one (don't look for it anywhere else). This run is Local only and can't push it to the harness; whoever picks the branch up moves it in."
-                    : "- A plan for this issue goes in the harness as `plans/YYYY-MM-DD-<slug>.md` from `plans/_template.md` (older harnesses keep plans in `requirements/<module>/plans/`), with `issues: [\(reference.reference)]` and a summary in its front matter as `\(harnessPath)/STANDARDS.md` sets out, if the harness has one (don't look for it anywhere else), so Gannin links it to the issue. \(rules.pushOnlyToBranch ? "Commit it in the harness but don't push it: the session rule Push only to the session's branch blocks a push to the harness's default branch, so say in your last message that the plan's commit is waiting to be pushed. Tick" : "Commit and push it in the harness, and tick") its checkboxes off as tasks land. When the harness is the code repo, the plan goes in its worktree and ships in the same pull request, and only if the repo keeps a `plans/` folder.",
+                    : "- A plan for this issue goes in the harness as `plans/YYYY-MM-DD-<slug>.md` from `plans/_template.md` (older harnesses keep plans in `requirements/<module>/plans/`), with `issues: [\(reference.reference)]` and a summary in its front matter as `\(harnessPath)/STANDARDS.md` sets out, if the harness has one (don't look for it anywhere else), so Gannin links it to the issue. \(rules.pushOnlyToBranch ? "Commit it in the harness but don't push it: the session rule Push only to the session's branch blocks a push to the harness's default branch, so say in your last message that the plan's commit is waiting to be pushed. Tick" : "Commit and push it in the harness, and tick") its checkboxes off as tasks land.\(session.wantsGate && !rules.pushOnlyToBranch ? " The local review covers the worktree, not the harness, so a push from the harness isn't reviewed and is held until the person running the session lets it through with Push Anyway in the Local review section of the Activity pane: don't push it again meanwhile, say in your reply that it is waiting, and you'll be told when it can go." : "") When the harness is the code repo, the plan goes in its worktree and ships in the same pull request, and only if the repo keeps a `plans/` folder.",
                 "- `\(folder)/.gannin/` is Gannin's (this brief and the session's hooks). `.worktrees/` and `projects/` are kept out of the harness's git.",
                 "",
             ]
@@ -488,10 +497,11 @@ enum SessionBrief {
             if session.repo != reference.repo {
                 working.append("- The issue lives in \(reference.repo), which holds issues rather than code.")
             }
-            if session.canPairReview {
+            if session.canPairReview && !session.gateReplacesPairReview {
                 working.append(readyForReviewNote(session))
             }
             working.append("- When the change is ready, open a pull request with `gh pr create` and put \"Closes \(session.closingReference)\" in its body so it links to the issue.\(reviewFirst)")
+            working.append(Self.dependsOnNote)
             if let harness {
                 working.append("- A plan's checkboxes are ticked off as its tasks land. The plan is in \(harness.repo), not this worktree.")
             }
@@ -519,6 +529,97 @@ enum SessionBrief {
             "The project's goals, from its scorecard in Gannin. The team watches these numbers, so keep them in mind as you work. They're guidance, not rules: when the issue is better served by setting one aside (a change that can't be made smaller, say), do, and say which goal and why in the pull request's description, under Why. Don't set one aside without saying so.",
             "",
         ] + goals + [""]
+    }
+
+    /// What the session is told about the checks on its work before a push
+    /// (`LocalReview`): the commands that must pass, run as written, and who
+    /// reviews. Nothing for a session whose pushes aren't gated. A personal
+    /// specialist is "a reviewer", as the brief is kept in the harness. A
+    /// reviewer's finding holds the push as `LocalReview.assess` decides: a
+    /// blocker or major (every finding of a reviewer set to hold on all)
+    /// holds it while any reviewer step has a round left after the current
+    /// one, whichever reviewer raised it, a provider Gannin doesn't know
+    /// included (its rounds run out like any other's). With no reviewer
+    /// having a second round, none holds it.
+    ///
+    /// It is asked of the session before its claude has started
+    /// (`wantsGate`, not `gatesPushes`, which needs the hook's settings
+    /// written, and they are written after the brief).
+    static func localReviewSection(_ session: CodeSession, harness: HarnessIndex?) -> [String] {
+        guard session.wantsGate else { return [] }
+        let steps = session.localReviewSteps
+        let commands = steps.filter(\.isCommand).compactMap(\.command).map { "- `\($0)`" }
+        let specialists = harness?.specialists ?? [:]
+        let reviewing = steps.filter { !$0.isCommand }
+        func name(_ step: AgentStep, article: String) -> String {
+            step.namesPersonalSpecialist ? "\(article) reviewer" : LocalReviewRunner.participant(for: step, specialists: specialists).label
+        }
+        // A step on a provider Gannin doesn't know (by the step's own name, or
+        // its specialist's when the harness is at hand) fails every round.
+        func runs(_ step: AgentStep) -> Bool { LocalReviewRunner.canRun(step, specialists: specialists) }
+        let reviewers = reviewing.filter(runs).map { "- " + name($0, article: "A") }
+        let cannotRun = reviewing.filter { !runs($0) }.map { "- " + name($0, article: "A") }
+        // What holds the push: a failing command, and a reviewer's blockers and
+        // majors, or all its findings when it is set to hold on every one.
+        let canHold = reviewing.contains { LocalReview.rounds(of: $0) > 1 }
+        let holdsAll = reviewing.filter { $0.holds == "all" }
+        let failing = commands.isEmpty ? "" : "A failing command holds the push. "
+        let findings: String
+        if reviewing.isEmpty {
+            findings = ""
+        } else if !canHold {
+            findings = "A reviewer's findings come to you as suggestions: none holds the push. "
+        } else if holdsAll.count == reviewing.count {
+            findings = "Every finding a reviewer raises holds the push while any reviewer has a round left, minors and nits too. "
+        } else if holdsAll.isEmpty {
+            findings = "A blocker or a major a reviewer raises holds the push while any reviewer has a round left; minors and nits are suggestions. "
+        } else {
+            let names = holdsAll.map { name($0, article: "a") }.joined(separator: ", ")
+            findings = "A blocker or a major a reviewer raises holds the push while any reviewer has a round left, and so does every finding of \(names), minors and nits too; other minors and nits are suggestions. "
+        }
+        // A failing command is made to pass; explaining it to the check clears
+        // nothing, so "say why not" is only for a reviewer's finding.
+        var todo: [String] = []
+        if !commands.isEmpty { todo.append("make a failing command pass") }
+        if canHold { todo.append("fix what a reviewer holds the push for, or say why not") }
+        let action = todo.isEmpty ? "" : "To get a held push through, \(todo.joined(separator: " and ")), commit, then push again. "
+        let pairReview = session.gateReplacesPairReview ? "There's no separate request for a second agent's review. " : ""
+        var lines = [
+            localReviewHeading,
+            "",
+            ("Gannin checks your work on this Mac before it's pushed or a pull request is opened: `git push`, `gh pr create` and `gh pr ready` are held until it's clear. It looks at the worktree as it stands, so commit what you mean to push first: while the worktree has changes that aren't committed, nothing is cleared. When one is held, wait: the check's findings come to you here, and so does a note when a reviewer didn't answer. \(failing)\(findings)\(action)\(pairReview)").trimmingCharacters(in: .whitespaces),
+            "",
+        ]
+        if !commands.isEmpty {
+            lines += ["These must pass, run in the worktree exactly as written; run them yourself as you work:", ""] + commands + [""]
+        }
+        if !reviewers.isEmpty {
+            lines += ["These review the change first:", ""] + reviewers + [""]
+        }
+        if !cannotRun.isEmpty {
+            lines += ["These name a provider Gannin can't run, so they review nothing:", ""] + cannotRun + [""]
+        }
+        return lines
+    }
+
+    /// The heading of the brief's local review section.
+    static let localReviewHeading = "## Before you push"
+
+    /// `brief` without its local review section. A helper's brief is copied
+    /// from its parent's, but a helper's pushes aren't held (it has no hook),
+    /// and the section would tell it they are.
+    static func withoutLocalReview(_ brief: String) -> String {
+        var kept: [Substring] = []
+        var inSection = false
+        for line in brief.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line == localReviewHeading[...] {
+                inSection = true
+            } else if inSection, line.hasPrefix("## ") {
+                inSection = false
+            }
+            if !inSection { kept.append(line) }
+        }
+        return kept.joined(separator: "\n")
     }
 
     /// What a goal on the metric asks of a change, or nil for one a change

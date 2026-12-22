@@ -8,6 +8,34 @@ final class MessageDraft {
     var text = ""
 }
 
+/// The harness's prompts offered in a session, as a section of the prompts
+/// menu; nothing when it offers none. Building `HarnessPromptLibrary` reads
+/// every document of the harness, so this is a view of its own that takes only
+/// the values deciding the list: it is built when those or the harness index
+/// change, not each time the composer re-runs (which a transcript update
+/// causes).
+private struct TeamPromptsSection: View {
+    @Environment(SessionStore.self) private var sessions
+    let sessionID: UUID
+    let org: String
+    let harnessRepo: String
+
+    var body: some View {
+        let library = sessions.promptLibrary(org: org, setup: HarnessConfig(repo: harnessRepo))
+        let offered = library.offered(for: .session)
+        if !offered.isEmpty {
+            Section("The team's prompts") {
+                ForEach(offered) { prompt in
+                    Button(prompt.title) {
+                        guard let session = sessions.sessions[sessionID] else { return }
+                        sessions.submit(library.message(for: prompt, values: sessions.promptValues(for: session)), to: sessionID)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The bar under a session's terminal: a box to tell it something (sent as a prompt, queued if it's
 /// busy), with thumbnails of the attachments going with it; saved prompts (⌃1 to ⌃9); Esc to stop it; how full its context
 /// is, with /compact; and how its last test or build went.
@@ -16,7 +44,9 @@ struct SessionComposer: View {
     let session: CodeSession
     /// The side panel's toggle, when the tab has one.
     var panelShown: Binding<Bool>?
-    @State private var snippets = PromptSnippet.saved
+    /// Read in `onAppear`: a default of `PromptSnippet.saved` here would decode
+    /// the saved prompts from UserDefaults each time the parent builds this view.
+    @State private var snippets: [PromptSnippet] = []
     @FocusState private var focused: Bool
 
     private var draft: MessageDraft { sessions.messageDraft(for: session.id) }
@@ -24,7 +54,6 @@ struct SessionComposer: View {
     var body: some View {
         @Bindable var draft = draft
         let running = sessions.isRunning(session.id)
-        let transcript = sessions.transcripts[session.id]
         let attaching = !sessions.staged(in: session.id).isEmpty
         VStack(spacing: 0) {
             StagedAttachmentsStrip(session: session)
@@ -47,11 +76,8 @@ struct SessionComposer: View {
                 .buttonStyle(.borderless)
                 .disabled(!running || sessions.state(session.id) != .working)
                 .help("Stop claude mid-turn (Esc), to say something else")
-                modeControl(running: running, asking: transcript?.question != nil)
-                if let transcript {
-                    if let check = transcript.lastCheck { checkBadge(check) }
-                    contextGauge(transcript, running: running)
-                }
+                ComposerModeControl(sessionID: session.id)
+                ComposerTranscriptStatus(sessionID: session.id)
                 if let panelShown {
                     Button {
                         panelShown.wrappedValue.toggle()
@@ -85,13 +111,8 @@ struct SessionComposer: View {
                     button
                 }
             }
-            let library = session.harnessRepo.map { sessions.promptLibrary(org: session.org, setup: HarnessConfig(repo: $0)) }
-            if let library, !library.offered(for: .session).isEmpty {
-                Section("The team's prompts") {
-                    ForEach(library.offered(for: .session)) { prompt in
-                        Button(prompt.title) { sessions.submit(library.message(for: prompt, values: sessions.promptValues(for: session)), to: session.id) }
-                    }
-                }
+            if let repo = session.harnessRepo {
+                TeamPromptsSection(sessionID: session.id, org: session.org, harnessRepo: repo)
             }
             Divider()
             SettingsLink { Text("Edit Prompts") }
@@ -105,16 +126,24 @@ struct SessionComposer: View {
         .disabled(!enabled)
         .help("Send a saved prompt (⌃1 to ⌃9). Edit them in Settings.")
     }
+}
 
-    /// Attended or Unattended, as claude's footer shows it, switching the
-    /// running session by Shift+Tab (`SessionStore.switchMode`). Not while
-    /// claude is asking something: Leave Unattended on its card does that.
-    @ViewBuilder
-    private func modeControl(running: Bool, asking: Bool) -> some View {
-        let mode = sessions.modes[session.id]
-        let switching = sessions.switchingMode.contains(session.id)
-        let unavailable = sessions.autoUnavailable(session.id)
-        let note = sessions.modeNotes[session.id]
+/// Attended or Unattended, as claude's footer shows it, switching the
+/// running session by Shift+Tab (`SessionStore.switchMode`). Not while
+/// claude is asking something: Leave Unattended on its card does that. A view
+/// of its own so the mode, transcript and state it reads re-run only it, not
+/// the composer's text box.
+private struct ComposerModeControl: View {
+    @Environment(SessionStore.self) private var sessions
+    let sessionID: UUID
+
+    var body: some View {
+        let running = sessions.isRunning(sessionID)
+        let asking = sessions.transcripts[sessionID]?.question != nil
+        let mode = sessions.modes[sessionID]
+        let switching = sessions.switchingMode.contains(sessionID)
+        let unavailable = sessions.autoUnavailable(sessionID)
+        let note = sessions.modeNotes[sessionID]
         Menu {
             modeItem(.default, current: mode)
             modeItem(.auto, current: mode)
@@ -144,13 +173,13 @@ struct SessionComposer: View {
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .fixedSize()
-        .disabled(!running || switching || asking || sessions.state(session.id) == .needsYou)
+        .disabled(!running || switching || asking || sessions.state(sessionID) == .needsYou)
         .help(modeHelp(mode, note: note))
     }
 
     private func modeItem(_ target: ClaudeMode, current: ClaudeMode?) -> some View {
         Button {
-            Task { await sessions.switchMode(session.id, to: target) }
+            Task { await sessions.switchMode(sessionID, to: target) }
         } label: {
             if current == target {
                 Label(target.label, systemImage: "checkmark")
@@ -169,6 +198,22 @@ struct SessionComposer: View {
         }
         return [now, note].compactMap { $0 }.joined(separator: "\n")
     }
+}
+
+/// How claude's last test or build went, and how full its context is. A view
+/// of its own so the transcript it reads (which changes with every turn)
+/// re-runs only it, not the composer's text box. Shows nothing until the
+/// session has a transcript.
+private struct ComposerTranscriptStatus: View {
+    @Environment(SessionStore.self) private var sessions
+    let sessionID: UUID
+
+    var body: some View {
+        if let transcript = sessions.transcripts[sessionID] {
+            if let check = transcript.lastCheck { checkBadge(check) }
+            contextGauge(transcript, running: sessions.isRunning(sessionID))
+        }
+    }
 
     private func checkBadge(_ check: SessionTranscript.Check) -> some View {
         Label(check.passed ? "Passed" : "Failed", systemImage: check.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
@@ -182,7 +227,7 @@ struct SessionComposer: View {
         let color: Color = share > 0.85 ? ChartPalette.critical : share > 0.7 ? .orange : .secondary
         return Menu {
             Text("\(transcript.contextTokens ?? 0) of \(transcript.contextLimit) tokens")
-            Button("Compact Now") { sessions.submit("/compact", to: session.id) }
+            Button("Compact Now") { sessions.submit("/compact", to: sessionID) }
                 .disabled(!running)
         } label: {
             HStack(spacing: 4) {

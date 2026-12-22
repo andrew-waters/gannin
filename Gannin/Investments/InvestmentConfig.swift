@@ -11,7 +11,7 @@ import Foundation
 // its parent says; choosing a category writes that label or option back
 // (after confirming), and the rules only suggest.
 
-struct InvestmentCondition: Codable, Hashable, Identifiable {
+nonisolated struct InvestmentCondition: Codable, Hashable, Identifiable {
     enum Field: String, Codable, CaseIterable, Identifiable {
         case label, title, branch, repository, author, issueType, milestone, projectField
 
@@ -76,7 +76,7 @@ struct InvestmentCondition: Codable, Hashable, Identifiable {
     }
 }
 
-struct InvestmentRule: Codable, Hashable, Identifiable {
+nonisolated struct InvestmentRule: Codable, Hashable, Identifiable {
     var id = UUID()
     var conditions: [InvestmentCondition]
 
@@ -85,7 +85,7 @@ struct InvestmentRule: Codable, Hashable, Identifiable {
     }
 }
 
-struct InvestmentCategory: Codable, Hashable, Identifiable {
+nonisolated struct InvestmentCategory: Codable, Hashable, Identifiable {
     /// Categorical colour slots in the dataviz palette's fixed order.
     static let slotCount = 8
 
@@ -108,7 +108,7 @@ struct InvestmentCategory: Codable, Hashable, Identifiable {
 }
 
 /// Where an org keeps an issue's investment category.
-enum InvestmentTracking: Codable, Hashable {
+nonisolated enum InvestmentTracking: Codable, Hashable {
     /// Rules and choices made in Gannin; nothing is written to GitHub.
     case gannin
     /// A label per category.
@@ -143,7 +143,7 @@ enum InvestmentTracking: Codable, Hashable {
     }
 }
 
-struct InvestmentConfig: Codable, Hashable {
+nonisolated struct InvestmentConfig: Codable, Hashable {
     var categories: [InvestmentCategory]
     /// Issue node ID to category ID, chosen by hand. Wins over the rules.
     /// Only when tracked in Gannin.
@@ -229,7 +229,7 @@ struct InvestmentConfig: Codable, Hashable {
 }
 
 /// The fields of an issue that conditions test.
-struct InvestmentItem {
+nonisolated struct InvestmentItem {
     var labels: [String] = []
     var title: String
     var repository: String
@@ -262,7 +262,7 @@ struct InvestmentItem {
 }
 
 /// Compiled regexes, cached: rules run over every PR on each redraw.
-private enum InvestmentRegex {
+private nonisolated enum InvestmentRegex {
     nonisolated(unsafe) private static var cache: [String: NSRegularExpression?] = [:]
 
     static func matches(_ pattern: String, _ text: String) -> Bool {
@@ -280,7 +280,7 @@ private enum InvestmentRegex {
 
 // MARK: - Presets
 
-enum InvestmentPreset: String, CaseIterable, Identifiable {
+nonisolated enum InvestmentPreset: String, CaseIterable, Identifiable {
     case balance = "Balance framework"
 
     var id: Self { self }

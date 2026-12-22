@@ -124,6 +124,7 @@ private struct ReviewMenuItem: View {
     var body: some View {
         if let reference {
             ReviewWithClaudeButton(reference: reference)
+            ReviewStackButton(reference: reference)
             ExplainPullRequestButton(reference: reference)
         }
     }
@@ -134,12 +135,8 @@ private struct ReviewMenuItem: View {
         case .pullRequestReference(let reference):
             return reference
         case .pullRequest(let id):
-            for (org, snapshot) in orgs.snapshots {
-                if let pr = snapshot.openPullRequests.first(where: { $0.id == id }) ?? snapshot.mergedPullRequests.first(where: { $0.id == id }) {
-                    return PullRequestReference(org: org, id: pr.id, number: pr.number, title: pr.title, repo: pr.repo, url: pr.url)
-                }
-            }
-            return nil
+            guard let (org, pr) = orgs.pullRequest(id: id) else { return nil }
+            return PullRequestReference(org: org, id: pr.id, number: pr.number, title: pr.title, repo: pr.repo, url: pr.url)
         default:
             return nil
         }

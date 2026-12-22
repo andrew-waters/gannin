@@ -198,7 +198,7 @@ struct IssueSheet: View {
     }
 
     private func person(_ login: String) -> Person {
-        orgs.snapshot(for: reference.org)?.members.first { $0.login == login }
+        orgs.members(for: reference.org).first { $0.login == login }
             ?? Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
     }
 

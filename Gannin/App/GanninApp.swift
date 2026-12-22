@@ -118,6 +118,7 @@ struct GanninApp: App {
                             personal: personal?.workflows(org: org, project: setup.repo) ?? AgentWorkflows())
         }
         sessions.personalSpecialists = { [weak personal] org in personal?.specialists(org: org) ?? [:] }
+        sessions.harnessSetup = { [weak orgConfigs] org, repo in orgConfigs?.config(for: org).harness(repo: repo) }
         // An Ask's org data, written when it starts or resumes.
         sessions.orgContext = { [weak orgs, weak metrics, weak issues, weak orgConfigs, weak harness, weak peopleDates, weak hidden] org, repo in
             guard let orgs, let metrics, let issues, let orgConfigs, let harness, let peopleDates, let hidden else { return [:] }

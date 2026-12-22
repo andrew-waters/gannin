@@ -118,6 +118,17 @@ struct CodeSession: Codable, Identifiable, Hashable {
     var reviewRun: ReviewRun? = nil
     /// A step of another review's run, on that step's helper.
     var reviewStep: ReviewStepReference? = nil
+    /// Where its workflow's local review stands, once it has held a push
+    /// (`LocalReviewSession.swift`).
+    var localReview: LocalReviewRun? = nil
+    /// Whether the push gate's hook was in the settings claude was last
+    /// started with (`SessionStore.wantsGate` when they were written). Nil for
+    /// a session started before it was kept, or one never started here.
+    var gateInstalled: Bool? = nil
+    /// Branches other than `branch` that were checked out when a push reached
+    /// the local review gate, so the PRs of a branch the agent made itself are
+    /// searched for too. Nil until the gate has seen one.
+    var pushedBranches: [String]? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -187,6 +198,41 @@ extension CodeSession {
         workflow = try? container.decodeIfPresent(SessionWorkflow.self, forKey: .workflow)
         reviewRun = try? container.decodeIfPresent(ReviewRun.self, forKey: .reviewRun)
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
+        localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
+        gateInstalled = try? container.decodeIfPresent(Bool.self, forKey: .gateInstalled)
+        pushedBranches = try? container.decodeIfPresent([String].self, forKey: .pushedBranches)
+    }
+
+    /// Every branch to search GitHub for this session's PRs on: its own, then
+    /// those the gate saw pushed.
+    var searchedBranches: [String] {
+        [branch] + (pushedBranches ?? []).filter { $0 != branch }
+    }
+
+    /// Branch names never recorded as pushed: a search for `head:main` matches
+    /// any PR whose head is a branch of that name, a fork's included.
+    static let unrecordedBranches: Set<String> = ["main", "master"]
+
+    /// Whether `notePushedBranch` would change the list, so a caller can skip
+    /// a save that changes nothing: a branch that isn't kept yet, or one kept
+    /// but not the newest.
+    func wouldRecord(pushedBranch pushed: String) -> Bool {
+        !pushed.isEmpty && pushed != branch && !Self.unrecordedBranches.contains(pushed) && pushedBranches?.last != pushed
+    }
+
+    /// Keeps `pushed` as the newest branch to be searched for, unless it is
+    /// the session's own, a default branch name or empty. A branch already
+    /// kept moves to the end, so one pushed again isn't the next to drop. Only
+    /// the newest `SessionPRLimits.branches - 1` are kept, so the session's
+    /// own branch and every kept one fit in one search; the oldest drops
+    /// first, as the branch just pushed is the PR that is likely missing.
+    /// Returns whether the list changed.
+    @discardableResult
+    mutating func notePushedBranch(_ pushed: String) -> Bool {
+        guard wouldRecord(pushedBranch: pushed) else { return false }
+        let others = (pushedBranches ?? []).filter { $0 != pushed }
+        pushedBranches = Array((others + [pushed]).suffix(SessionPRLimits.branches - 1))
+        return true
     }
 }
 
@@ -404,7 +450,13 @@ final class SessionStore {
     }
     /// Sessions that finished a turn or want an answer since you last looked
     /// at them, and since when: tabs marked, the Dock badge, a notification.
-    private(set) var attention: [UUID: Date] = [:]
+    /// Observed per session, so a tab's mark doesn't re-run for another's.
+    @ObservationIgnored let attention = PerSession<Date>()
+
+    /// How many open sessions are waiting on you.
+    var waitingCount: Int {
+        sessions.keys.filter { attention[$0] != nil }.count
+    }
     /// Comments on a session's diff, not yet sent to claude.
     private(set) var drafts: [UUID: [DiffComment]] = [:]
     /// Each session's message box, kept here so its text survives the
@@ -441,12 +493,15 @@ final class SessionStore {
             if changed { save() }
         }
     }
-    private(set) var states: [UUID: SessionState] = [:]
+    /// Each session's state, observed per session: a tab or composer showing
+    /// one doesn't re-run when another's changes.
+    @ObservationIgnored private let states = PerSession<SessionState>()
     /// A permission prompt's approval, sent but not yet confirmed: the
     /// tool's id just approved, so its card hides at once rather than
     /// waiting on the hook, and comes back if the state never leaves
-    /// `needsYou` (`confirmApproval`).
-    var optimisticApprovals: [UUID: String] = [:]
+    /// `needsYou` (`confirmApproval`). Observed per session, so approving in
+    /// one doesn't re-run the views of another that is also at a prompt.
+    @ObservationIgnored let optimisticApprovals = PerSession<String>()
     /// Sessions whose terminal showed a permission prompt on the last look.
     @ObservationIgnored private var promptSeen: Set<UUID> = []
     /// claude's permission mode in each session, as its terminal's footer
@@ -495,19 +550,33 @@ final class SessionStore {
     /// A review being started for a PR, by its ID, so concurrent starts for
     /// the same PR (`startReview`) share one instead of making two.
     @ObservationIgnored var startingReviews: [String: Task<CodeSession, Never>] = [:]
+    /// Stacks whose reviews are being started in order, by the first PR's ID
+    /// (`startStackReviews`).
+    @ObservationIgnored var stackReviewRuns: [String: Task<Void, Never>] = [:]
     /// What each session's transcript says, read while its terminal runs.
-    var transcripts: [UUID: SessionTranscript] = [:]
+    /// Observed per session, so one session's turn doesn't re-run the views
+    /// showing another's.
+    @ObservationIgnored let transcripts = PerSession<SessionTranscript>()
     @ObservationIgnored var readers: [UUID: any TranscriptParsing] = [:]
     @ObservationIgnored var transcriptFiles: [UUID: URL] = [:]
     @ObservationIgnored var readingTranscript: Set<UUID> = []
     @ObservationIgnored private var transcriptWaiters: [UUID: [() -> Void]] = [:]
     /// Each session's PRs, watched in the background so failing checks and
     /// new reviews flag it like a question would.
-    var pullRequestInfo: [UUID: [SessionPullRequest]] = [:]
-    var pullRequestErrors: [UUID: String] = [:]
+    /// Observed per session, so a tab or pane showing one session's PRs doesn't
+    /// re-run when another's checks change.
+    @ObservationIgnored let pullRequestInfo = PerSession<[SessionPullRequest]>()
+    /// Why a session's PRs couldn't be read. A read that works clears it, so
+    /// `PerSession` ignoring an equal write keeps that from re-running the PRs
+    /// pane each time.
+    @ObservationIgnored let pullRequestErrors = PerSession<String>()
     /// The URLs of each session's PRs its branch search found last time,
     /// which needn't be looked up by URL as well.
     @ObservationIgnored var foundBySearch: [UUID: Set<URL>] = [:]
+    /// When each session's PRs were last read, and the PR URLs it had then, so
+    /// showing its tab again soon after doesn't read them again
+    /// (`refreshPullRequests(_:unlessReadWithin:)`).
+    @ObservationIgnored var lastPullRequestRead: [UUID: (urls: [URL], at: Date)] = [:]
     /// What each session's PRs looked like at the last full look, and when,
     /// for `sessionsDue` to compare the next cheap probe with.
     @ObservationIgnored var lastFullPullRequestLook: [UUID: (fingerprints: Set<String>, at: Date)] = [:]
@@ -522,6 +591,56 @@ final class SessionStore {
     /// The extra pair reviewers turned on for a session's project; set by
     /// the app, from the user's own settings.
     @ObservationIgnored var extraReviewers: (CodeSession) -> [ExtraReviewer] = { _ in [] }
+    /// Rounds of a workflow's local review in progress, by session
+    /// (`LocalReviewSession.swift`).
+    @ObservationIgnored var localRounds: [UUID: LocalRoundInProgress] = [:]
+    /// Every `gate-requests` token read, by session, so a request is handled
+    /// once however often its file is read again.
+    @ObservationIgnored var localSeenTokens: [UUID: Set<String>] = [:]
+    /// The requests read while a round was running or being looked up, by
+    /// session, in the order they came. Each is handled when that round ends
+    /// (`localReviewNext`): none is dropped unanswered.
+    @ObservationIgnored var localQueued: [UUID: [LocalReviewGate.Request]] = [:]
+    /// The commit a round's clear verdict is being written to `gate-clear` for,
+    /// by session: Stop and Push Anyway wait it out (`SessionStore.cancelLocalReview`).
+    @ObservationIgnored var localRecording: [UUID: String] = [:]
+    /// What a Push Anyway has in flight, by session: a commit, or `elsewhere-`
+    /// and a commit, so a second press doesn't write and tell the session again.
+    /// Observed: the Local review section shows it and disables its buttons.
+    var localOverriding: [UUID: Set<String>] = [:]
+    /// The sessions with a request whose repository is being looked up and no
+    /// round yet, which the Local review section shows with a Stop. Observed,
+    /// unlike `localRounds`, which the view can't watch.
+    var localResolving: Set<UUID> = []
+    /// Told the text `sendPendingPrompt` is about to submit, which a test
+    /// can't read from a terminal it hasn't got.
+    @ObservationIgnored var pendingPromptSent: ((UUID, String) -> Void)?
+    /// Names the repository a request's directory is in (git, off the main
+    /// actor: `SessionStore.repositoryTop`); replaced in tests.
+    @ObservationIgnored var localReviewTop: @Sendable (String) async -> SessionStore.RepositoryTop = { await SessionStore.repositoryTop(of: $0) }
+    /// The harness as the user configured it (with its branch) for an org and
+    /// repo, nil if it isn't configured; set by the app. A harness read from a
+    /// branch other than the default has an index only under that branch.
+    @ObservationIgnored var harnessSetup: (String, String) -> HarnessConfig? = { _, _ in nil }
+    /// Told every session change as `update` makes it, once, with the session
+    /// as it is after; a test's way to see what changed together.
+    @ObservationIgnored var sessionChanged: ((UUID, CodeSession) -> Void)?
+    /// How a round's scripts run; a test's own.
+    @ObservationIgnored var localReviewRunner: LocalReviewRunner.Runner = LocalReviewRunner.onThisMac
+    /// Runs a script that stops what a round started (`LocalReviewRunner.cancelScripts`).
+    /// Blocks until the script is done; replaced in tests.
+    @ObservationIgnored var localReviewCancel: @Sendable (String) -> Void = { _ = ScriptRunner.run($0, place: .local) }
+    /// Writes a commit to `gate-clear` in a session's folder off the main
+    /// actor: nil when it did, else why it couldn't. Replaced in tests.
+    @ObservationIgnored var localReviewRecord: @Sendable (String, URL) async -> String? = { await SessionStore.record(clear: $0, in: $1) }
+    /// Runs a script that stops what a round started and left running when
+    /// Gannin died (`LocalReviewRunner.recoveryScript`). Replaced in tests.
+    @ObservationIgnored var localReviewRecover: @Sendable (String) async -> Void = { script in
+        await Task.detached { _ = ScriptRunner.run(script, place: .local) }.value
+    }
+    /// Stopping what rounds left running at the last launch, which a new
+    /// round waits for before it starts.
+    @ObservationIgnored var localRecovery: Task<Void, Never>?
     /// A project's agent workflows: the team's, from its harness's team
     /// data (with what's pending on top), and the user's own; set by the app.
     @ObservationIgnored var agentWorkflows: (String, HarnessConfig) -> WorkflowLibrary = { _, _ in WorkflowLibrary() }
@@ -594,11 +713,31 @@ final class SessionStore {
         files = AsyncFileWriter(directory: directory, fileURL: { _ in directory.appending(path: "Sessions.json") })
         self.saveDelay = saveDelay
         self.defaults = defaults
+        // The tags of rounds that were running when Gannin last stopped, or
+        // whose recovery was cut short by another stop, by session.
+        var interruptedRounds: [(id: UUID, tags: [String])] = []
         if let data = try? Data(contentsOf: directory.appending(path: "Sessions.json")),
            let saved = try? JSONDecoder().decode([CodeSession].self, from: data) {
             sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
                 var session = session
                 _ = session.pairing?.abandonRunningExtras("Gannin quit while it was running.")
+                // Its round died with the app. The request it was started for
+                // is still on disk, and the agent is waiting on the round's
+                // message, so forgetting the token lets that request run again,
+                // as the round it never finished.
+                if session.localReview?.status == .running {
+                    session.localReview?.interrupt()
+                    session.localReview?.requestToken = nil
+                }
+                // The scripts of a round that was running may still be. Its tag
+                // moves to `pendingRecovery`, where it stays until they have been
+                // stopped: a second crash before then must not lose it.
+                if var run = session.localReview, run.roundTag != nil || !run.pendingRecovery.isEmpty {
+                    run.pendingRecovery += run.roundTag.map { [$0] } ?? []
+                    run.roundTag = nil
+                    session.localReview = run
+                    interruptedRounds.append((session.id, run.pendingRecovery))
+                }
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
                     session.branch = Self.branchName(session.issue)
                 }
@@ -606,6 +745,24 @@ final class SessionStore {
             })
         }
         for session in sessions.values { Self.noteFolder(of: session) }
+        // What the local review owed an agent and hadn't sent (a round's
+        // message, or that its round was stopped) when Gannin last stopped
+        // stays in `LocalReviewRun.owed`; a ready claude is told it
+        // (`owesLocalReview`).
+        // What those rounds' scripts started may still be running (Gannin
+        // crashed or was killed, so nothing stopped them): stop it before a
+        // round runs the same commands again, and only then forget the tags.
+        if !interruptedRounds.isEmpty {
+            localRecovery = Task { [interruptedRounds] in
+                let recover = self.localReviewRecover
+                for (id, tags) in interruptedRounds {
+                    for tag in tags {
+                        await recover(LocalReviewRunner.recoveryScript(tagPrefix: tag))
+                        self.update(id) { $0.localReview?.pendingRecovery.removeAll { $0 == tag } }
+                    }
+                }
+            }
+        }
         SandboxCredentials.removeStoredSubscriptionToken()
         noteSandboxedHarnesses()
         reviewDrafts = sessions.compactMapValues(\.reviewDraft)
@@ -800,6 +957,7 @@ final class SessionStore {
         guard var session = sessions[id] else { return }
         change(&session)
         sessions[id] = session
+        sessionChanged?(id, session)
         save()
     }
 
@@ -815,6 +973,17 @@ final class SessionStore {
 
     func helpers(of id: UUID) -> [CodeSession] {
         sessions.values.filter { $0.parentID == id }.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    /// Every session's helpers by the session they help, each list as
+    /// `helpers(of:)` gives it. For a view that needs many sessions' helpers:
+    /// one pass here replaces a filter and sort of all sessions per session.
+    func helpersByParent() -> [UUID: [CodeSession]] {
+        var byParent: [UUID: [CodeSession]] = [:]
+        for session in sessions.values {
+            if let parent = session.parentID { byParent[parent, default: []].append(session) }
+        }
+        return byParent.mapValues { $0.sorted { $0.createdAt < $1.createdAt } }
     }
 
     func state(_ id: UUID) -> SessionState { states[id] ?? .stopped }
@@ -963,9 +1132,18 @@ final class SessionStore {
         terminals.filter(\.value.isRunning).compactMap { sessions[$0.key] }.sorted { $0.createdAt < $1.createdAt }
     }
 
-    /// Ends claude and the shell it runs in. The worktree stays.
+    /// Ends claude and the shell it runs in, and stops a local review round
+    /// under way, which nothing is left to answer. The worktree stays. The
+    /// agent was told to wait for that round's message, so it is told the round
+    /// was stopped when it next starts, not left waiting. The note is kept with
+    /// the session (`LocalReviewRun.owedMessage`), so quitting before that
+    /// start doesn't lose it.
     func end(_ id: UUID) {
+        let stopped = cancelLocalReview(id, notify: false)
         terminals[id]?.terminate()
+        if let stopped {
+            queueLocalReview("Gannin stopped its local review of \(stopped.prefix(7)) when this session ended. Push again to have it checked.", for: id)
+        }
     }
 
     /// Ends the shell left after claude exited and starts claude again,
@@ -993,12 +1171,15 @@ final class SessionStore {
         }
         if let session = sessions[id] {
             cancelRunningExtras(of: session.pairing)
+            cancelLocalReview(session.id, notify: false)
             cancelRunSteps(of: session)
             deleteSandbox(of: session)
             deleteAttachmentsOnBox((session.attachments ?? []).map(\.name), of: session)
         }
         changesPanes[id] = nil
         filesPanes[id] = nil
+        localSeenTokens[id] = nil
+        localQueued[id] = nil
         unflag(id)
         sessions[id] = nil
         // After the session is gone, so ending the terminal doesn't stop the
@@ -1019,6 +1200,7 @@ final class SessionStore {
         contextWindows[id] = nil
         transcriptFiles[id] = nil
         pullRequestInfo[id] = nil
+        lastPullRequestRead[id] = nil
         // A Design and Refine page and its web content process.
         RefinePages.forget(id)
         if besideTab == id { besideTab = nil }
@@ -1027,6 +1209,19 @@ final class SessionStore {
         // Queued behind the save above, so a kill before the folder goes
         // leaves a folder nothing refers to, never a session without one.
         files.removeFolder(Self.directory(for: id))
+    }
+
+    /// The `settings.json` text a session started on this Mac gets, `directory`
+    /// being its folder as a shell expression. The gate's hook goes in only for
+    /// a session that wants the gate, and the session keeps whether it did
+    /// (`gateInstalled`): `gatesPushes` reads that, so a session started
+    /// without the hook (a routine's, handed back to you while claude runs)
+    /// isn't treated as gated.
+    func localSettings(for session: CodeSession, directory local: String, rules: SessionRules) -> String {
+        let gated = wantsGate(session)
+        if session.gateInstalled != gated { update(session.id) { $0.gateInstalled = gated } }
+        // A sandbox's statusLine can't run the user's own command, which is on the Mac.
+        return session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: gated ? LocalReviewGate.hookCommand(directory: local) : nil)
     }
 
     func launch(_ session: CodeSession, in terminal: SessionTerminal) {
@@ -1072,7 +1267,7 @@ final class SessionStore {
                 directory: remoteDirectory,
                 script: SessionScript.start(session, root: SessionScript.shellPath(session.harnessPath ?? session.remoteWorkspace ?? Self.defaultWorkspace), directory: remoteDirectory),
                 brief: brief,
-                settings: session.agent.settings(directory: remoteDirectory, isRemote: true, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: remoteDirectory, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer),
+                settings: session.agent.settings(directory: remoteDirectory, isRemote: true, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: remoteDirectory, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer, gate: nil),
                 files: session.agent.hookScripts.merging(session.isSandboxed ? ["inner.sh": SandboxLaunch.innerScript(session)] : [:]) { $1 }
             )
             command = SessionScript.connecting(connect, to: remote)
@@ -1095,8 +1290,7 @@ final class SessionStore {
                 prepareSandbox(session, directory: real)
                 localSecrets = (session.org, real.appending(path: "secrets.env"))
             }
-            // A sandbox's statusLine can't run the user's own command, which is on the Mac.
-            try? Data(session.agent.settings(directory: local, isRemote: session.isSandboxed, allowing: Self.allowedCommands(session), rules: rules.hookCommand(directory: local, branch: session.branch), sandboxed: session.isSandboxed, concise: session.isReviewer, remoteControl: !session.isReviewer).utf8).write(to: directory.appending(path: "settings.json"))
+            try? Data(localSettings(for: session, directory: local, rules: rules).utf8).write(to: directory.appending(path: "settings.json"))
             for (name, text) in session.agent.hookScripts {
                 // Atomic, so a hook never runs a half-written script.
                 try? Data(text.utf8).write(to: directory.appending(path: name), options: .atomic)
@@ -1218,9 +1412,10 @@ final class SessionStore {
         try? await SandboxLaunch.credentials(org: org).get()
     }
 
-    /// What a session's claude runs without asking: the pair review's script.
+    /// What a session's claude runs without asking: the pair review's script,
+    /// unless the session has none (`CodeSession.gateReplacesPairReview`).
     private static func allowedCommands(_ session: CodeSession) -> [String] {
-        session.canPairReview ? [session.readyForReviewScript, "./" + session.readyForReviewScript] : []
+        session.canPairReview && !session.gateReplacesPairReview ? [session.readyForReviewScript, "./" + session.readyForReviewScript] : []
     }
 
     func changeCount(_ id: UUID) -> Int { changeCounts[id] ?? 0 }
@@ -1232,7 +1427,9 @@ final class SessionStore {
 
     /// The session waiting on you longest.
     var nextWaiting: UUID? {
-        attention.filter { sessions[$0.key] != nil }.min { $0.value < $1.value }?.key
+        sessions.keys
+            .compactMap { id in attention[id].map { (id, $0) } }
+            .min { $0.1 < $1.1 }?.0
     }
 
     private func setState(_ state: SessionState, for id: UUID) {
@@ -1253,7 +1450,7 @@ final class SessionStore {
         case .needsYou:
             let asking = transcripts[id]?.question != nil
             flag(id, title: "Claude needs you", body: asking ? (transcripts[id]?.question?.items.first?.question ?? "") : "It's asking for permission to go on.", replies: true)
-        case .idle where pendingPrompts[id] != nil || pendingFeedback[id] != nil:
+        case .idle where pendingPrompts[id] != nil || pendingFeedback[id] != nil || owesLocalReview(id):
             sendPendingPrompt(id)
             sendPendingFeedback(id)
         case .idle where old == .working:
@@ -1349,7 +1546,7 @@ final class SessionStore {
     }
 
     private func updateBadge() {
-        let count = attention.keys.filter { sessions[$0] != nil }.count
+        let count = waitingCount
         NSApp.dockTile.badgeLabel = count == 0 ? nil : "\(count)"
     }
 
@@ -1481,7 +1678,7 @@ final class SessionStore {
     // MARK: Hook state
 
     /// What a session's hooks last wrote, as read from its folder.
-    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, for id: UUID) {
+    private func apply(state: String?, pullRequest: String?, changed: String?, contextWindow: String?, reviewRequest: String? = nil, gateRequests: [String] = [], for id: UUID) {
         if let state = state.flatMap(SessionState.init(rawValue:)) {
             setState(state, for: id)
         }
@@ -1497,6 +1694,9 @@ final class SessionStore {
         }
         if let reviewRequest, !reviewRequest.isEmpty {
             reviewRequestRead(reviewRequest, for: id)
+        }
+        for text in gateRequests where !text.isEmpty {
+            localReviewRequestRead(text, for: id)
         }
         if let contextWindow, let limit = SessionTranscript.contextLimit(from: contextWindow) {
             contextWindows[id] = limit
@@ -1723,7 +1923,7 @@ final class SessionStore {
         }
     }
 
-    private func apply(_ files: HookFiles, to session: CodeSession) {
+    func apply(_ files: HookFiles, to session: CodeSession) {
         let id = session.id
         var state = files.state
         // Not every prompt fires the Notification hook (a command that
@@ -1744,12 +1944,12 @@ final class SessionStore {
             // What it's asking is in the transcript: read it first, so
             // the notification can offer the answers.
             readLocalTranscript(id) { [weak self] in
-                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, for: id)
+                self?.apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequests: files.gateRequests, for: id)
             }
             return
         }
         readLocalTranscript(id)
-        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, for: id)
+        apply(state: state, pullRequest: files.pullRequest, changed: files.changed, contextWindow: files.statusLine, reviewRequest: files.reviewRequest, gateRequests: files.gateRequests, for: id)
     }
 
     /// The session's screen changed: look at it once a second at most, so a

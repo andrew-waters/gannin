@@ -116,6 +116,18 @@ nonisolated struct BranchHealth: Hashable {
     var timeToGreen: TimeInterval? { PercentileStat(recoveries).median }
 }
 
+/// A workflow whose latest decided run on the default branch failed.
+nonisolated struct RedWorkflow: Identifiable, Hashable {
+    /// `WorkflowRun.workflowKey`.
+    let id: String
+    let repo: String
+    let name: String
+    /// The first failure of the current red streak.
+    let redSince: Date?
+
+    var shortRepo: String { repo.split(separator: "/").last.map(String.init) ?? repo }
+}
+
 /// One workflow's runs in the window.
 nonisolated struct WorkflowStats: Identifiable, Hashable {
     let id: String
@@ -178,7 +190,7 @@ nonisolated struct ActionsBucket: Identifiable, Hashable {
     var id: Date { start }
 
     /// Runs by day, or by week from Mondays, across `[from, to]`.
-    @MainActor static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
+    static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
         let byStart = Dictionary(grouping: runs) { granularity.start(of: $0.createdAt) }
         var buckets: [ActionsBucket] = []
         var start = granularity.start(of: from)
@@ -224,7 +236,7 @@ nonisolated struct StackedRunTime: Hashable {
 
     /// `items` are (when, group, duration); at most `top` groups keep
     /// their own series.
-    @MainActor init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
+    init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
         let totals = Dictionary(grouping: items, by: \.group).mapValues { $0.reduce(0) { $0 + $1.duration } }
         let ranked = totals.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
         let kept = Set(ranked.prefix(top))
@@ -284,7 +296,7 @@ nonisolated struct ActionsAttention: Identifiable, Hashable {
 
 /// Actions insights for an org over the metrics window: per workflow, per
 /// week and per trigger, from the stored runs.
-struct ActionsMetrics {
+nonisolated struct ActionsMetrics: Sendable {
     let window: MetricsWindow
     let windowStart: Date
     /// The start of the period before the window, as long as it.
@@ -313,6 +325,27 @@ struct ActionsMetrics {
 
     var runCount: Int { counts.ran + counts.skipped }
     var red: [WorkflowStats] { workflows.filter { $0.defaultBranch?.isRed == true } }
+
+    /// The workflows `red` would list for this window, found without
+    /// building the rest of the insights (percentiles, histograms, weekly
+    /// buckets, the previous period), for a view that only needs what's
+    /// broken and re-evaluates it on every redraw. In no particular order.
+    static func redWorkflows(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) -> [RedWorkflow] {
+        let interval = window.interval(now: now)
+        let now = interval.end
+        let windowStart = interval.start
+        let included = history.runs.values.filter { !config.repoExclusion.contains($0.repo) && $0.createdAt < now }
+        var red: [RedWorkflow] = []
+        for (key, all) in Dictionary(grouping: included, by: \.workflowKey) {
+            // A workflow with no run in the window isn't listed.
+            guard let latest = all.filter({ $0.createdAt >= windowStart }).max(by: { $0.createdAt < $1.createdAt }),
+                  let branch = history.repositories[latest.repo]?.defaultBranch,
+                  let health = Self.health(all, branch: branch, windowStart: windowStart),
+                  health.isRed else { continue }
+            red.append(RedWorkflow(id: key, repo: latest.repo, name: latest.name, redSince: health.redSince))
+        }
+        return red
+    }
 
     init(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) {
         self.window = window

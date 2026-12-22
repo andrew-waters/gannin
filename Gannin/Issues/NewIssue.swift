@@ -389,7 +389,7 @@ struct NewIssueSheet: View {
     private var org: String { context.org }
 
     var body: some View {
-        let boardDefinition = board.flatMap { projects.cache(org: org, number: $0)?.board }
+        let boardDefinition = board.flatMap { projects.board(org: org, number: $0) }
         Group {
             switch step {
             case .claude: claudeStep(board: boardDefinition)
@@ -752,7 +752,7 @@ struct NewIssueSheet: View {
     }
 
     private var peopleSection: some View {
-        let members = (orgs.snapshot(for: org)?.members ?? [])
+        let members = orgs.members(for: org)
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         return Section {
             LabeledContent("Assignees") {

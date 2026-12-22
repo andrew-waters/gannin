@@ -189,11 +189,12 @@ private struct SessionTabBar: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
                     let groups = sessions.tabGroups
-                    tabs(groups.work)
+                    let helpers = sessions.helpersByParent()
+                    tabs(groups.work, helpers: helpers)
                     if !groups.work.isEmpty && !groups.reviews.isEmpty {
                         TabGroupDivider()
                     }
-                    tabs(groups.reviews)
+                    tabs(groups.reviews, helpers: helpers)
                 }
             }
             .scrollIndicators(.never)
@@ -218,10 +219,15 @@ private struct SessionTabBar: View {
     }
 
     @ViewBuilder
-    private func tabs(_ ids: [UUID]) -> some View {
+    private func tabs(_ ids: [UUID], helpers: [UUID: [CodeSession]]) -> some View {
         ForEach(ids, id: \.self) { id in
             if let session = sessions.sessions[id] {
-                SessionTabItem(session: session, isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview)
+                let own = helpers[id] ?? []
+                SessionTabItem(
+                    session: session, helpers: own, status: status(of: session, helpers: own),
+                    isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview
+                )
+                .equatable()
                 Divider()
             } else if let draft = sessions.planningDrafts[id] {
                 DraftTabItem(id: id, draft: draft, isSelected: sessions.selectedTab == id && !sessions.showingOverview)
@@ -230,10 +236,23 @@ private struct SessionTabBar: View {
         }
     }
 
+    /// What a tab shows that comes from the store's per-session dictionaries.
+    /// Read here, once for every tab, so a tab's own body reads none of
+    /// them and re-runs only when its own values change.
+    private func status(of session: CodeSession, helpers: [CodeSession]) -> SessionTabItem.Status {
+        SessionTabItem.Status(
+            state: sessions.state(session.id),
+            // A helper waiting on you marks its session's tab, where it shows.
+            waiting: ([session] + helpers).contains { sessions.attention[$0.id] != nil },
+            asksToWrapUp: sessions.asksToWrapUp(session.id, helpers: helpers),
+            hasReviewer: session.pairing?.reviewerID.map { sessions.sessions[$0] != nil } ?? false
+        )
+    }
+
     /// Jumps to the session waiting on you longest.
     @ViewBuilder
     private var waiting: some View {
-        let count = sessions.attention.keys.filter { sessions.sessions[$0] != nil }.count
+        let count = sessions.waitingCount
         if let next = sessions.nextWaiting {
             Button {
                 sessions.reveal(next)
@@ -680,20 +699,42 @@ private struct DraftTabItem: View {
     }
 }
 
-private struct SessionTabItem: View {
+/// One session's tab. `Equatable`, and drawn with `.equatable()`, so it re-runs
+/// only when one of its inputs changes: it reads nothing from `sessions` in its
+/// body (the tab bar passes `helpers` and `status`), only in actions and the
+/// context menu, which run later. Anything new it shows from the store goes in
+/// `Status`, or the tab won't redraw when that changes.
+private struct SessionTabItem: View, Equatable {
+    /// What the tab shows from the store's per-session dictionaries.
+    struct Status: Equatable {
+        let state: SessionState
+        /// It or a helper has something waiting on you.
+        let waiting: Bool
+        /// Closing it asks first whether to wrap the session up.
+        let asksToWrapUp: Bool
+        /// Its pair review's reviewer session still exists.
+        let hasReviewer: Bool
+    }
+
     @Environment(SessionStore.self) private var sessions
     @Environment(\.openWindow) private var openWindow
     let session: CodeSession
+    /// `sessions.helpers(of: session.id)`, passed in: the tab bar works them
+    /// out for every tab in one pass.
+    let helpers: [CodeSession]
+    let status: Status
     let isSelected: Bool
     @State private var hovering = false
     @State private var renaming = false
     @State private var newName = ""
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session == rhs.session && lhs.helpers == rhs.helpers && lhs.status == rhs.status && lhs.isSelected == rhs.isSelected
+    }
+
     var body: some View {
-        let state = sessions.state(session.id)
-        let helpers = sessions.helpers(of: session.id)
-        // A helper waiting on you marks its session's tab, where it shows.
-        let waiting = ([session] + helpers).contains { sessions.attention[$0.id] != nil }
+        let state = status.state
+        let waiting = status.waiting
         let kind = TabKind(session)
         HStack(spacing: 8) {
             Circle().fill(state.color).frame(width: 7, height: 7)
@@ -743,7 +784,7 @@ private struct SessionTabItem: View {
             }
             .buttonStyle(.borderless)
             .opacity(hovering || isSelected ? 1 : 0)
-            .help(sessions.asksToWrapUp(session.id) ? "Close the tab, wrapping the session up first if you like" : "Close the tab. Claude keeps running.")
+            .help(status.asksToWrapUp ? "Close the tab, wrapping the session up first if you like" : "Close the tab. Claude keeps running.")
         }
         .font(.callout)
         .padding(.leading, 10)
@@ -804,7 +845,7 @@ private struct SessionTabItem: View {
     /// this tab, not their own.
     @ViewBuilder
     private func helperStatus(_ helpers: [CodeSession]) -> some View {
-        if let pairing = session.pairing, pairing.reviewerID.map({ sessions.sessions[$0] != nil }) ?? false {
+        if let pairing = session.pairing, status.hasReviewer {
             Text(pairing.shortStatus)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(pairing.tint)
@@ -896,13 +937,86 @@ struct SessionTab: View {
     @State private var hiddenAsk: String?
     /// Documents dropped on a planning session, being confirmed.
     @State private var sharing: [URL]?
-    /// Files being dragged over the side panel, to attach.
-    @State private var dropping = false
-    @AppStorage("sessionsPane") private var pane: SessionPane = .issue
     /// The side panel opens at its widest and is dragged no wider than
     /// this, however wide the window, nor narrower than the least.
     static let panelMaxWidth: Double = 440
     static let panelMinWidth: Double = 300
+
+    var body: some View {
+        let shown = panelShown ?? !compact
+        Group {
+            if shown {
+                // The terminal takes the room; the panel opens at its widest
+                // and can be dragged narrower.
+                FixedSplit(key: "sessionPanelWidth", width: Self.panelMaxWidth, range: Self.panelMinWidth...Self.panelMaxWidth, fixing: .trailing) {
+                    terminal(shown: shown)
+                } trailing: {
+                    SessionSidePanel(session: session, changes: changes)
+                }
+            } else {
+                terminal(shown: shown)
+            }
+        }
+        // Each change signal starts this again: a short wait lets a burst of
+        // edits settle into one read.
+        .task(id: sessions.changeCount(session.id)) {
+            // An Ask session's folder isn't a worktree: its Files pane
+            // reads it instead.
+            guard !session.isAsk else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+                // For edits made outside claude, and sessions from before the
+                // hook, slower over ssh.
+                try await refreshWhileActive(every: .seconds(session.isRemote ? 30 : 10)) {
+                    await changes.refresh(session)
+                }
+            } catch {}
+        }
+        // At once on opening, and again when claude opens one; the store
+        // watches them in the background otherwise.
+        .task(id: session.pullRequests) {
+            await sessions.refreshPullRequests(session.parentID ?? session.id, unlessReadWithin: 60)
+        }
+    }
+
+    private func terminal(shown: Bool) -> some View {
+        VStack(spacing: 0) {
+            if compact {
+                SessionTabHeader(session: session, panelShown: Binding(get: { shown }, set: { panelShown = $0 }))
+                Divider()
+            }
+            TerminalHost(session: session)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) { SessionAskOverlay(session: session, hidden: $hiddenAsk) }
+                .overlay(alignment: .topTrailing) { SessionResumeOverlay(session: session) }
+                // A planning session takes documents dropped on it,
+                // each confirmed before claude sees it.
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard session.isPlanning, !urls.isEmpty else { return false }
+                    sharing = urls.filter(\.isFileURL)
+                    return true
+                }
+                .sheet(isPresented: Binding(get: { sharing != nil }, set: { if !$0 { sharing = nil } })) {
+                    ShareDocumentsSheet(session: session, files: sharing ?? [])
+                }
+            Divider()
+            SessionComposer(session: session, panelShown: compact ? nil : Binding(get: { shown }, set: { panelShown = $0 }))
+        }
+        .frame(minWidth: compact ? 360 : 480, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+}
+
+/// The side of a session's tab: a picker between its panes, and the one
+/// shown. A view of its own so the PR state, the changes count and the pane
+/// it reads re-run only it, not the terminal beside it.
+private struct SessionSidePanel: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+    let changes: SessionChanges
+    /// Files being dragged over the side panel, to attach.
+    @State private var dropping = false
+    @AppStorage("sessionsPane") private var pane: SessionPane = .issue
 
     /// An Ask's Session pane has its artifacts and files, so it has no
     /// Changes, and PRs only once it has some; a helper's PRs are the
@@ -927,69 +1041,6 @@ struct SessionTab: View {
     }
 
     var body: some View {
-        let shown = panelShown ?? !compact
-        Group {
-            if shown {
-                // The terminal takes the room; the panel opens at its widest
-                // and can be dragged narrower.
-                FixedSplit(key: "sessionPanelWidth", width: Self.panelMaxWidth, range: Self.panelMinWidth...Self.panelMaxWidth, fixing: .trailing) {
-                    terminal(shown: shown)
-                } trailing: {
-                    panel
-                }
-            } else {
-                terminal(shown: shown)
-            }
-        }
-        // Each change signal starts this again: a short wait lets a burst of
-        // edits settle into one read.
-        .task(id: sessions.changeCount(session.id)) {
-            // An Ask session's folder isn't a worktree: its Files pane
-            // reads it instead.
-            guard !session.isAsk else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(400))
-                // For edits made outside claude, and sessions from before the
-                // hook, slower over ssh.
-                try await refreshWhileActive(every: .seconds(session.isRemote ? 30 : 10)) {
-                    await changes.refresh(session)
-                }
-            } catch {}
-        }
-        // At once on opening, and again when claude opens one; the store
-        // watches them in the background otherwise.
-        .task(id: session.pullRequests) {
-            await sessions.refreshPullRequests(session.parentID ?? session.id)
-        }
-    }
-
-    private func terminal(shown: Bool) -> some View {
-        VStack(spacing: 0) {
-            if compact {
-                SessionTabHeader(session: session, panelShown: Binding(get: { shown }, set: { panelShown = $0 }))
-                Divider()
-            }
-            TerminalHost(session: session)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) { askOverlay }
-                .overlay(alignment: .topTrailing) { resumeOverlay }
-                // A planning session takes documents dropped on it,
-                // each confirmed before claude sees it.
-                .dropDestination(for: URL.self) { urls, _ in
-                    guard session.isPlanning, !urls.isEmpty else { return false }
-                    sharing = urls.filter(\.isFileURL)
-                    return true
-                }
-                .sheet(isPresented: Binding(get: { sharing != nil }, set: { if !$0 { sharing = nil } })) {
-                    ShareDocumentsSheet(session: session, files: sharing ?? [])
-                }
-            Divider()
-            SessionComposer(session: session, panelShown: compact ? nil : Binding(get: { shown }, set: { panelShown = $0 }))
-        }
-        .frame(minWidth: compact ? 360 : 480, maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var panel: some View {
         VStack(spacing: 0) {
             Picker("Show", selection: shownPane) {
                 Text(session.isAsk || session.isRefine || session.isHelper ? "Session" : "Issue").tag(SessionPane.issue)
@@ -1043,16 +1094,31 @@ struct SessionTab: View {
         }
     }
 
-    /// What claude is asking, floating over the terminal; put away, a
-    /// small button brings it back.
-    @ViewBuilder
-    private var askOverlay: some View {
+    private var pullRequestsLabel: String {
+        let pullRequests = sessions.pullRequestInfo[session.parentID ?? session.id] ?? []
+        guard !pullRequests.isEmpty else { return "PRs" }
+        let failed = pullRequests.filter { $0.state == "OPEN" }.reduce(0) { $0 + $1.failed.count }
+        return failed > 0 ? "PRs \(pullRequests.count) ✕\(failed)" : "PRs \(pullRequests.count)"
+    }
+}
+
+/// What claude is asking, floating over the terminal; put away, a small
+/// button brings it back. A view of its own so the transcript and state it
+/// reads re-run only it, not the whole tab.
+private struct SessionAskOverlay: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+    /// The question put away to answer in the terminal, by its ID (or the
+    /// permission prompt's tool).
+    @Binding var hidden: String?
+
+    var body: some View {
         let transcript = sessions.transcripts[session.id]
         let key = transcript?.question?.id ?? transcript?.pendingTool?.id ?? "permission"
         if SessionQuestionCard.isAsking(session, in: sessions) {
-            if hiddenAsk == key {
+            if hidden == key {
                 Button {
-                    hiddenAsk = nil
+                    hidden = nil
                 } label: {
                     Label("Claude is asking", systemImage: "questionmark.bubble.fill")
                 }
@@ -1061,20 +1127,24 @@ struct SessionTab: View {
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
-                SessionQuestionCard(session: session) { hiddenAsk = key }
+                SessionQuestionCard(session: session) { hidden = key }
                     .frame(maxWidth: 820)
                     .padding(16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
     }
+}
 
-    /// Over a terminal whose claude has quit (leaving its shell, or ended
-    /// too), so it can be started again from the pane. A finished review
-    /// resumes from the Reviews list. A terminal not opened yet is on its way
-    /// to launching, so it has none.
-    @ViewBuilder
-    private var resumeOverlay: some View {
+/// Over a terminal whose claude has quit (leaving its shell, or ended too),
+/// so it can be started again from the pane. A finished review resumes from
+/// the Reviews list. A terminal not opened yet is on its way to launching, so
+/// it has none.
+private struct SessionResumeOverlay: View {
+    @Environment(SessionStore.self) private var sessions
+    let session: CodeSession
+
+    var body: some View {
         let state = sessions.state(session.id)
         if state == .exited || (state == .stopped && sessions.terminal(session.id) != nil), session.archivedAt == nil {
             Button("Resume") { sessions.restart(session) }
@@ -1082,13 +1152,6 @@ struct SessionTab: View {
                 .padding(12)
                 .help("Start the terminal again, carrying on claude's conversation")
         }
-    }
-
-    private var pullRequestsLabel: String {
-        let pullRequests = sessions.pullRequestInfo[session.parentID ?? session.id] ?? []
-        guard !pullRequests.isEmpty else { return "PRs" }
-        let failed = pullRequests.filter { $0.state == "OPEN" }.reduce(0) { $0 + $1.failed.count }
-        return failed > 0 ? "PRs \(pullRequests.count) ✕\(failed)" : "PRs \(pullRequests.count)"
     }
 }
 
@@ -1719,7 +1782,10 @@ struct TerminalHost: View {
 
     var body: some View {
         Group {
-            if let view {
+            // A terminal opened earlier shows on the first pass; `view` is
+            // only set once the task below has run. `sessions.terminal(_:)`
+            // isn't observed, so this reads no state.
+            if let view = view ?? sessions.terminal(session.id)?.container {
                 TerminalRepresentable(view: view)
             } else {
                 Color.clear
@@ -1729,7 +1795,12 @@ struct TerminalHost: View {
         // pass that showed the tab: swapping the terminal's view in there
         // re-lays out the window within the same pass.
         .task {
-            view = sessions.open(session)
+            let shown = view ?? sessions.terminal(session.id)?.container
+            let opened = sessions.open(session)
+            // Setting `view` to the container the first pass already showed
+            // would run the body again for no change. The body falls back to
+            // the store's terminal, so it keeps showing it.
+            if shown !== opened { view = opened }
             sessions.terminal(session.id)?.focus()
         }
         // Resume swaps the terminal inside the same container, so only the
@@ -2227,7 +2298,6 @@ struct WorkOnThisLauncher: ViewModifier {
 /// The org's sessions, for the sidebar: each opens its tab.
 struct SessionSidebarRows: View {
     @Environment(SessionStore.self) private var sessions
-    @Environment(\.openWindow) private var openWindow
     let org: String
     @AppStorage("sidebarSessionsIssues") private var issuesExpanded = true
     @AppStorage("sidebarSessionsReviews") private var reviewsExpanded = true
@@ -2262,7 +2332,7 @@ struct SessionSidebarRows: View {
             let hasHistory = listsHistory && list.contains { $0.archivedAt != nil }
             DisclosureGroup(isExpanded: expanded) {
                 ForEach(list) { session in
-                    row(session)
+                    SessionSidebarRow(session: session, showingReviewHistory: $showingReviewHistory)
                 }
             } label: {
                 Label(title, systemImage: symbol)
@@ -2276,23 +2346,25 @@ struct SessionSidebarRows: View {
         }
     }
 
-    private func isPosted(_ session: CodeSession) -> Bool {
-        (sessions.reviewDrafts[session.id] ?? session.reviewDraft)?.postedLatest ?? false
-    }
+}
 
-    /// Approved, Changes requested or Commented, as posted.
-    private func postedText(_ session: CodeSession) -> String {
-        (sessions.reviewDrafts[session.id] ?? session.reviewDraft)?.postedLabel?.text ?? "Posted"
-    }
+/// One session in the sidebar. It is a view of its own so that reading the
+/// session's state here re-runs only this row: read in `SessionSidebarRows`,
+/// any session's state change re-ran that body and made the sidebar's list
+/// diff every row again.
+private struct SessionSidebarRow: View {
+    @Environment(SessionStore.self) private var sessions
+    @Environment(\.openWindow) private var openWindow
+    let session: CodeSession
+    @Binding var showingReviewHistory: Bool
 
-    @ViewBuilder
-    private func row(_ session: CodeSession) -> some View {
+    var body: some View {
         if session.isAsk {
-            rowButton(session).askContextMenu(session)
+            button.askContextMenu(session)
         } else if session.isPlanning {
-            rowButton(session).planningContextMenu(session)
+            button.planningContextMenu(session)
         } else {
-            rowButton(session).contextMenu {
+            button.contextMenu {
                 if session.archivedAt != nil {
                     Button("Resume Review") {
                         sessions.resumeReview(session.id)
@@ -2308,10 +2380,15 @@ struct SessionSidebarRows: View {
         }
     }
 
-    private func rowButton(_ session: CodeSession) -> some View {
+    private var draft: ReviewDraft? { sessions.reviewDrafts[session.id] ?? session.reviewDraft }
+
+    /// Approved, Changes requested or Commented, as posted.
+    private var postedText: String { draft?.postedLabel?.text ?? "Posted" }
+
+    private var button: some View {
         let state = sessions.state(session.id)
         let finished = session.archivedAt != nil
-        let posted = isPosted(session)
+        let posted = draft?.postedLatest ?? false
         let working = sessions.isRunning(session.id) && (state == .working || state == .starting)
         return Button {
             sessions.show(session.id, with: openWindow)
@@ -2326,7 +2403,7 @@ struct SessionSidebarRows: View {
             }
         }
         .buttonStyle(.plain)
-        .badge(Text(finished ? (posted ? postedText(session) : "Done") : posted && !working ? postedText(session) : state.label))
+        .badge(Text(finished ? (posted ? postedText : "Done") : posted && !working ? postedText : state.label))
         .help("\(session.issue.number > 0 ? session.issue.reference + ": " : "")\(state.label)")
     }
 }

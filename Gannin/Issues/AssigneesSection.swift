@@ -81,13 +81,13 @@ private struct AssigneesEditor: View {
     /// The org's people, and anyone already assigned who isn't one of them
     /// (an outside collaborator), so they can be taken off.
     private func candidates(including assigned: Set<String>) -> [Person] {
-        let members = orgs.snapshot(for: org)?.members ?? []
+        let members = orgs.members(for: org)
         let outside = assigned.subtracting(members.map(\.login)).map(person)
         return (members + outside).sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
     private func person(_ login: String) -> Person {
-        orgs.snapshot(for: org)?.members.first { $0.login == login }
+        orgs.members(for: org).first { $0.login == login }
             ?? Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
     }
 

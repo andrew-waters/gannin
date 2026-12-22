@@ -11,7 +11,7 @@ import SwiftUI
 /// harness's. Which harnesses are projects is the user's own
 /// (`OrgConfig.harness` and `otherHarnesses`); the first, home, also keeps
 /// the org-wide data.
-struct RepoProject: Codable, Hashable, Identifiable {
+nonisolated struct RepoProject: Codable, Hashable, Identifiable {
     var harness: HarnessConfig
     var name: String
     /// `owner/name`; none for every repo.
@@ -35,7 +35,7 @@ struct RepoProject: Codable, Hashable, Identifiable {
 }
 
 /// A project as its harness keeps it, `.gannin/project.json`.
-struct ProjectFile: Codable, Hashable {
+nonisolated struct ProjectFile: Codable, Hashable {
     var name: String
     var repos: [String]
     var boardsRepo: String?
@@ -44,7 +44,7 @@ struct ProjectFile: Codable, Hashable {
 /// A project as `.gannin/repo-projects.json` listed it, when the org's
 /// harness held every project: only read, for a harness with no
 /// `project.json` of its own yet.
-struct LegacyProject: Decodable {
+nonisolated struct LegacyProject: Decodable {
     var name: String
     var repos: [String]?
     var harness: HarnessConfig?
@@ -57,7 +57,7 @@ struct LegacyProject: Decodable {
 /// doesn't own, named by some project (`outside`), is shown only within
 /// the project that names it, even when another project's focus is nil
 /// (every repo it owns).
-struct RepoExclusion: Hashable {
+nonisolated struct RepoExclusion: Hashable {
     let excluded: Set<String>
     /// Nil with no project picked.
     let focus: Set<String>?
@@ -510,7 +510,7 @@ struct ProjectsSettingsSection: View {
 
 /// `owner/name` typed in the add-a-repo popover's search field, for a repo
 /// the account doesn't own.
-enum OutsideRepoEntry {
+nonisolated enum OutsideRepoEntry {
     /// `query` as `owner/name`: two non-empty parts, not `account`'s own
     /// (case aside, since that's not outside), and not already in `taken`.
     static func parse(_ query: String, account: String, taken: Set<String>) -> String? {
@@ -543,7 +543,7 @@ extension GitHubAPI {
 }
 
 /// A repo as `GitHubAPI.repository(owner:name:)` looks it up.
-struct OutsideRepoLookup: Decodable {
+nonisolated struct OutsideRepoLookup: Decodable {
     let nameWithOwner: String
     let isArchived: Bool
     let viewerPermission: String?
@@ -560,7 +560,7 @@ struct OutsideRepoLookup: Decodable {
 /// harness repo not already a project: any repo the token can write to,
 /// whether or not the account owns it (`OutsideRepoLookup.hasWriteAccess`
 /// checks that once it's picked).
-enum HarnessRepoEntry {
+nonisolated enum HarnessRepoEntry {
     /// `query` as `owner/name`: two non-empty parts, not already in `taken`.
     static func parse(_ query: String, taken: Set<String>) -> String? {
         let trimmed = query.trimmingCharacters(in: .whitespaces)

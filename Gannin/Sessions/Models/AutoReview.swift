@@ -594,7 +594,13 @@ extension SessionStore {
 
     /// A prompt waiting for claude to start, sent now it's ready.
     func sendPendingPrompt(_ id: UUID) {
-        guard let prompt = pendingPrompts.removeValue(forKey: id) else { return }
+        // What the local review owes goes first, each piece taken by its id
+        // once it is sent (`LocalReviewRun.owed`), so other writers to
+        // `pendingPrompts` can neither duplicate it nor keep a stale piece.
+        let owed = sessions[id]?.localReview?.owed ?? []
+        guard let prompt = Self.prompt(pendingPrompts.removeValue(forKey: id), owing: owed.map(\.text)) else { return }
+        if !owed.isEmpty { update(id) { $0.localReview?.owed.removeAll { piece in owed.contains { $0.id == piece.id } } } }
+        pendingPromptSent?(id, prompt)
         submit(prompt, to: id)
     }
 

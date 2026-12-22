@@ -19,11 +19,66 @@ struct ActionsView: View {
     let org: String
     @Binding var selection: DetailSelection?
 
+    /// What the page's numbers are built from. The histories are too large to
+    /// compare, so their stores' revisions stand in for them. The metrics read
+    /// the current time, so the key moves on once an hour.
+    private struct MetricsKey: Equatable, Sendable {
+        var org: String
+        var windowDays: Int
+        var config: OrgConfig
+        var hour: Int
+        var actionsRevision: Int
+        var metricsRevision: Int
+        var pullRequestsRevision: Int
+    }
+
+    private struct Built: Sendable {
+        let key: MetricsKey
+        let metrics: ActionsMetrics
+        let ci: PullRequestCIMetrics
+    }
+
+    /// The last numbers built, kept on show while the next are worked out.
+    @State private var built: Built?
+
+    private var metricsKey: MetricsKey {
+        MetricsKey(
+            org: org, windowDays: windowDays, config: configs.config(for: org), hour: WindowModel.Inputs.hour(),
+            actionsRevision: store.revision, metricsRevision: metricsStore.revision, pullRequestsRevision: orgs.revision(for: org)
+        )
+    }
+
     var body: some View {
         dashboard
             .syncOffNotice(.actions)
             .outsideReposNotice(org: org)
             .task(id: "\(org) \(windowDays)") { await sync(force: false) }
+            .task(id: metricsKey) { await rebuild(metricsKey) }
+    }
+
+    /// Builds the page's metrics off the main actor. The inputs are read here,
+    /// on it, and handed over as values, so the stores aren't touched from the
+    /// background.
+    private func rebuild(_ key: MetricsKey) async {
+        guard let history = store.history(for: org) else {
+            built = nil
+            return
+        }
+        let merged = metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? []
+        let open = orgs.openPullRequests(for: org)
+        let window = MetricsWindow(code: key.windowDays)
+        let config = key.config
+        let result = await Task.detached(priority: .userInitiated) {
+            Built(
+                key: key,
+                metrics: ActionsMetrics(history: history, window: window, config: config),
+                ci: PullRequestCIMetrics(history: history, merged: merged, open: open, window: window, config: config)
+            )
+        }.value
+        // A newer key restarts this task, but a detached build isn't
+        // cancelled with it, so a stale one mustn't replace a newer result.
+        guard !Task.isCancelled else { return }
+        built = result
     }
 
     private func navigate(_ route: DetailSelection) {
@@ -33,15 +88,16 @@ struct ActionsView: View {
     private var dashboard: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if let history = store.history(for: org) {
-                    let window = MetricsWindow(code: windowDays)
-                    let config = configs.config(for: org)
-                    let metrics = ActionsMetrics(history: history, window: window, config: config)
-                    let ci = PullRequestCIMetrics(
-                        history: history, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                        open: orgs.snapshot(for: org)?.openPullRequests ?? [], window: window, config: config
-                    )
-                    content(metrics, ci: ci)
+                if let built, built.key.org == org {
+                    content(built.metrics, ci: built.ci)
+                } else if store.history(for: org) != nil {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Working out the numbers.").foregroundStyle(.secondary)
+                        }
+                        .sectionContent()
+                    }
                 } else {
                     Section {
                         Group {
@@ -297,15 +353,7 @@ struct OutcomeStrip: View {
     var tick: CGFloat = 4
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(runs.reversed()) { run in
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(Self.color(run.outcome))
-                    .frame(width: tick, height: Self.height(run.outcome))
-            }
-        }
-        .frame(height: 16, alignment: .bottom)
-        .help(summary)
+        OutcomeTicks(outcomes: runs.map(\.outcome), tick: tick)
     }
 
     static func color(_ outcome: RunOutcome) -> Color {
@@ -315,6 +363,25 @@ struct OutcomeStrip: View {
         case .cancelled, .skipped: ChartPalette.neutral
         case .running: ChartPalette.blue
         }
+    }
+}
+
+/// `OutcomeStrip` from the outcomes alone, newest first, so a table cell
+/// can hold them as plain values.
+struct OutcomeTicks: View {
+    let outcomes: [RunOutcome]
+    var tick: CGFloat = 4
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(Array(outcomes.reversed().enumerated()), id: \.offset) { _, outcome in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(OutcomeStrip.color(outcome))
+                    .frame(width: tick, height: Self.height(outcome))
+            }
+        }
+        .frame(height: 16, alignment: .bottom)
+        .help(summary)
     }
 
     private static func height(_ outcome: RunOutcome) -> CGFloat {
@@ -327,8 +394,9 @@ struct OutcomeStrip: View {
     }
 
     private var summary: String {
-        let counts = OutcomeCounts(runs)
-        return "Last \(runs.count) runs, oldest first: \(counts.succeeded) succeeded, \(counts.failed) failed, \(counts.cancelled) cancelled"
+        var counts = OutcomeCounts()
+        for outcome in outcomes { counts.add(outcome) }
+        return "Last \(outcomes.count) runs, oldest first: \(counts.succeeded) succeeded, \(counts.failed) failed, \(counts.cancelled) cancelled"
             + (counts.skipped > 0 ? ", \(counts.skipped) skipped" : "")
     }
 }
@@ -593,113 +661,124 @@ struct WorkflowsTable: View {
                 id: "workflow", title: "Workflow", help: "Workflows with runs in the window",
                 width: nil, minWidth: 220,
                 sortKey: { .text($0.name.lowercased()) },
-                cell: { workflow in
-                    AnyView(Text(workflow.name).lineLimit(1).help(workflow.path))
-                }
+                content: { workflow in .text(workflow.name, help: workflow.path) }
             ),
             StatsColumn(
                 id: "branch", title: "Main", help: "The latest run on the default branch, outside PRs",
                 width: 60,
                 sortKey: { .number($0.defaultBranch.map { $0.isRed ? 2 : 1 } ?? 0) },
-                cell: { AnyView(BranchCell(health: $0.defaultBranch)) }
+                content: { .branchHealth($0.defaultBranch) }
             ),
             StatsColumn(
                 id: "runs", title: "Runs", help: "Runs created in the window",
                 width: 60,
                 sortKey: { .number(Double($0.runs.count)) },
-                cell: { AnyView(NumberCell(text: "\($0.runs.count)", dimmed: false)) }
+                content: { .number("\($0.runs.count)") }
             ),
             StatsColumn(
                 id: "failed", title: "Failed", help: "Share of runs that failed, of those that passed or failed",
                 width: 64,
                 sortKey: { .number($0.counts.failureRate ?? -1) },
-                cell: { workflow in
-                    AnyView(NumberCell(text: ActionsView.percent(workflow.counts.failureRate), dimmed: (workflow.counts.failureRate ?? 0) == 0)
-                        .help("\(workflow.counts.failed) failed, \(workflow.counts.succeeded) succeeded, \(workflow.counts.cancelled) cancelled"))
+                content: { workflow in
+                    .number(
+                        ActionsView.percent(workflow.counts.failureRate), dimmed: (workflow.counts.failureRate ?? 0) == 0,
+                        help: "\(workflow.counts.failed) failed, \(workflow.counts.succeeded) succeeded, \(workflow.counts.cancelled) cancelled"
+                    )
                 }
             ),
             StatsColumn(
                 id: "median", title: "Median", help: "Median run duration",
                 width: 170,
                 sortKey: { .number($0.duration.median ?? -1) },
-                cell: { AnyView(BarCell(value: $0.duration.median, scale: durationScale)) }
+                content: { .bar($0.duration.median, full: durationScale.full) }
             ),
             StatsColumn(
                 id: "p90", title: "p90", help: "90th percentile run duration: the slow runs people wait on",
                 width: 60,
                 sortKey: { .number($0.duration.p90 ?? -1) },
-                cell: { AnyView(NumberCell(text: $0.duration.p90?.compactDuration ?? "-", dimmed: $0.duration.p90 == nil)) }
+                content: { .number($0.duration.p90?.compactDuration ?? "-", dimmed: $0.duration.p90 == nil) }
             ),
             StatsColumn(
                 id: "time", title: "Run time", help: "Wall-clock time summed over runs, and its change on the period before",
                 width: 110,
                 sortKey: { .number($0.runTime) },
-                cell: { workflow in
-                    AnyView(HStack(spacing: 6) {
-                        Text(workflow.runTime.compactDuration).monospacedDigit()
-                        if hasPrevious { ChangeLabel(change: StatChange.percent(workflow.runTime, workflow.previous.runTime, higherIsWorse: true)).font(.caption) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading))
+                content: { workflow in
+                    .change(
+                        workflow.runTime.compactDuration,
+                        hasPrevious ? StatChange.percent(workflow.runTime, workflow.previous.runTime, higherIsWorse: true) : nil
+                    )
                 }
             ),
             StatsColumn(
                 id: "distribution", title: "Distribution", help: "Runs by how long they took: up to 60s, 5, 10, 20, 60 minutes, and longer",
                 width: 96,
                 sortKey: { .number($0.duration.median ?? -1) },
-                cell: { AnyView(HistogramCell(histogram: $0.histogram)) }
+                content: { .histogram($0.histogram.counts) }
             ),
             StatsColumn(
                 id: "p90trend", title: "p90 trend", help: "90th percentile run duration, week by week",
                 width: 110,
                 sortKey: { .number($0.duration.p90 ?? -1) },
-                cell: { workflow in
-                    AnyView(SparkLine(values: workflow.weeks.map(\.duration.p90), help: workflow.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.duration.p90?.compactDuration ?? "-")" }.joined(separator: "\n")))
+                content: { workflow in
+                    .sparkLine(
+                        workflow.weeks.map(\.duration.p90),
+                        help: workflow.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.duration.p90?.compactDuration ?? "-")" }.joined(separator: "\n")
+                    )
                 }
             ),
             StatsColumn(
                 id: "flaky", title: "Flaky", help: "Runs that passed only on a re-run, plus commits that both failed and passed",
                 width: 56,
                 sortKey: { .number(Double($0.flakySignals)) },
-                cell: { workflow in
-                    AnyView(NumberCell(text: "\(workflow.flakySignals)", dimmed: workflow.flakySignals == 0)
-                        .help("\(workflow.passedOnRetry) passed on a re-run, \(workflow.mixedCommits) commits both failed and passed"))
+                content: { workflow in
+                    .number(
+                        "\(workflow.flakySignals)", dimmed: workflow.flakySignals == 0,
+                        help: "\(workflow.passedOnRetry) passed on a re-run, \(workflow.mixedCommits) commits both failed and passed"
+                    )
                 }
             ),
             StatsColumn(
                 id: "recent", title: "Recent", help: "The latest 20 runs, oldest first: tall red ticks failed, short green ones passed",
                 width: 130,
                 sortKey: { .number(Double(OutcomeCounts($0.runs.prefix(20)).failed)) },
-                cell: { AnyView(OutcomeStrip(runs: Array($0.runs.prefix(20)))) }
+                content: { .outcomes($0.runs.prefix(20).map(\.outcome)) }
             ),
         ]
     }
 }
 
 /// A dot and a word for the default branch: red, green, or no runs there.
-private struct BranchCell: View {
-    let health: BranchHealth?
+/// `isRed` nil means no runs there. The word stays beside the icon so the
+/// state doesn't rest on colour alone.
+struct BranchBadge: View {
+    let isRed: Bool?
+    let help: String
 
     var body: some View {
-        if let health {
+        if let isRed {
             HStack(spacing: 4) {
-                Image(systemName: health.isRed ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(health.isRed ? ChartPalette.critical : ChartPalette.good)
-                Text(health.isRed ? "Red" : "OK").foregroundStyle(.secondary)
+                Image(systemName: isRed ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(isRed ? ChartPalette.critical : ChartPalette.good)
+                Text(isRed ? "Red" : "OK").foregroundStyle(.secondary)
             }
-            .help(help(health))
+            .help(help)
         } else {
-            Text("-").foregroundStyle(.tertiary).help("No runs on the default branch outside PRs")
+            Text("-").foregroundStyle(.tertiary).help(help)
         }
     }
+}
 
-    private func help(_ health: BranchHealth) -> String {
+extension StatsCellContent {
+    /// The default branch's cell for a workflow, with its tooltip.
+    static func branchHealth(_ health: BranchHealth?) -> StatsCellContent {
+        guard let health else { return .branch(isRed: nil, help: "No runs on the default branch outside PRs") }
         var text = health.isRed
             ? "Failing on the default branch" + (health.redSince.map { " since \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")
             : "Passing on the default branch"
         if let green = health.timeToGreen {
             text += ". Back to green in a median \(green.compactDuration) over \(health.recoveries.count) breakages in the window."
         }
-        return text
+        return .branch(isRed: health.isRed, help: text)
     }
 }
 
@@ -716,31 +795,31 @@ private struct EventsTable: View {
                     id: "event", title: "Trigger", help: "What started the runs",
                     width: nil, minWidth: 180,
                     sortKey: { .text($0.title.lowercased()) },
-                    cell: { event in AnyView(Text(event.title).lineLimit(1).help(event.event)) }
+                    content: { event in .text(event.title, help: event.event) }
                 ),
                 StatsColumn(
                     id: "runs", title: "Runs", help: "Runs in the window",
                     width: 60,
                     sortKey: { .number(Double($0.counts.ran + $0.counts.skipped)) },
-                    cell: { AnyView(NumberCell(text: "\($0.counts.ran + $0.counts.skipped)", dimmed: false)) }
+                    content: { .number("\($0.counts.ran + $0.counts.skipped)") }
                 ),
                 StatsColumn(
                     id: "failed", title: "Failed", help: "Share that failed, of those that passed or failed",
                     width: 64,
                     sortKey: { .number($0.counts.failureRate ?? -1) },
-                    cell: { AnyView(NumberCell(text: ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0)) }
+                    content: { .number(ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0) }
                 ),
                 StatsColumn(
                     id: "median", title: "Median", help: "Median run duration",
                     width: 170,
                     sortKey: { .number($0.duration.median ?? -1) },
-                    cell: { AnyView(BarCell(value: $0.duration.median, scale: durationScale)) }
+                    content: { .bar($0.duration.median, full: durationScale.full) }
                 ),
                 StatsColumn(
                     id: "time", title: "Run time", help: "Wall-clock time summed over runs",
                     width: 76,
                     sortKey: { .number($0.runTime) },
-                    cell: { AnyView(NumberCell(text: $0.runTime.compactDuration, dimmed: false)) }
+                    content: { .number($0.runTime.compactDuration) }
                 ),
             ],
             sort: $sort,
@@ -799,78 +878,79 @@ private struct RepositoriesTable: View {
                     id: "repo", title: "Repository", help: "Repositories with runs in the window",
                     width: nil, minWidth: 180,
                     sortKey: { .text($0.shortName.lowercased()) },
-                    cell: { repo in
-                        AnyView(HStack(spacing: 6) {
-                            Text(repo.shortName).lineLimit(1)
-                            if repo.red > 0 {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(ChartPalette.critical)
-                                    .help("\(repo.red) \(repo.red == 1 ? "workflow" : "workflows") failing on the default branch")
-                            }
-                        }
-                        .help(repo.repo))
+                    content: { repo in
+                        .marked(
+                            repo.shortName,
+                            mark: repo.red > 0
+                                ? .init(
+                                    symbol: "xmark.circle.fill", tone: .critical,
+                                    help: "\(repo.red) \(repo.red == 1 ? "workflow" : "workflows") failing on the default branch"
+                                )
+                                : nil,
+                            help: repo.repo
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "time", title: "Run time", help: "Wall-clock time summed over runs, and its change on the period before",
                     width: 110,
                     sortKey: { .number($0.current.runTime) },
-                    cell: { repo in
-                        AnyView(HStack(spacing: 6) {
-                            Text(repo.current.runTime.compactDuration).monospacedDigit()
-                            if hasPrevious { ChangeLabel(change: StatChange.percent(repo.current.runTime, repo.previous.runTime, higherIsWorse: true)).font(.caption) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading))
+                    content: { repo in
+                        .change(
+                            repo.current.runTime.compactDuration,
+                            hasPrevious ? StatChange.percent(repo.current.runTime, repo.previous.runTime, higherIsWorse: true) : nil
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "share", title: "Share", help: "Share of the org's run time",
                     width: 56,
                     sortKey: { .number($0.share) },
-                    cell: { AnyView(NumberCell(text: $0.share < 0.005 ? "~0%" : ActionsView.percent($0.share), dimmed: false)) }
+                    content: { .number($0.share < 0.005 ? "~0%" : ActionsView.percent($0.share)) }
                 ),
                 StatsColumn(
                     id: "runs", title: "Runs", help: "Runs created in the window, and the change on the period before",
                     width: 96,
                     sortKey: { .number(Double($0.current.runs)) },
-                    cell: { repo in
-                        AnyView(HStack(spacing: 6) {
-                            Text("\(repo.current.runs)").monospacedDigit()
-                            if hasPrevious { ChangeLabel(change: StatChange.percent(Double(repo.current.runs), Double(repo.previous.runs), higherIsWorse: nil)).font(.caption) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading))
+                    content: { repo in
+                        .change(
+                            "\(repo.current.runs)",
+                            hasPrevious ? StatChange.percent(Double(repo.current.runs), Double(repo.previous.runs), higherIsWorse: nil) : nil
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "trend", title: "Run time trend", help: "Run time week by week",
                     width: 110,
                     sortKey: { .number($0.current.runTime) },
-                    cell: { repo in
-                        AnyView(SparkBars(values: repo.weeks.map(\.runTime), help: repo.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.runTime.compactDuration)" }.joined(separator: "\n")))
+                    content: { repo in
+                        .sparkBars(
+                            repo.weeks.map(\.runTime),
+                            help: repo.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.runTime.compactDuration)" }.joined(separator: "\n")
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "distribution", title: "Distribution", help: "Runs by how long they took: up to 60s, 5, 10, 20, 60 minutes, and longer",
                     width: 96,
                     sortKey: { .number($0.current.duration.median ?? -1) },
-                    cell: { AnyView(HistogramCell(histogram: $0.histogram)) }
+                    content: { .histogram($0.histogram.counts) }
                 ),
                 StatsColumn(
                     id: "p90", title: "p90", help: "90th percentile run duration",
                     width: 60,
                     sortKey: { .number($0.current.duration.p90 ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.current.duration.p90?.compactDuration ?? "-", dimmed: $0.current.duration.p90 == nil)) }
+                    content: { .number($0.current.duration.p90?.compactDuration ?? "-", dimmed: $0.current.duration.p90 == nil) }
                 ),
                 StatsColumn(
                     id: "failed", title: "Failed", help: "Share of runs that failed, of those that passed or failed, and the change in points",
                     width: 96,
                     sortKey: { .number($0.current.counts.failureRate ?? -1) },
-                    cell: { repo in
-                        AnyView(HStack(spacing: 6) {
-                            Text(ActionsView.percent(repo.current.counts.failureRate)).monospacedDigit()
-                            if hasPrevious { ChangeLabel(change: StatChange.points(repo.current.counts.failureRate, repo.previous.counts.failureRate, higherIsWorse: true)).font(.caption) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading))
+                    content: { repo in
+                        .change(
+                            ActionsView.percent(repo.current.counts.failureRate),
+                            hasPrevious ? StatChange.points(repo.current.counts.failureRate, repo.previous.counts.failureRate, higherIsWorse: true) : nil
+                        )
                     }
                 ),
             ],

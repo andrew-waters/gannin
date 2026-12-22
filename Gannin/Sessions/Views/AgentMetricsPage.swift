@@ -285,15 +285,15 @@ struct AgentMetricsPage: View {
     private var reviewerColumns: [StatsColumn<ReviewerRow>] {
         let who = StatsColumn<ReviewerRow>(
             id: "who", title: "Reviewer", help: "Who ran the review", minWidth: 180,
-            sortKey: { .text($0.id) }, cell: { row in AnyView(Text("@\(row.id)").fontWeight(.medium)) })
+            sortKey: { .text($0.id) }, content: { row in .text("@\(row.id)", style: .emphasised) })
         let accepted = StatsColumn<ReviewerRow>(
             id: "accepted", title: "Acted on", help: "Posted findings whose threads were resolved", width: 90, alignment: .trailing,
             sortKey: { row in .number(row.posted == 0 ? -1 : Double(row.accepted) / Double(row.posted)) },
-            cell: { row in AnyView(Text(Self.percent(row.accepted, of: row.posted)).monospacedDigit()) })
+            content: { row in .text(Self.percent(row.accepted, of: row.posted), style: .digits) })
         let last = StatsColumn<ReviewerRow>(
             id: "last", title: "Last review", help: "When they last reviewed", width: 130,
             sortKey: { row in .number(row.last.timeIntervalSince1970) },
-            cell: { row in AnyView(Text(row.last.formatted(.relative(presentation: .named))).foregroundStyle(.secondary)) })
+            content: { row in .text(row.last.formatted(.relative(presentation: .named)), style: .secondary) })
         let reviews = number("reviews", "Reviews", "Reviews run") { $0.reviews }
         let automatic = number("automatic", "By themselves", "Posted automatically, from review requests") { $0.automatic }
         let posted = number("posted", "Posted", "Findings posted") { $0.posted }
@@ -304,67 +304,57 @@ struct AgentMetricsPage: View {
     private func number(_ id: String, _ title: String, _ help: String, _ value: @escaping (ReviewerRow) -> Int) -> StatsColumn<ReviewerRow> {
         StatsColumn(id: id, title: title, help: help, width: 100, alignment: .trailing,
                     sortKey: { .number(Double(value($0))) },
-                    cell: { row in AnyView(Text("\(value(row))").monospacedDigit()) })
+                    content: { row in .text("\(value(row))", style: .digits) })
     }
 
     private var reviewColumns: [StatsColumn<Row>] {
         let pr = StatsColumn<Row>(
             id: "pr", title: "Pull request", help: "The PR reviewed", minWidth: 280,
-            sortKey: { row in .text(row.record.title) }, cell: { row in AnyView(Self.pullRequestCell(row.record)) })
+            sortKey: { row in .text(row.record.title) },
+            content: { row in
+                .twoLine(
+                    row.record.title,
+                    detail: "\(row.record.repo)#\(row.record.number)\(row.record.author.map { " by @\($0)" } ?? "")"
+                )
+            })
         let reviewer = StatsColumn<Row>(
             id: "reviewer", title: "Reviewer", help: "Who ran it", width: 130,
-            sortKey: { row in .text(row.record.reviewer) }, cell: { row in AnyView(Self.reviewerCell(row)) })
+            sortKey: { row in .text(row.record.reviewer) },
+            content: { row in
+                .marked(
+                    "@\(row.record.reviewer)",
+                    mark: row.isLocal ? .init(symbol: "laptopcomputer", tone: .secondary, help: "On this Mac, not recorded in the harness yet") : nil
+                )
+            })
         let verdict = StatsColumn<Row>(
             id: "verdict", title: "Verdict", help: "What the reviewer would do", width: 120,
             sortKey: { row in .text(row.record.verdict ?? "") },
-            cell: { row in AnyView(Text(Self.verdict(row.record.verdict)).foregroundStyle(.secondary)) })
+            content: { row in .text(Self.verdict(row.record.verdict), style: .secondary) })
         let effort = StatsColumn<Row>(
             id: "effort", title: "Effort", help: "Review effort, 1 to 5", width: 70, alignment: .trailing,
             sortKey: { row in .number(Double(row.record.effort ?? 0)) },
-            cell: { row in AnyView(Text(row.record.effort.map(String.init) ?? "").monospacedDigit()) })
+            content: { row in .text(row.record.effort.map(String.init) ?? "", style: .digits) })
         let posted = StatsColumn<Row>(
             id: "posted", title: "Posted", help: "Findings posted, of those it raised", width: 80, alignment: .trailing,
-            sortKey: { row in .number(Double(row.record.posted.count)) }, cell: { row in AnyView(Self.postedCell(row.record)) })
+            sortKey: { row in .number(Double(row.record.posted.count)) },
+            content: { row in
+                row.record.postedAt == nil
+                    ? .text("Not yet", style: .secondary)
+                    : .text("\(row.record.posted.count) of \(row.record.findings.count)", style: .digits)
+            })
         let accepted = StatsColumn<Row>(
             id: "accepted", title: "Acted on", help: "Posted findings whose threads were resolved, when last looked at", width: 80, alignment: .trailing,
             sortKey: { row in .number(Double(row.record.accepted.count)) },
-            cell: { row in AnyView(Text(row.record.posted.isEmpty ? "" : "\(row.record.accepted.count)").monospacedDigit()) })
+            content: { row in .text(row.record.posted.isEmpty ? "" : "\(row.record.accepted.count)", style: .digits) })
         let state = StatsColumn<Row>(
             id: "state", title: "PR", help: "The PR's state when last looked at", width: 80,
             sortKey: { row in .text(row.record.state ?? "") },
-            cell: { row in AnyView(Text(row.record.state?.capitalized ?? "").foregroundStyle(.secondary)) })
+            content: { row in .text(row.record.state?.capitalized ?? "", style: .secondary) })
         let when = StatsColumn<Row>(
             id: "when", title: "When", help: "Posted, else started", width: 120,
             sortKey: { row in .number(row.date.timeIntervalSince1970) },
-            cell: { row in AnyView(Text(row.date.formatted(.relative(presentation: .named))).foregroundStyle(.secondary)) })
+            content: { row in .text(row.date.formatted(.relative(presentation: .named)), style: .secondary) })
         return [pr, reviewer, verdict, effort, posted, accepted, state, when]
-    }
-
-    private static func pullRequestCell(_ record: ReviewRecord) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(record.title).lineLimit(1)
-            Text("\(record.repo)#\(record.number)\(record.author.map { " by @\($0)" } ?? "")")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-    }
-
-    private static func reviewerCell(_ row: Row) -> some View {
-        HStack(spacing: 4) {
-            Text("@\(row.record.reviewer)").lineLimit(1)
-            if row.isLocal {
-                Image(systemName: "laptopcomputer")
-                    .foregroundStyle(.secondary)
-                    .help("On this Mac, not recorded in the harness yet")
-            }
-        }
-    }
-
-    private static func postedCell(_ record: ReviewRecord) -> some View {
-        Text(record.postedAt == nil ? "Not yet" : "\(record.posted.count) of \(record.findings.count)")
-            .monospacedDigit()
-            .foregroundStyle(record.postedAt == nil ? .secondary : .primary)
     }
 
     static func verdict(_ verdict: String?) -> String {

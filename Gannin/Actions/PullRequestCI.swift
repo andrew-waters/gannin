@@ -3,7 +3,7 @@ import Foundation
 /// One PR's CI: the workflow runs matched to it, the time they took and
 /// what drove it. Time is wall clock summed over runs, as the rest of the
 /// CI page counts it, and only a run's latest attempt is listed.
-struct PullRequestCI: Identifiable, Hashable {
+nonisolated struct PullRequestCI: Identifiable, Hashable, Sendable {
     struct WorkflowTime: Hashable {
         let name: String
         let time: TimeInterval
@@ -176,7 +176,7 @@ struct PullRequestCI: Identifiable, Hashable {
 }
 
 /// One author's PRs and the CI they took, against everyone's.
-struct PersonCI: Identifiable, Hashable {
+nonisolated struct PersonCI: Identifiable, Hashable {
     let login: String
     let pullRequests: [PullRequestCI]
     let runTime: TimeInterval
@@ -198,7 +198,7 @@ struct PersonCI: Identifiable, Hashable {
 
 /// How CI time follows the amount of change: per merged PR, by size band,
 /// and week by week across the org.
-struct CIScaling: Hashable {
+nonisolated struct CIScaling: Hashable {
     struct Band: Identifiable, Hashable {
         let label: String
         let count: Int
@@ -284,7 +284,7 @@ struct CIScaling: Hashable {
 /// uses it, what drives it and how it follows the amount of change. A PR
 /// belongs to the period its latest run was created in, with all its runs.
 /// PRs by bots are counted apart, and excluded authors left out.
-struct PullRequestCIMetrics {
+nonisolated struct PullRequestCIMetrics: Sendable {
     /// People's PRs in the window, most CI time first.
     let pullRequests: [PullRequestCI]
     /// Bots' PRs in the window.

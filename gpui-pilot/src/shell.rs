@@ -2707,13 +2707,24 @@ impl Workspace {
             }
             detail.push_str("\n\n");
         }
-        detail.push_str("Downloads Gannin-GPUI, verifies its SHA-256 checksum and Developer ID signature, replaces Gannin.app, and relaunches.");
-        let answer = window.prompt(gpui::PromptLevel::Info, &heading, Some(&detail), &["Install & Relaunch", "Later"], cx);
+        if cfg!(target_os = "macos") {
+            detail.push_str("Downloads Gannin-GPUI, verifies its SHA-256 checksum and Developer ID signature, replaces Gannin.app, and relaunches.");
+        } else {
+            detail.push_str("Opens the Linux release download for your architecture in your browser.");
+        }
+        let primary = if cfg!(target_os = "macos") { "Install & Relaunch" } else { "Download" };
+        let answer = window.prompt(gpui::PromptLevel::Info, &heading, Some(&detail), &[primary, "Later"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await.ok() != Some(0) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| this.install_update(info, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if cfg!(target_os = "macos") {
+                    this.install_update(info, window, cx);
+                } else {
+                    cx.open_url(&crate::updater::download_url_for_platform(&info));
+                }
+            });
         })
         .detach();
     }

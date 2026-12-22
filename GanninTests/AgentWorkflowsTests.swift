@@ -140,12 +140,17 @@ struct AgentWorkflowsTests {
         #expect(workflow.timing(ofStageAt: 2) == .pr)
     }
 
-    @Test func passCountsLeaveOutLocalStagesWhenThereIsASession() {
+    @Test func aLocalReviewersRoundsAreCountedByItsOwnDefault() {
         let workflow = AgentWorkflow(name: "W", stages: [
             stage("a", when: "prepare"), stage("me", interactive: true), stage("l", when: "local"), stage("p", when: "pr"),
         ])
-        // The preparing, session and PR steps: the local one runs nowhere yet.
-        #expect(PassCount.of(workflow, specialists: [:], defaultModel: nil, activity: .work) == [PassCount(label: ProviderID.claudeCode.title, passes: 3)])
+        // Preparing (1), the session (1), the local reviewer (three rounds when it sets none) and the PR step (1).
+        #expect(PassCount.of(workflow, specialists: [:], defaultModel: nil, activity: .work) == [PassCount(label: ProviderID.claudeCode.title, passes: 6)])
+        // A local reviewer's own rounds win.
+        let two = AgentWorkflow(name: "W", stages: [
+            stage("me", interactive: true), AgentStage(id: "l", when: "local", steps: [AgentStep(id: "r", specialist: "r", rounds: 2), AgentStep(id: "t", command: "npm test")]),
+        ])
+        #expect(PassCount.of(two, specialists: [:], defaultModel: nil, activity: .work) == [PassCount(label: ProviderID.claudeCode.title, passes: 3)])
         // Without a session (a review) every stage counts.
         let review = AgentWorkflow(name: "R", stages: [stage("a"), stage("l", when: "local")])
         #expect(PassCount.of(review, specialists: [:], defaultModel: nil, activity: .review) == [PassCount(label: ProviderID.claudeCode.title, passes: 2)])
