@@ -297,13 +297,7 @@ pub struct ResolvedPrompt {
 
 fn parse_resolved_prompt(path: &str, raw: &str, harness_repo: &str, branch: &str) -> ResolvedPrompt {
     if let Some(doc) = crate::harness_doc::parse(path, raw, harness_repo, branch) {
-        let skills = doc
-            .front_matter
-            .iter()
-            .find(|(k, _)| k == "skills")
-            .map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
-            .unwrap_or_default();
-        return ResolvedPrompt { body: doc.body().trim().to_string(), skills };
+        return ResolvedPrompt { body: doc.body().trim().to_string(), skills: doc.skills() };
     }
     let text = raw.trim_start();
     let body = if let Some(rest) = text.strip_prefix("---") {

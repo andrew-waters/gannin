@@ -54,9 +54,13 @@ impl Snapshot {
 /// `notes/`, people's shared notes (`notes.rs`).
 const DOC_FOLDERS: [&str; 13] = ["plans", "requirements", "decisions", "findings", "skills", "prompts", "learnings", "research", "refines", "specialists", "architecture", "shortcuts", "notes"];
 
-/// What a snapshot keeps: Markdown in the documents' folders, and JSON
-/// under `.gannin/` (`HarnessDataFile.isData`).
+/// What a snapshot keeps: Markdown in the documents' folders, JSON under
+/// `.gannin/` (`HarnessDataFile.isData`), and Blueprint YAML under
+/// `.gannin/blueprints/`.
 fn wanted(path: &str) -> bool {
+    if path.starts_with(".gannin/blueprints/") {
+        return path.ends_with(".yaml") || path.ends_with(".yml");
+    }
     if path.starts_with(".gannin/") {
         return path.ends_with(".json");
     }
@@ -69,15 +73,14 @@ pub fn snapshots(org: &str) -> Vec<Arc<Snapshot>> {
     crate::projects::harness_repos(org).iter().filter_map(|repo| snapshot(org, repo)).collect()
 }
 
-/// One harness as it is on GitHub, or None when it can't be read (no
-/// checkout and no clone, or git failing).
+/// One harness as its default branch has it, or None when it can't be read
+/// (no checkout and no clone, or git failing).
 pub fn snapshot(org: &str, repo: &str) -> Option<Arc<Snapshot>> {
     let path = checkout(org, repo)?;
     fetch(&path);
     let reference = default_ref(&path)?;
     let commit = git(&path, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")])?;
-    static READ: Mutex<Option<HashMap<PathBuf, Arc<Snapshot>>>> = Mutex::new(None);
-    if let Some(held) = READ.lock().ok().and_then(|r| r.as_ref().and_then(|m| m.get(&path).cloned())) {
+    if let Some(held) = read_cache().lock().ok().and_then(|m| m.get(&path).cloned()) {
         if held.commit == commit {
             return Some(held);
         }
@@ -85,8 +88,8 @@ pub fn snapshot(org: &str, repo: &str) -> Option<Arc<Snapshot>> {
     let files = read_files(&path, &commit, wanted)?;
     let branch = reference.strip_prefix("origin/").unwrap_or(&reference).to_string();
     let snapshot = Arc::new(Snapshot { repo: repo.to_string(), branch, commit, files });
-    if let Ok(mut read) = READ.lock() {
-        read.get_or_insert_with(HashMap::new).insert(path, snapshot.clone());
+    if let Ok(mut read) = read_cache().lock() {
+        read.insert(path, snapshot.clone());
     }
     Some(snapshot)
 }
@@ -99,9 +102,8 @@ pub fn snapshot_prefix(org: &str, repo: &str, prefix: &str) -> Option<Arc<Snapsh
     fetch(&path);
     let reference = default_ref(&path)?;
     let commit = git(&path, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")])?;
-    static READ_PREFIX: Mutex<Option<HashMap<(PathBuf, String), Arc<Snapshot>>>> = Mutex::new(None);
     let key = (path.clone(), prefix.to_string());
-    if let Some(held) = READ_PREFIX.lock().ok().and_then(|r| r.as_ref().and_then(|m| m.get(&key).cloned())) {
+    if let Some(held) = read_prefix_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
         if held.commit == commit {
             return Some(held);
         }
@@ -109,8 +111,8 @@ pub fn snapshot_prefix(org: &str, repo: &str, prefix: &str) -> Option<Arc<Snapsh
     let files = read_files(&path, &commit, |p| p.starts_with(prefix))?;
     let branch = reference.strip_prefix("origin/").unwrap_or(&reference).to_string();
     let snapshot = Arc::new(Snapshot { repo: repo.to_string(), branch, commit, files });
-    if let Ok(mut read) = READ_PREFIX.lock() {
-        read.get_or_insert_with(HashMap::new).insert(key, snapshot.clone());
+    if let Ok(mut read) = read_prefix_cache().lock() {
+        read.insert(key, snapshot.clone());
     }
     Some(snapshot)
 }
@@ -144,16 +146,54 @@ fn fetched_at() -> &'static Mutex<HashMap<PathBuf, Instant>> {
     FETCHED.get_or_init(Default::default)
 }
 
-/// Fetches the harness again on its next read, after a commit to it.
+fn read_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Snapshot>>> {
+    static READ: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Snapshot>>>> = std::sync::OnceLock::new();
+    READ.get_or_init(Default::default)
+}
+
+fn read_prefix_cache() -> &'static Mutex<HashMap<(PathBuf, String), Arc<Snapshot>>> {
+    static READ_PREFIX: std::sync::OnceLock<Mutex<HashMap<(PathBuf, String), Arc<Snapshot>>>> = std::sync::OnceLock::new();
+    READ_PREFIX.get_or_init(Default::default)
+}
+
+fn clear_path(path: &Path) {
+    if let Ok(mut fetched) = fetched_at().lock() {
+        fetched.remove(path);
+    }
+    if let Ok(mut read) = read_cache().lock() {
+        read.remove(path);
+    }
+    if let Ok(mut read_prefix) = read_prefix_cache().lock() {
+        read_prefix.retain(|(p, _), _| p != path);
+    }
+}
+
+/// Fetches the harness again on its next read, after a commit to it or during
+/// a refresh.
 pub fn refetch(org: &str, repo: &str) {
     let local = crate::launch::harness_path(org, repo);
-    let clone = repo.split_once('/').map(|(owner, name)| crate::paths::app_dir().join("harnesses").join(owner).join(name));
-    if let Ok(mut fetched) = fetched_at().lock() {
-        fetched.remove(&local);
-        if let Some(clone) = clone {
-            fetched.remove(&clone);
-        }
+    clear_path(&local);
+    if let Some((owner, name)) = repo.split_once('/') {
+        let clone = crate::paths::app_dir().join("harnesses").join(owner).join(name);
+        clear_path(&clone);
     }
+}
+
+/// Forces a fresh `git fetch origin` and snapshot read for every harness of
+/// `org`, bypassing the fetch throttle and snapshot caches. Call off the main
+/// thread. Returns the total number of files read across the org's harnesses.
+pub fn sync_org(org: &str, on_progress: impl Fn(usize, usize)) -> usize {
+    let repos = crate::projects::harness_repos(org);
+    let total = repos.len();
+    let mut files = 0;
+    for (i, repo) in repos.iter().enumerate() {
+        refetch(org, repo);
+        if let Some(snap) = snapshot(org, repo) {
+            files += snap.files.len();
+        }
+        on_progress(i + 1, total);
+    }
+    files
 }
 
 /// `git fetch origin`, unless it was fetched in the last few minutes. A
@@ -240,4 +280,34 @@ fn with_auth(command: &mut Command) -> &mut Command {
             .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}"));
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_path_invalidates_fetch_and_snapshot_caches() {
+        let target = PathBuf::from("/tmp/gannin-test-clear-path-target");
+        let other = PathBuf::from("/tmp/gannin-test-clear-path-other");
+        let snap = Arc::new(Snapshot { repo: "acme/harness".into(), branch: "main".into(), commit: "abc".into(), files: Vec::new() });
+
+        fetched_at().lock().unwrap().insert(target.clone(), Instant::now());
+        fetched_at().lock().unwrap().insert(other.clone(), Instant::now());
+        read_cache().lock().unwrap().insert(target.clone(), snap.clone());
+        read_cache().lock().unwrap().insert(other.clone(), snap.clone());
+        read_prefix_cache().lock().unwrap().insert((target.clone(), "sbom/".into()), snap.clone());
+        read_prefix_cache().lock().unwrap().insert((other.clone(), "sbom/".into()), snap);
+
+        clear_path(&target);
+
+        assert!(!fetched_at().lock().unwrap().contains_key(&target));
+        assert!(!read_cache().lock().unwrap().contains_key(&target));
+        assert!(!read_prefix_cache().lock().unwrap().contains_key(&(target, "sbom/".into())));
+        assert!(fetched_at().lock().unwrap().contains_key(&other));
+        assert!(read_cache().lock().unwrap().contains_key(&other));
+        assert!(read_prefix_cache().lock().unwrap().contains_key(&(other.clone(), "sbom/".into())));
+
+        clear_path(&other);
+    }
 }

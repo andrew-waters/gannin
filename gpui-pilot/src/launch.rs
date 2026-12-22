@@ -664,6 +664,130 @@ pub fn opening_prompt(reference: &str, title: &str, branch: &str) -> String {
     )
 }
 
+/// Placeholder values filled into a harness prompt (`prompts/*.md`), matching
+/// Gannin's `HarnessPromptLibrary.values`.
+pub struct PromptValues<'a> {
+    pub reference: &'a str,
+    pub title: &'a str,
+    pub url: &'a str,
+    pub repo: &'a str,
+    pub number: i64,
+    pub branch: &'a str,
+}
+
+/// Replaces `{{issue}}`, `{{pr}}`, `{{title}}`, `{{url}}`, `{{repo}}`,
+/// `{{number}}` and `{{branch}}` in a harness prompt body.
+pub fn fill_prompt_template(body: &str, values: &PromptValues<'_>) -> String {
+    body.replace("{{issue}}", values.reference)
+        .replace("{{pr}}", values.reference)
+        .replace("{{title}}", values.title)
+        .replace("{{url}}", values.url)
+        .replace("{{repo}}", values.repo)
+        .replace("{{number}}", &values.number.to_string())
+        .replace("{{branch}}", values.branch)
+}
+
+/// Formats a harness prompt file's raw markdown into the instructions block
+/// appended to Gannin's opening prompt when picking up a ticket.
+pub fn format_work_prompt(path: &str, raw: &str, harness_repo: &str, branch: &str, values: &PromptValues<'_>) -> String {
+    let (title, body_raw, skills) = if let Some(doc) = crate::harness_doc::parse(path, raw, harness_repo, branch) {
+        let skills: Vec<String> = doc
+            .front_matter
+            .iter()
+            .find(|(k, _)| k == "skills")
+            .map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        (doc.title.clone(), doc.body().to_string(), skills)
+    } else {
+        let text = raw.trim_start();
+        let body = if let Some(rest) = text.strip_prefix("---") {
+            rest.find("\n---").map(|end| rest[end + 4..].trim()).unwrap_or(text.trim())
+        } else {
+            text.trim()
+        };
+        let fallback_title = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".md").to_string();
+        (fallback_title, body.to_string(), Vec::new())
+    };
+    let trimmed = body_raw.trim();
+    let without_heading = match trimmed.strip_prefix("# ") {
+        Some(rest) => rest.split_once('\n').map(|(_, tail)| tail.trim()).unwrap_or(""),
+        None => trimmed,
+    };
+    let filled = fill_prompt_template(without_heading, values);
+    let mut parts: Vec<String> = Vec::new();
+    if filled.is_empty() {
+        parts.push(format!("Read and follow the harness prompt at `{path}`."));
+    } else {
+        parts.push(format!("From the team's prompt \"{title}\" (`{path}` in the harness):\n\n{filled}"));
+    }
+    if !skills.is_empty() {
+        let list = skills.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
+        parts.push(format!("Use these skills from the harness: read each one before you start, and follow it where it applies.\n{list}"));
+    }
+    parts.join("\n\n")
+}
+
+/// Appends harness prompt instructions onto Gannin's opening prompt.
+pub fn append_work_prompt(base_prompt: &str, instructions: &str) -> String {
+    let extra = instructions.trim();
+    if extra.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("{base_prompt}\n\n{extra}")
+    }
+}
+
+fn is_safe_rel_path(path: &str) -> bool {
+    let p = Path::new(path);
+    !p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+}
+
+/// Reads the org's configured ticket pickup prompt (`prompts/*.md`) from a
+/// local harness checkout (when running locally) or the harness git snapshot,
+/// and formats it with the ticket's placeholders filled in. Falls back to
+/// telling the agent to read the prompt path in the harness when unreachable.
+pub fn resolve_work_prompt(
+    org: &str,
+    launch_harness_repo: &str,
+    local_harness: Option<&Path>,
+    choice: &crate::projects::WorkPrompt,
+    values: &PromptValues<'_>,
+) -> String {
+    let path = choice.path.trim();
+    if path.is_empty() || !is_safe_rel_path(path) {
+        return String::new();
+    }
+    let preferred_repo = choice.harness.as_deref().unwrap_or(launch_harness_repo);
+    if let Some(local) = local_harness {
+        let candidate_root = if preferred_repo.eq_ignore_ascii_case(launch_harness_repo) {
+            local.to_path_buf()
+        } else {
+            harness_path(org, preferred_repo)
+        };
+        if let Ok(raw) = std::fs::read_to_string(candidate_root.join(path)) {
+            return format_work_prompt(path, &raw, preferred_repo, "local", values);
+        }
+        if !preferred_repo.eq_ignore_ascii_case(launch_harness_repo) {
+            if let Ok(raw) = std::fs::read_to_string(local.join(path)) {
+                return format_work_prompt(path, &raw, launch_harness_repo, "local", values);
+            }
+        }
+    }
+    if let Some(snapshot) = crate::harness_git::snapshot(org, preferred_repo) {
+        if let Some(raw) = snapshot.file(path) {
+            return format_work_prompt(path, raw, &snapshot.repo, &snapshot.branch, values);
+        }
+    }
+    if !preferred_repo.eq_ignore_ascii_case(launch_harness_repo) {
+        if let Some(snapshot) = crate::harness_git::snapshot(org, launch_harness_repo) {
+            if let Some(raw) = snapshot.file(path) {
+                return format_work_prompt(path, raw, &snapshot.repo, &snapshot.branch, values);
+            }
+        }
+    }
+    format!("Read and follow the harness prompt at `{path}`.")
+}
+
 /// `pullRequestReviewPrompt`, with no team learnings or review config. The
 /// team's default review prompts are named, not inlined: claude reads them
 /// in the harness after the start script pulls it, here or on a server.
@@ -722,6 +846,117 @@ pub fn quick_change_prompt(repo: &str, title: &str, branch: &str, screenshots: b
     format!(
         "You're making a quick change in {repo}, \"{title}\", in the team's harness. Read .worktrees/{branch}/.gannin/brief.md first: it has the note{}. It's meant to be small, so there's no plan document: look through the code, say in a line or two what you'll change. Then make the change in a worktree of the repo under .worktrees/{branch}/, as the brief says, never in projects/ or the harness checkout itself. If it turns out not to be small, stop and say so before going further.",
         if screenshots { " and the screenshots to look at" } else { "" }
+    )
+}
+
+/// An issue, pull request, or local note attached to a reminder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TodoLinkContext {
+    Issue { repo: String, number: u64, title: Option<String>, url: String },
+    Pr { repo: String, number: u64, url: String },
+    Note { title: String, body: String },
+}
+
+/// Context passed into `todo_brief` and `todo_prompt` when opening a session
+/// from a Marra reminder/todo.
+#[derive(Clone, Debug)]
+pub struct TodoContext {
+    pub text: String,
+    pub notes: String,
+    pub added: String,
+    pub due: Option<String>,
+    pub plan: Option<crate::todos::PlanItem>,
+    pub links: Vec<TodoLinkContext>,
+}
+
+/// Brief written into `.worktrees/<branch>/.gannin/brief.md` when starting a
+/// session from a Marra reminder/todo.
+pub fn todo_brief(ctx: &TodoContext, harness_repo: &str, harness_path: &Path, branch: &str) -> String {
+    let harness_name = harness_repo.rsplit('/').next().unwrap_or(harness_repo);
+    let mut out = format!("# Reminder: {}\n\n", ctx.text.trim());
+    let mut facts = vec![format!("- Added: {}", ctx.added)];
+    if let Some(due) = &ctx.due {
+        facts.push(format!("- Due: {due}"));
+    }
+    if let Some(plan) = &ctx.plan {
+        facts.push(format!("- Plan: {} (`{}` in `{}`)", plan.title, plan.path, plan.harness));
+        if plan.item.trim() != ctx.text.trim() {
+            facts.push(format!("- Plan checklist item: {}", plan.item));
+        }
+    }
+    for link in &ctx.links {
+        match link {
+            TodoLinkContext::Issue { repo, number, title, url } => {
+                let label = match title.as_deref().filter(|t| !t.trim().is_empty()) {
+                    Some(t) => format!("{repo}#{number}: {t} ({url})"),
+                    None => format!("{repo}#{number} ({url})"),
+                };
+                facts.push(format!("- Linked issue: {label} — inspect with `gh issue view {number} --repo {repo} --comments`"));
+            }
+            TodoLinkContext::Pr { repo, number, url } => {
+                facts.push(format!("- Linked PR: {repo}#{number} ({url}) — inspect with `gh pr view {number} --repo {repo} --comments`"));
+            }
+            TodoLinkContext::Note { .. } => {}
+        }
+    }
+    out.push_str(&facts.join("\n"));
+    out.push_str("\n\n");
+    if !ctx.notes.trim().is_empty() {
+        out.push_str("## Notes\n\n");
+        out.push_str(ctx.notes.trim());
+        out.push_str("\n\n");
+    }
+    let notes: Vec<(&str, &str)> = ctx
+        .links
+        .iter()
+        .filter_map(|l| match l {
+            TodoLinkContext::Note { title, body } => Some((title.as_str(), body.as_str())),
+            _ => None,
+        })
+        .collect();
+    if !notes.is_empty() {
+        out.push_str("## Linked notes\n\n");
+        for (title, body) in notes {
+            out.push_str(&format!("### {title}\n\n{}\n\n", body.trim()));
+        }
+    }
+    let mut working = vec![
+        format!("- You're in the team's harness, {harness_repo}, checked out at `{}`. Its CLAUDE.md lists the projects and how work goes here.", harness_path.display()),
+        format!(
+            "- The code repos are shared clones under `projects/<name>` (some a folder further down, as `projects/<group>/<name>`), kept on their default branch. Don't work in them. This session's folder is `.worktrees/{branch}/`: give each repo you need to change a worktree there, on the branch `{branch}`, from the harness root:\n\n  ```bash\n  git -C projects/<name> fetch origin\n  git -C projects/<name> worktree add \"$PWD/.worktrees/{branch}/<name>\" -b {branch} origin/HEAD\n  ```\n\n  If the branch already exists, leave out `-b` and `origin/HEAD`."
+        ),
+        format!(
+            "- If the harness has no `projects/` folder, it's the code repo too: the code is {harness_repo} itself. Don't work in its checkout; give it one worktree in `.worktrees/{branch}/{harness_name}` the same way (`git -C . fetch origin` and `git -C . worktree add \"$PWD/.worktrees/{branch}/{harness_name}\" -b {branch} origin/HEAD`)."
+        ),
+    ];
+    if let Some(plan) = &ctx.plan {
+        working.push(format!("- Read `{}` in the harness first for full context on this checklist item; if the work completes the checklist item, ask before ticking it off and pushing the plan update.", plan.path));
+    }
+    working.push(format!("- `.worktrees/{branch}/.gannin/` is Gannin's (this brief and the session's hooks). `.worktrees/` and `projects/` are kept out of the harness's git."));
+    out.push_str(&format!("## Working here\n\n{}\n", working.join("\n")));
+    out
+}
+
+/// Opening prompt for a session started from a Marra reminder/todo.
+pub fn todo_prompt(ctx: &TodoContext, branch: &str) -> String {
+    let mut extras = Vec::new();
+    if let Some(plan) = &ctx.plan {
+        extras.push(format!("the plan `{}`", plan.path));
+    }
+    if ctx.links.iter().any(|l| matches!(l, TodoLinkContext::Issue { .. } | TodoLinkContext::Pr { .. })) {
+        extras.push("its linked issues/PRs".into());
+    }
+    if !ctx.notes.trim().is_empty() || ctx.links.iter().any(|l| matches!(l, TodoLinkContext::Note { .. })) {
+        extras.push("your notes".into());
+    }
+    let detail = if extras.is_empty() {
+        "the reminder".to_string()
+    } else {
+        format!("the reminder along with {}", extras.join(", "))
+    };
+    format!(
+        "You're picking up this reminder in the team's harness: \"{}\". Read .worktrees/{branch}/.gannin/brief.md first: it has {detail}. Review the relevant plan, issues, or code to see where things stand, then summarise the current state and propose what to do next before making changes. Make any code changes in a worktree under .worktrees/{branch}/, never in projects/ or the harness checkout itself. If you have questions for me, ask them with the AskUserQuestion tool rather than as plain text.",
+        ctx.text.trim()
     )
 }
 
@@ -905,5 +1140,96 @@ mod tests {
         assert!(agy_script.contains("--mode plan --dangerously-skip-permissions"));
         assert!(agy_script.contains("trustedWorkspaces"));
         assert!(agy_script.contains("printf idle > \"$session/state\""));
+    }
+
+    #[test]
+    fn format_work_prompt_fills_placeholders_and_includes_skills() {
+        let raw = "---\ntype: prompt\nsummary: Standard ticket workflow\nuse: [work]\nskills: [tdd, safe-migrations]\n---\n\n# Ticket kickoff\n\nWork on {{issue}} ({{title}}) on branch `{{branch}}` in {{repo}} (#{{number}}, {{url}}).\n";
+        let values = PromptValues {
+            reference: "acme/api#42",
+            title: "Retry webhooks",
+            url: "https://github.com/acme/api/issues/42",
+            repo: "acme/api",
+            number: 42,
+            branch: "42-retry-webhooks",
+        };
+        let formatted = format_work_prompt("prompts/ticket-kickoff.md", raw, "acme/harness", "main", &values);
+        assert!(formatted.contains("From the team's prompt \"Ticket kickoff\" (`prompts/ticket-kickoff.md` in the harness):"));
+        assert!(formatted.contains("Work on acme/api#42 (Retry webhooks) on branch `42-retry-webhooks` in acme/api (#42, https://github.com/acme/api/issues/42)."));
+        assert!(!formatted.contains("# Ticket kickoff"));
+        assert!(formatted.contains("Use these skills from the harness"));
+        assert!(formatted.contains("- `tdd`"));
+        assert!(formatted.contains("- `safe-migrations`"));
+
+        let combined = append_work_prompt(&opening_prompt("acme/api#42", "Retry webhooks", "42-retry-webhooks"), &formatted);
+        assert!(combined.starts_with("You're picking up acme/api#42"));
+        assert!(combined.contains("\n\nFrom the team's prompt \"Ticket kickoff\""));
+    }
+
+    #[test]
+    fn resolve_work_prompt_reads_local_file_and_blocks_traversal() {
+        let tmp = std::env::temp_dir().join(format!("gannin-work-prompt-test-{}", std::process::id()));
+        let prompts_dir = tmp.join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join("pickup.md"), "---\ntype: prompt\n---\n\n# Pickup\n\nCheck {{issue}} first.\n").unwrap();
+        let values = PromptValues {
+            reference: "acme/api#7",
+            title: "Fix bug",
+            url: "https://github.com/acme/api/issues/7",
+            repo: "acme/api",
+            number: 7,
+            branch: "7-fix-bug",
+        };
+        let choice = crate::projects::WorkPrompt { path: "prompts/pickup.md".into(), harness: Some("acme/harness".into()) };
+        let out = resolve_work_prompt("acme", "acme/harness", Some(&tmp), &choice, &values);
+        assert!(out.contains("Check acme/api#7 first."));
+
+        let traversal = crate::projects::WorkPrompt { path: "../secret.md".into(), harness: None };
+        assert_eq!(resolve_work_prompt("acme", "acme/harness", Some(&tmp), &traversal, &values), "");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn todo_brief_and_prompt_include_plan_links_and_notes() {
+        let ctx = TodoContext {
+            text: "A week after release: re-run the SGN sizing and update the finding".into(),
+            notes: "Compare against November snapshot.".into(),
+            added: "22 Nov 14:20".into(),
+            due: Some("Overdue 7d".into()),
+            plan: Some(crate::todos::PlanItem {
+                harness: "ctrl-hub/harness".into(),
+                path: "plans/2026-11-15-sgn-sizing.md".into(),
+                title: "Record the acting organisation".into(),
+                item: "A week after release: re-run the SGN sizing and update the finding".into(),
+            }),
+            links: vec![
+                TodoLinkContext::Issue {
+                    repo: "ctrl-hub/product".into(),
+                    number: 4401,
+                    title: Some("Acting org tracking".into()),
+                    url: "https://github.com/ctrl-hub/product/issues/4401".into(),
+                },
+                TodoLinkContext::Note {
+                    title: "Sizing queries".into(),
+                    body: "Run query A then B.".into(),
+                },
+            ],
+        };
+        let brief = todo_brief(&ctx, "ctrl-hub/harness", Path::new("/tmp/harness"), "todo-sgn-1234");
+        assert!(brief.contains("# Reminder: A week after release: re-run the SGN sizing and update the finding"));
+        assert!(brief.contains("Overdue 7d"));
+        assert!(brief.contains("plans/2026-11-15-sgn-sizing.md"));
+        assert!(brief.contains("gh issue view 4401 --repo ctrl-hub/product --comments"));
+        assert!(brief.contains("Compare against November snapshot."));
+        assert!(brief.contains("### Sizing queries"));
+        assert!(brief.contains("Run query A then B."));
+        assert!(brief.contains(".worktrees/todo-sgn-1234/"));
+
+        let prompt = todo_prompt(&ctx, "todo-sgn-1234");
+        assert!(prompt.contains("A week after release: re-run the SGN sizing and update the finding"));
+        assert!(prompt.contains(".worktrees/todo-sgn-1234/.gannin/brief.md"));
+        assert!(prompt.contains("plans/2026-11-15-sgn-sizing.md"));
+        assert!(prompt.contains("linked issues/PRs"));
     }
 }

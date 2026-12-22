@@ -425,6 +425,8 @@ pub enum Act {
     StartReview(crate::launch::Subject),
     /// A review session's own button, pressed in its panel.
     Review(String, ReviewButton),
+    /// Approve (true) or request changes (false) on a Blueprint human gate.
+    BlueprintGate(String, bool),
 }
 
 /// The review panel's buttons Marra offers, which do there what they do in
@@ -515,6 +517,9 @@ pub struct Marra {
     last_check: Instant,
     /// When Marra started: what's already waiting then doesn't notify.
     started: Instant,
+    /// True after the first populated Your Work snapshot has been seeded into
+    /// `seen`, so a slow initial GitHub poll doesn't fire sounds for existing PRs.
+    work_seeded: bool,
     /// The floating window, while open.
     pub floating: Option<gpui::AnyWindowHandle>,
     /// Gannin's own log of each session's changes (by session key), for
@@ -525,6 +530,8 @@ pub struct Marra {
     /// Sessions and Your Work as last read from the windows (in `tick`).
     pub sessions: Vec<SessionInfo>,
     pub work: crate::work::Work,
+    /// Blueprint runs currently paused at a human gate.
+    pub blueprint_gates: Vec<crate::blueprint_run::BlueprintRun>,
     /// The orgs you have a harness in (and those sessions run in): the
     /// scopes offered, and the only orgs whose needs show. A PR in an org
     /// you've no harness for isn't Marra's to chase.
@@ -620,6 +627,7 @@ impl Marra {
             signature: 0,
             last_check: Instant::now() - Duration::from_secs(60),
             started: Instant::now(),
+            work_seeded: false,
             floating: None,
             log: HashMap::new(),
             states: HashMap::new(),
@@ -627,6 +635,7 @@ impl Marra {
             api_error,
             sessions: Vec::new(),
             work: Default::default(),
+            blueprint_gates: Vec::new(),
             harness_orgs: Vec::new(),
             harness_checked: None,
             _poll: poll,
@@ -689,6 +698,7 @@ impl Marra {
         if self.last_check.elapsed() >= Duration::from_secs(1) {
             self.last_check = Instant::now();
             self.work = live_work(cx);
+            self.blueprint_gates = crate::blueprint_run::pending_gates();
             if self.harness_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
                 self.harness_checked = Some(Instant::now());
                 let mut orgs: Vec<String> = crate::projects::orgs_with_settings().into_iter().filter(|org| !crate::projects::harness_repos(org).is_empty()).collect();
@@ -755,6 +765,9 @@ impl Marra {
         let work = self.work.clone();
         for pr in work.reviews.iter().chain(&work.mine) {
             (&pr.url, pr.needs(), &pr.checks).hash(&mut hasher);
+        }
+        for run in &self.blueprint_gates {
+            (&run.id, &run.current_stage, run.updated_at.timestamp()).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -861,6 +874,16 @@ impl Marra {
                         list.push(json!({ "id": request, "kind": "permission", "thread": thread_id(&who), "summary": crate::marra::summarize(tool, input) }));
                     }
                 }
+                for run in &self.blueprint_gates {
+                    if let Some(gate) = &run.pending_gate {
+                        list.push(json!({
+                            "id": format!("gate-{}", run.id),
+                            "kind": "blueprint_gate",
+                            "thread": "main",
+                            "summary": format!("{} ({}): {}", run.blueprint.name, run.source.title(), gate.title),
+                        }));
+                    }
+                }
                 for c in &self.confirms {
                     list.push(json!({ "id": format!("send-{}", c.id), "kind": "send", "thread": format!("s:{}", c.session), "summary": format!("Send to {}: {}", c.title, c.text) }));
                 }
@@ -868,6 +891,11 @@ impl Marra {
             }
             ("POST", ["approvals", id]) => {
                 let allow = body["allow"].as_bool().unwrap_or(false);
+                if let Some(run_id) = id.strip_prefix("gate-") {
+                    let note = body["note"].as_str().map(str::to_string);
+                    self.decide_blueprint_gate_with_note(run_id.to_string(), allow, note, cx);
+                    return (202, json!({}));
+                }
                 if let Some(n) = id.strip_prefix("send-").and_then(|n| n.parse::<u64>().ok()) {
                     // On the phone, the confirmation is the tap.
                     self.confirm(n, allow, cx);
@@ -914,6 +942,41 @@ impl Marra {
                 }
                 None => (404, json!({ "error": "No such errand." })),
             },
+            ("GET", ["blueprints"]) => {
+                let runs = crate::blueprint_run::list_runs();
+                let items: Vec<Value> = runs
+                    .iter()
+                    .take(30)
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "blueprint": r.blueprint.name,
+                            "title": r.source.title(),
+                            "status": r.status.label(),
+                            "stage": r.current_stage,
+                            "plan_progress": r.plan_progress(),
+                            "pending_gate": r.pending_gate.as_ref().map(|g| json!({ "stage_id": g.stage_id, "title": g.title, "prompt": g.prompt })),
+                            "updated_at": r.updated_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                (200, json!({ "runs": items }))
+            }
+            ("GET", ["blueprints", id]) => match crate::blueprint_run::load_run(&urldecode(id)) {
+                Some(run) => (200, serde_json::to_value(&run).unwrap_or_else(|_| json!({ "id": run.id }))),
+                None => (404, json!({ "error": "No such blueprint run." })),
+            },
+            ("POST", ["blueprints", id, "gate"]) => {
+                let run_id = urldecode(id);
+                let approve = body["approve"].as_bool().or_else(|| body["allow"].as_bool()).unwrap_or(false);
+                let note = body["note"].as_str().map(str::to_string);
+                if crate::blueprint_run::load_run(&run_id).is_none() {
+                    (404, json!({ "error": "No such blueprint run." }))
+                } else {
+                    self.decide_blueprint_gate_with_note(run_id, approve, note, cx);
+                    (202, json!({}))
+                }
+            }
             _ => (404, json!({ "error": format!("No {method} /v1{path}") })),
         }
     }
@@ -1092,9 +1155,44 @@ impl Marra {
                     return;
                 }
             },
+            "list_blueprints" => Ok(crate::blueprint_run::describe_runs(&crate::blueprint_run::list_runs())),
+            "inspect_blueprint_run" => match crate::blueprint_run::load_run(&id) {
+                Some(run) => Ok(crate::blueprint_run::describe_run_detail(&run)),
+                None => Err(format!("No blueprint run {id}. Call list_blueprints for ids.")),
+            },
+            "decide_blueprint_gate" => {
+                let approve = call.args["approve"].as_bool().unwrap_or(false);
+                let note = call.args["note"].as_str().map(str::to_string);
+                if crate::blueprint_run::load_run(&id).is_none() {
+                    Err(format!("No blueprint run {id}."))
+                } else {
+                    self.decide_blueprint_gate_with_note(id.clone(), approve, note, cx);
+                    Ok(format!("{} gate on blueprint run {id}; advancing in the background.", if approve { "Approved" } else { "Requested changes on" }))
+                }
+            }
             other => Err(format!("No tool {other}.")),
         };
         let _ = reply.send(outcome);
+    }
+
+    /// Resolves a Blueprint human gate and resumes advancing the run off the main thread.
+    pub fn decide_blueprint_gate(&mut self, run_id: String, approved: bool, cx: &mut Context<Self>) {
+        self.decide_blueprint_gate_with_note(run_id, approved, None, cx);
+    }
+
+    pub fn decide_blueprint_gate_with_note(&mut self, run_id: String, approved: bool, note: Option<String>, cx: &mut Context<Self>) {
+        if crate::blueprint_run::decide_gate(&run_id, approved, note.as_deref()).is_ok() {
+            self.blueprint_gates = crate::blueprint_run::pending_gates();
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let _ = cx.background_executor().spawn(async move { crate::blueprint_run::advance_until_pause(&run_id) }).await;
+                let _ = this.update(cx, |m, cx| {
+                    m.blueprint_gates = crate::blueprint_run::pending_gates();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Answers a send-to-session card.
@@ -1218,6 +1316,31 @@ impl Marra {
                 }
             }
         }
+        for run in &self.blueprint_gates {
+            let Some(gate) = &run.pending_gate else { continue };
+            let task_detail = run.active_task_text().map(|t| format!(" ({t})")).unwrap_or_default();
+            out.push(Need {
+                key: format!("blueprint-gate:{}:{}", run.id, gate.stage_id),
+                rank: 0,
+                subject: format!("{} · {}", run.blueprint.name, run.source.title()),
+                task: format!("Gate: {}", gate.title),
+                detail: format!(
+                    "{}{task_detail}",
+                    if gate.prompt.trim().is_empty() { "Waiting for your approval to continue." } else { gate.prompt.as_str() }
+                ),
+                since: gate.opened_at.with_timezone(&Local),
+                actions: vec![
+                    ("Approve".into(), Act::BlueprintGate(run.id.clone(), true)),
+                    ("Request changes".into(), Act::BlueprintGate(run.id.clone(), false)),
+                ],
+                open: None,
+                thread: None,
+                lane: Lane::Build,
+                org: run.org.clone(),
+                pr: None,
+                returned: false,
+            });
+        }
         for c in &self.confirms {
             out.push(Need {
                 key: format!("confirm:{}", c.id),
@@ -1299,7 +1422,7 @@ impl Marra {
         let org_of = |repo: &str| repo.split('/').next().map(str::to_string);
         let subjects: Vec<String> = self.sessions.clone().into_iter().filter_map(|s| s.subject).collect();
         for pr in &work.reviews {
-            if subjects.contains(&format!("{}#{}", pr.repo, pr.number)) {
+            if pr.draft || subjects.contains(&format!("{}#{}", pr.repo, pr.number)) {
                 continue;
             }
             out.push(Need {
@@ -1407,34 +1530,46 @@ impl Marra {
         }
         let needs = self.needs(None);
         let keys: HashSet<String> = needs.iter().map(|n| n.key.clone()).collect();
+        let mut pending_sounds: Vec<crate::sounds::SoundEvent> = Vec::new();
         // A PR parked until CI passed whose item has gone (its checks were
         // what it needed): say so once.
         for key in due.iter().filter(|k| !keys.contains(*k) && k.starts_with("mine:")) {
             let url = key.trim_start_matches("mine:").rsplit_once(':').map_or(key.as_str(), |(u, _)| u).to_string();
             if let Some(pr) = work.mine.iter().find(|p| p.url == url) {
                 notify(&format!("{}#{}", pr.short_repo(), pr.number), "Back: its checks passed.");
+                if !quiet_hours() && !self.saved.focus {
+                    pending_sounds.push(crate::sounds::SoundEvent::ReadyToMerge);
+                }
             }
         }
         self.returned.retain(|k| keys.contains(k) || self.saved.snoozed.contains_key(k));
         let first_look = self.started.elapsed() < Duration::from_secs(5);
+        let has_work = work.live || !work.reviews.is_empty() || !work.mine.is_empty();
+        let seeding_work = has_work && !self.work_seeded;
         for need in &needs {
             let thread_muted = need.thread.as_ref().is_some_and(|t| self.saved.muted.contains(t)) && need.rank > 0;
+            let is_work_need = need.key.starts_with("review-request:") || need.key.starts_with("mine:");
             if self.seen.insert(need.key.clone()) {
-                // Already there when Gannin started: no flood of notifications.
-                if !first_look && !thread_muted {
-                    self.tell(need, need.rank == 0);
+                // Already there when Gannin started (or on the first Your Work
+                // fetch): no flood of notifications or sounds.
+                if !first_look && !thread_muted && !(seeding_work && is_work_need) {
+                    self.tell(need, need.rank == 0, &mut pending_sounds);
                 }
             } else if due.contains(&need.key) {
-                self.tell(&Need { task: format!("{} (back)", need.task), ..need.clone() }, false);
+                self.tell(&Need { task: format!("{} (back)", need.task), ..need.clone() }, false, &mut pending_sounds);
             } else if need.rank == 0 {
                 let waited = (now - need.since).num_minutes();
                 let count = self.reminded.entry(need.key.clone()).or_insert(0);
                 if (waited >= 15 && *count == 0) || (waited >= 60 && *count == 1) {
                     *count += 1;
-                    self.tell(&Need { task: format!("{} ({})", need.task, waiting(need.since)), ..need.clone() }, true);
+                    self.tell(&Need { task: format!("{} ({})", need.task, waiting(need.since)), ..need.clone() }, true, &mut pending_sounds);
                 }
             }
         }
+        if has_work {
+            self.work_seeded = true;
+        }
+        crate::sounds::play_events(&pending_sounds);
         // A parked item's key stays seen, so it comes back as "back", not new.
         self.seen.retain(|k| keys.contains(k) || self.saved.snoozed.contains_key(k));
         self.reminded.retain(|k, _| keys.contains(k));
@@ -1447,13 +1582,16 @@ impl Marra {
 
     /// A notification that says what to do; held by Focus and quiet hours
     /// (blocked items get through Focus, not quiet hours).
-    fn tell(&mut self, need: &Need, blocked: bool) {
+    fn tell(&mut self, need: &Need, blocked: bool, sounds: &mut Vec<crate::sounds::SoundEvent>) {
         let line = format!("{}: {}", need.subject, need.task);
         if quiet_hours() || (self.saved.focus && !blocked) {
             self.held.push(line);
             return;
         }
         notify_thread(need.thread.clone(), &need.subject, &format!("{}. {}", need.task, need.detail));
+        if let Some(event) = sound_event_for(need) {
+            sounds.push(event);
+        }
     }
 
     pub fn set_focus(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1609,6 +1747,43 @@ pub fn ago(at: DateTime<Local>) -> String {
     }
 }
 
+/// Maps a Marra `Need` item to its configurable sound event.
+fn sound_event_for(need: &Need) -> Option<crate::sounds::SoundEvent> {
+    use crate::sounds::SoundEvent;
+    if need.key.starts_with("review-request:") {
+        return Some(SoundEvent::ReviewRequested);
+    }
+    if let Some(rest) = need.key.strip_prefix("mine:") {
+        let status = rest.rsplit_once(':').map(|(_, s)| s).unwrap_or(need.task.as_str());
+        return match status {
+            "Ready to merge" => Some(SoundEvent::ReadyToMerge),
+            "Checks failing" => Some(SoundEvent::ChecksFailing),
+            "Changes requested" => Some(SoundEvent::ChangesRequested),
+            "Conflicts" => Some(SoundEvent::Conflicts),
+            _ => None,
+        };
+    }
+    if need.key.starts_with("ask:") || need.key.starts_with("confirm:") || need.key.starts_with("errand:") || need.key.starts_with("blueprint-gate:") {
+        return Some(SoundEvent::WaitingForYou);
+    }
+    if let Some(rest) = need.key.strip_prefix("session:") {
+        let task = rest.rsplit_once(':').map(|(_, t)| t).unwrap_or(need.task.as_str());
+        if task == "Review ready to post" {
+            return Some(SoundEvent::ReviewReadyToPost);
+        }
+        if task == "Waiting for you" {
+            return Some(SoundEvent::WaitingForYou);
+        }
+        if task == "Finished; your turn" {
+            return Some(SoundEvent::SessionFinished);
+        }
+        if task.contains("new commit") {
+            return Some(SoundEvent::ReviewRequested);
+        }
+    }
+    None
+}
+
 /// 22:00 to 07:00: nothing notifies; it's summed up after.
 fn quiet_hours() -> bool {
     use chrono::Timelike;
@@ -1722,6 +1897,36 @@ mod tests {
         assert_eq!(urldecode("plain"), "plain");
         assert_eq!(urldecode("bad%2"), "bad%2");
         assert_eq!(urldecode("%aé"), "%aé");
+    }
+
+    #[test]
+    fn maps_needs_to_sound_events() {
+        use crate::sounds::SoundEvent;
+        let make = |key: &str, task: &str| Need {
+            key: key.into(),
+            rank: 1,
+            subject: "repo#1".into(),
+            task: task.into(),
+            detail: String::new(),
+            since: Local::now(),
+            actions: Vec::new(),
+            open: None,
+            thread: None,
+            lane: Lane::Review,
+            org: None,
+            pr: None,
+            returned: false,
+        };
+        assert_eq!(sound_event_for(&make("review-request:https://github.com/o/r/pull/1", "Review requested")), Some(SoundEvent::ReviewRequested));
+        assert_eq!(sound_event_for(&make("session:abc:Review ready to post", "Review ready to post")), Some(SoundEvent::ReviewReadyToPost));
+        assert_eq!(sound_event_for(&make("mine:https://github.com/o/r/pull/2:Ready to merge", "Ready to merge")), Some(SoundEvent::ReadyToMerge));
+        assert_eq!(sound_event_for(&make("mine:https://github.com/o/r/pull/2:Checks failing", "Checks failing")), Some(SoundEvent::ChecksFailing));
+        assert_eq!(sound_event_for(&make("mine:https://github.com/o/r/pull/2:Changes requested", "Changes requested")), Some(SoundEvent::ChangesRequested));
+        assert_eq!(sound_event_for(&make("mine:https://github.com/o/r/pull/2:Conflicts", "Conflicts")), Some(SoundEvent::Conflicts));
+        assert_eq!(sound_event_for(&make("session:abc:Waiting for you", "Waiting for you")), Some(SoundEvent::WaitingForYou));
+        assert_eq!(sound_event_for(&make("ask:req-1", "Wants your OK")), Some(SoundEvent::WaitingForYou));
+        assert_eq!(sound_event_for(&make("session:abc:Finished; your turn", "Finished; your turn")), Some(SoundEvent::SessionFinished));
+        assert_eq!(sound_event_for(&make("session:abc:2 new commits since the review", "2 new commits since the review")), Some(SoundEvent::ReviewRequested));
     }
 
     #[test]

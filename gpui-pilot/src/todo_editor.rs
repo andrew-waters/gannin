@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub enum TodoEvent {
     Open(Link),
+    OpenSession(String),
     Removed,
 }
 
@@ -81,8 +82,10 @@ impl Render for TodoEditor {
         let label = |text: &str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(text.to_string());
         let field = |editor: Entity<Editor>| div().px_2().py_1().rounded_md().border_1().border_color(theme.border).bg(theme.bg).child(editor);
 
-        // Done, when it's due, and taking it off the list.
+        // Done, when it's due, opening/resuming a session, and taking it off the list.
         let toggle_id = todo.id.clone();
+        let session_todo_id = todo.id.clone();
+        let has_session = todo.session_id.is_some();
         let remove_id = todo.id.clone();
         let bar = div()
             .flex()
@@ -104,6 +107,33 @@ impl Render for TodoEditor {
             )
             .child(crate::note_editor::due_chip(&todo, todo.id.clone(), menu_open, None, &theme, cx))
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("todo-editor-session")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .map(|d| {
+                        if has_session {
+                            d.bg(theme.selected).border_color(theme.selected).text_color(theme.on_selected)
+                        } else {
+                            d.border_color(theme.border).text_color(theme.fg).hover(|s| s.bg(theme.row_selected))
+                        }
+                    })
+                    .child(gpui::svg().path("icons/sparkle.svg").size(px(12.)).text_color(if has_session { theme.on_selected } else { theme.fg }))
+                    .child(if has_session { "Resume Session" } else { "Open Session" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.save(cx);
+                        cx.emit(TodoEvent::OpenSession(session_todo_id.clone()));
+                    })),
+            )
             .child(crate::marra_view::button("todo-editor-remove", "Remove", false, &theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.store.update(cx, |s, cx| s.remove_todo(&remove_id, cx));
                 cx.emit(TodoEvent::Removed);

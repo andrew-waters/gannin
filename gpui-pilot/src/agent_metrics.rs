@@ -120,6 +120,8 @@ pub struct AgentMetricsPage {
     reviewer: Option<String>,
     /// The Reviews list, a view of its own, rather than the overview.
     listing: bool,
+    /// Aggregated throughput and bottleneck metrics from Factory Blueprint runs.
+    blueprints: crate::blueprint_run::BlueprintMetrics,
 }
 
 impl AgentMetricsPage {
@@ -169,7 +171,7 @@ impl AgentMetricsPage {
             .into_any_element()
     }
     pub fn new(org: Option<String>, cx: &mut Context<Self>) -> Self {
-        let mut page = Self { org, records: None, days: 30, reviewer: None, listing: false };
+        let mut page = Self { org, records: None, days: 30, reviewer: None, listing: false, blueprints: Default::default() };
         page.reload(cx);
         page
     }
@@ -181,16 +183,109 @@ impl AgentMetricsPage {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let Some(org) = self.org.clone() else { return };
+        let org = self.org.clone();
         cx.spawn(async move |this, cx| {
-            let records = cx.background_executor().spawn(async move { load(&org) }).await;
+            let (records, blueprints) = cx
+                .background_executor()
+                .spawn(async move {
+                    let records = org.as_deref().map(load).unwrap_or_default();
+                    let runs = crate::blueprint_run::list_runs();
+                    let filtered: Vec<_> = match org.as_deref() {
+                        Some(o) => runs.into_iter().filter(|r| r.org.as_deref().is_none_or(|ro| ro.eq_ignore_ascii_case(o))).collect(),
+                        None => runs,
+                    };
+                    let blueprints = crate::blueprint_run::compute_metrics(&filtered);
+                    (records, blueprints)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 this.records = Some(records);
+                this.blueprints = blueprints;
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn blueprint_section(&self, theme: &Theme) -> impl IntoElement {
+        let m = &self.blueprints;
+        let fmt_secs = |secs: i64| -> String {
+            if secs <= 0 {
+                "—".into()
+            } else if secs < 60 {
+                format!("{secs}s")
+            } else if secs < 3600 {
+                format!("{}m {}s", secs / 60, secs % 60)
+            } else {
+                format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+            }
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.secondary)
+            .child(div().flex_1().min_w_0().child("Stage"))
+            .child(div().w(px(80.)).flex_none().child("Executions"))
+            .child(div().w(px(90.)).flex_none().child("Avg duration"))
+            .child(div().w(px(90.)).flex_none().child("Loop-backs"))
+            .child(div().w(px(80.)).flex_none().child("Failures"));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Factory Blueprints"))
+                    .child(div().text_xs().text_color(theme.secondary).child("Throughput, human gate latency, and stage bottlenecks across blueprint runs.")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(Self::tile("Blueprint runs", m.total_runs.to_string(), format!("{} completed · {} active · {} failed", m.completed_runs, m.active_runs, m.failed_runs), theme))
+                    .child(Self::tile("Gate approvals", Self::percent(m.approved_gates, m.total_gates), format!("{} of {} gates approved", m.approved_gates, m.total_gates), theme))
+                    .child(Self::tile("Avg gate wait", fmt_secs(m.avg_gate_wait_secs), "Human review turnaround".into(), theme)),
+            )
+            .when(!m.stages.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .children(m.stages.iter().map(|s| {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .px_2()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(theme.grid)
+                                .text_sm()
+                                .child(div().flex_1().min_w_0().truncate().child(s.stage_id.clone()))
+                                .child(div().w(px(80.)).flex_none().child(s.executions.to_string()))
+                                .child(div().w(px(90.)).flex_none().text_color(theme.secondary).child(fmt_secs(s.avg_secs)))
+                                .child(div().w(px(90.)).flex_none().text_color(if s.loop_backs > 0 { theme.orange() } else { theme.secondary }).child(s.loop_backs.to_string()))
+                                .child(div().w(px(80.)).flex_none().text_color(if s.failures > 0 { theme.critical() } else { theme.secondary }).child(s.failures.to_string()))
+                        })),
+                )
+            })
     }
 
     fn percent(part: usize, whole: usize) -> String {
@@ -760,7 +855,8 @@ impl Render for AgentMetricsPage {
                                     cx.notify();
                                 }))
                                 .child(format!("See all {count} review{} ›", if count == 1 { "" } else { "s" })),
-                        ),
+                        )
+                        .when(self.blueprints.total_runs > 0, |d| d.child(self.blueprint_section(&theme))),
                 ),
             )
             .into_any_element()

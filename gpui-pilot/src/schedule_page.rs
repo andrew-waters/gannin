@@ -268,6 +268,10 @@ impl SchedulePage {
         page
     }
 
+    pub fn reload_harness_prompts(&mut self, cx: &mut Context<Self>) {
+        self.load_harness_prompts(cx);
+    }
+
     fn load_harness_prompts(&mut self, cx: &mut Context<Self>) {
         self.harness_prompts_generation += 1;
         let generation = self.harness_prompts_generation;

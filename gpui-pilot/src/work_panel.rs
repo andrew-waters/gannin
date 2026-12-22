@@ -775,12 +775,16 @@ impl WorkPanel {
     /// Where claude is, from the hooks' state file, and what it's asking.
     fn refresh_state(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
         let Some(live) = &self.live else { return };
-        let state = match live.launch.state().as_deref() {
-            Some("working") => WorkState::Working,
-            Some("needs-you") => WorkState::NeedsYou,
-            Some("idle") => WorkState::YourTurn,
-            Some("exited") | Some("stopped") => WorkState::Exited,
-            _ => WorkState::Starting,
+        let state = if dir.join(crate::servers::CONNECT_FAILED).exists() {
+            WorkState::Exited
+        } else {
+            match live.launch.state().as_deref() {
+                Some("working") => WorkState::Working,
+                Some("needs-you") => WorkState::NeedsYou,
+                Some("idle") => WorkState::YourTurn,
+                Some("exited") | Some("stopped") => WorkState::Exited,
+                _ => WorkState::Starting,
+            }
         };
         let asking = if state == WorkState::NeedsYou {
             let screen = live.terminal.read(cx).get_content();
@@ -1294,7 +1298,7 @@ impl WorkPanel {
                     .flex_1()
                     .min_h_0()
                     .child(terminal)
-                    .when(!state.running(), |d| {
+                    .when(!state.running() && !self.live.as_ref().is_some_and(|l| l.launch.dir().join(crate::servers::CONNECT_FAILED).exists()), |d| {
                         d.child(div().absolute().top(px(12.)).right(px(12.)).child(Self::button("work-resume", "Resume", true, true, theme).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(WorkEvent::Resume)))))
                     })
                     .when_some(self.data.ask.clone().filter(|_| state == WorkState::NeedsYou), |d, ask| {
