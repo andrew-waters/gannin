@@ -516,8 +516,9 @@ final class SessionStore {
     /// claude next starts there.
     var autoUnavailableBoxes: Set<String> = []
     /// Bumped each time a session's hooks say claude edited a file or ran
-    /// a command, so its Changes pane reads them again.
-    private(set) var changeCounts: [UUID: Int] = [:]
+    /// a command, so its Changes pane reads them again. Observed per session:
+    /// one session's edit doesn't re-run another's tab.
+    @ObservationIgnored private let changeCounts = PerSession<Int>()
     /// Why a session's last commit to the harness failed, to show on it.
     private(set) var recordErrors: [UUID: String] = [:]
     @ObservationIgnored var terminals: [UUID: SessionTerminal] = [:]
@@ -1420,6 +1421,10 @@ final class SessionStore {
 
     func changeCount(_ id: UUID) -> Int { changeCounts[id] ?? 0 }
 
+    func noteChange(for id: UUID) {
+        changeCounts[id] = changeCount(id) + 1
+    }
+
     // MARK: Attention
 
     /// Notify when a session needs you or has finished its turn.
@@ -1600,7 +1605,7 @@ final class SessionStore {
     /// `changed`.
     private func received(_ signal: String, for id: UUID) {
         if signal == "changed" {
-            changeCounts[id, default: 0] += 1
+            noteChange(for: id)
         } else if signal.hasPrefix("state:"), let state = SessionState(rawValue: String(signal.dropFirst(6))) {
             setState(state, for: id)
         } else if signal.hasPrefix("pr:"),
@@ -1689,7 +1694,7 @@ final class SessionStore {
         }
         if let changed, !changed.isEmpty, lastChanged[id] != changed {
             // The first read only learns where it was.
-            if lastChanged[id] != nil { changeCounts[id, default: 0] += 1 }
+            if lastChanged[id] != nil { noteChange(for: id) }
             lastChanged[id] = changed
         }
         if let reviewRequest, !reviewRequest.isEmpty {
