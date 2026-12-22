@@ -611,6 +611,11 @@ impl NotesStore {
         cx.notify();
     }
 
+    pub fn set_todo_session(&mut self, id: &str, session_id: Option<String>, cx: &mut Context<Self>) {
+        crate::todos::set_session(&mut self.todos, id, session_id);
+        cx.notify();
+    }
+
     /// Opens a due menu on the month of `current` (or this one), with its
     /// field empty and focused; or closes it when it's the one open.
     pub fn toggle_due_menu(&mut self, key: &str, current: Option<chrono::NaiveDate>, window: &mut gpui::Window, cx: &mut Context<Self>) {

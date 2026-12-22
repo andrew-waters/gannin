@@ -1716,13 +1716,28 @@ impl Workspace {
     /// Opens a session in a tab of its own: a terminal in `folder`, or a
     /// launch's start script.
     fn open_session(&mut self, kind: Kind, folder: PathBuf, launch: Option<crate::launch::Launch>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_session_on(kind, folder, launch, None, None, window, cx);
+        self.open_session_at(kind, folder, launch, None, None, None, window, cx);
     }
 
     /// As `open_session`, for a plain session on `server`: `folder` is a
     /// path there. A plain Claude Code session gets a conversation ID of its
     /// own (or `claude_id`, reopening one), so it can be saved and resumed.
     fn open_session_on(&mut self, kind: Kind, folder: PathBuf, launch: Option<crate::launch::Launch>, server: Option<crate::servers::Server>, claude_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_session_at(kind, folder, launch, server, claude_id, None, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_session_at(
+        &mut self,
+        kind: Kind,
+        folder: PathBuf,
+        launch: Option<crate::launch::Launch>,
+        server: Option<crate::servers::Server>,
+        claude_id: Option<String>,
+        insert_at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let claude_id = (kind.is_agent() && launch.is_none()).then(|| claude_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
         let background = launch.as_ref().is_some_and(|l| l.unattended.is_some());
         if let Some(launch) = &launch {
@@ -1750,25 +1765,41 @@ impl Workspace {
                     cx.notify();
                 }));
                 this._subscriptions.push(cx.subscribe_in(&page, window, move |this, page, event: &crate::work_panel::WorkEvent, window, cx| {
-                    let launch = page.read(cx).launch.clone();
+                    let (launch, kind, location, claude_id, saved_key) = {
+                        let p = page.read(cx);
+                        (p.launch.clone(), p.kind, p.location(), p.claude_id.clone(), p.saved_key())
+                    };
                     if let (crate::work_panel::WorkEvent::MoveToServer, Some(launch)) = (event, launch.clone()) {
                         this.move_to_server(id, launch, window, cx);
                         return;
                     }
                     let Some(index) = this.tabs.iter().position(|t| t.nav == Nav::Session(id)) else { return };
+                    let custom_name = this.tabs[index].name.clone();
                     this.remove_tab(index, cx);
-                    match (event, launch) {
-                        // Resume: a new terminal in its place, agent carrying on.
-                        (crate::work_panel::WorkEvent::Resume, Some(launch)) => {
-                            let folder = launch.harness_path.clone();
-                            let kind = Kind::from_provider(launch.provider);
-                            this.open_session(kind, folder, Some(launch), window, cx);
+                    match event {
+                        // Resume / Try Again: a new terminal in its place, agent carrying on.
+                        crate::work_panel::WorkEvent::Resume => {
+                            if let (Some(key), Some(name)) = (saved_key, custom_name) {
+                                this.session_names.insert(key, name);
+                            }
+                            match launch {
+                                Some(launch) => {
+                                    let folder = launch.harness_path.clone();
+                                    let kind = Kind::from_provider(launch.provider);
+                                    this.open_session_at(kind, folder, Some(launch), None, None, Some(index), window, cx);
+                                }
+                                None => {
+                                    this.open_session_at(kind, location.path, None, location.server, claude_id, Some(index), window, cx);
+                                }
+                            }
                         }
                         // Forget (or after Finish): the pilot's record of it goes; its files stay.
-                        (crate::work_panel::WorkEvent::Forget, Some(launch)) => {
-                            launch.remove_dir();
+                        crate::work_panel::WorkEvent::Forget => {
+                            if let Some(launch) = launch {
+                                launch.remove_dir();
+                            }
                         }
-                        _ => {}
+                        crate::work_panel::WorkEvent::MoveToServer => {}
                     }
                 }));
                 this._subscriptions.push(cx.subscribe_in(&page, window, |this, _, event: &crate::review_panel::ExplainPr, window, cx| {
@@ -1816,7 +1847,8 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                this.tabs.push(tab);
+                let at = insert_at.map(|i| i.min(this.tabs.len())).unwrap_or(this.tabs.len());
+                this.tabs.insert(at, tab);
                 // Sessions reopened at launch or started unattended by the schedule
                 // open in the background without stealing focus or switching tabs.
                 if this.reopening > 0 {
@@ -1827,14 +1859,14 @@ impl Workspace {
                     if reopened.is_some() && reopened == this.show_on_reopen {
                         this.show_on_reopen = None;
                         this.drawers.clear();
-                        this.activate(this.tabs.len() - 1, window, cx);
+                        this.activate(at, window, cx);
                     }
                     cx.notify();
                 } else if background {
                     cx.notify();
                 } else {
                     this.drawers.clear();
-                    this.activate(this.tabs.len() - 1, window, cx);
+                    this.activate(at, window, cx);
                 }
             })
             .ok();
@@ -2371,6 +2403,40 @@ impl Workspace {
             }
         }
         let id = launch.id.clone();
+        if let Some(work_prompt) = crate::projects::work_prompt(&org) {
+            let local_harness = launch.server.is_none().then(|| launch.harness_path.clone());
+            let org_bg = org.clone();
+            let harness_bg = harness.clone();
+            let reference_bg = reference.clone();
+            let title_bg = issue.title.clone();
+            let url_bg = issue.url.clone();
+            let repo_bg = issue.repo.clone();
+            let number_bg = issue.number;
+            let branch_bg = branch.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let extra = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let values = launch::PromptValues {
+                            reference: &reference_bg,
+                            title: &title_bg,
+                            url: &url_bg,
+                            repo: &repo_bg,
+                            number: number_bg,
+                            branch: &branch_bg,
+                        };
+                        launch::resolve_work_prompt(&org_bg, &harness_bg, local_harness.as_deref(), &work_prompt, &values)
+                    })
+                    .await;
+                let prompt = launch::append_work_prompt(&prompt, &extra);
+                this.update_in(cx, |this, window, cx| {
+                    this.start_launch(launch, &brief, &prompt, false, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+            return Some(id);
+        }
         self.start_launch(launch, &brief, &prompt, false, window, cx);
         Some(id)
     }
@@ -2438,6 +2504,82 @@ impl Workspace {
             crate::links::Link::Note(_) => return,
         };
         self.open_item(ItemLink { id: None, repo: repo.clone(), number: *number as i64, title: String::new(), url: link.url().unwrap_or_default(), pull: Some(pull), open: None }, cx);
+    }
+
+    /// Finds an open session tab matching `pred`, returning its tab index and launch ID.
+    fn find_open_launch(&self, pred: impl Fn(&crate::launch::Launch) -> bool, cx: &App) -> Option<(usize, String)> {
+        self.tabs.iter().enumerate().find_map(|(i, tab)| match tab.nav {
+            Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref()).and_then(|l| pred(l).then(|| (i, l.id.clone()))),
+            _ => None,
+        })
+    }
+
+    /// Starts a new session in this window's harness for a Marra reminder/todo,
+    /// recording the launch ID on the todo so clicking again resumes it.
+    fn start_todo_session(&mut self, todo: &crate::todos::Todo, todo_links: &[crate::links::Link], window: &mut Window, cx: &mut Context<Self>) {
+        use crate::launch::{self, Flow, TodoContext, TodoLinkContext};
+        let Some(org) = self.org.clone() else {
+            Self::no_harness(window, cx);
+            return;
+        };
+        let plan_harness = todo
+            .plan
+            .as_ref()
+            .and_then(|p| self.projects.iter().find(|proj| proj.id.eq_ignore_ascii_case(&p.harness)).map(|proj| proj.id.clone()));
+        let link_harness = todo_links.iter().find_map(|l| match l {
+            crate::links::Link::Issue { repo, .. } | crate::links::Link::Pr { repo, .. } => self.harness_for(repo),
+            crate::links::Link::Note(_) => None,
+        });
+        let Some(harness) = plan_harness.or(link_harness).or_else(|| self.project.clone()).or_else(|| self.projects.first().map(|p| p.id.clone())) else {
+            Self::no_harness(window, cx);
+            return;
+        };
+        let title = launch::short_title(&todo.text);
+        let tab_title = if title.is_empty() { "Reminder".to_string() } else { title.clone() };
+        let mut launch = self.new_launch(Flow::QuickChange, tab_title, &org, &harness, String::new(), None);
+        let hex = launch.id[..4].to_lowercase();
+        let slug = launch::slug(&todo.text, 32);
+        launch.branch = if slug.is_empty() { format!("todo-{hex}") } else { format!("todo-{slug}-{hex}") };
+
+        let notes_store = crate::notes::NotesStore::get(cx);
+        let links: Vec<TodoLinkContext> = todo_links
+            .iter()
+            .filter_map(|link| match link {
+                crate::links::Link::Issue { repo, number } => {
+                    let cached_title = self.issues.read(cx).issue_by_number(repo, *number as i64).map(|i| i.title);
+                    Some(TodoLinkContext::Issue {
+                        repo: repo.clone(),
+                        number: *number,
+                        title: cached_title,
+                        url: link.url().unwrap_or_default(),
+                    })
+                }
+                crate::links::Link::Pr { repo, number } => Some(TodoLinkContext::Pr {
+                    repo: repo.clone(),
+                    number: *number,
+                    url: link.url().unwrap_or_default(),
+                }),
+                crate::links::Link::Note(id) => notes_store
+                    .read(cx)
+                    .note(id)
+                    .map(|n| TodoLinkContext::Note { title: n.title(), body: n.body.clone() }),
+            })
+            .collect();
+        let due = todo.due.map(|d| crate::todos::due_label(d, todo.due_time, Local::now().naive_local()).0);
+        let ctx = TodoContext {
+            text: todo.text.clone(),
+            notes: todo.notes.clone(),
+            added: crate::todos::when(todo.added),
+            due,
+            plan: todo.plan.clone(),
+            links,
+        };
+        let brief = launch::todo_brief(&ctx, &harness, &launch.harness_path, &launch.branch);
+        let prompt = launch::todo_prompt(&ctx, &launch.branch);
+        let launch_id = launch.id.clone();
+        let todo_id = todo.id.clone();
+        notes_store.update(cx, |store, cx| store.set_todo_session(&todo_id, Some(launch_id), cx));
+        self.start_launch(launch, &brief, &prompt, false, window, cx);
     }
 
     /// Starts (or shows) a review of `pr`, `context` added to its brief
@@ -9081,5 +9223,157 @@ pub fn open_link(link: &crate::links::Link, cx: &mut App) {
         if let Some(url) = link.url() {
             cx.open_url(&url);
         }
+    }
+}
+
+/// Resumes an existing session for a Marra reminder/todo (by its saved
+/// `session_id`, or an existing work session for its single linked issue/PR),
+/// or starts a new session in the best matching Gannin window with the
+/// reminder's plan, links, and notes in its brief.
+pub fn open_todo_session(todo: crate::todos::Todo, cx: &mut App) {
+    let windows: Vec<gpui::WindowHandle<Workspace>> = cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()).collect();
+    if windows.is_empty() {
+        return;
+    }
+    let active = cx.active_window().and_then(|w| w.downcast::<Workspace>());
+    let mut todo_links = crate::links::parse_all(&todo.links);
+    for mention in crate::links::mentions(&todo.text) {
+        if !todo_links.iter().any(|l| l.key() == mention.key()) {
+            todo_links.push(mention);
+        }
+    }
+
+    let pick_window_for_launch = |launch: &crate::launch::Launch, cx: &App| -> Option<gpui::WindowHandle<Workspace>> {
+        windows
+            .iter()
+            .copied()
+            .filter_map(|w| {
+                w.read(cx).ok().map(|ws| {
+                    let same_server = ws.folder.as_ref().and_then(|f| f.location.server.as_ref()) == launch.server.as_ref();
+                    let same_org = ws.org.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&launch.org));
+                    let has_harness = ws.projects.iter().any(|p| p.id.eq_ignore_ascii_case(&launch.harness_repo));
+                    let is_active = active == Some(w);
+                    (w, (same_server, same_org, has_harness, is_active))
+                })
+            })
+            .max_by_key(|(_, score)| *score)
+            .map(|(w, _)| w)
+    };
+
+    let remember_session = |todo_id: &str, launch_id: String, cx: &mut App| {
+        let store = crate::notes::NotesStore::get(cx);
+        store.update(cx, |s, cx| s.set_todo_session(todo_id, Some(launch_id), cx));
+    };
+
+    // 1. Resume the session previously started from (or linked to) this reminder.
+    if let Some(session_id) = todo.session_id.as_deref() {
+        for &w in &windows {
+            let found = w.read(cx).ok().and_then(|ws| ws.find_open_launch(|l| l.id == session_id, cx));
+            if let Some((tab_index, _)) = found {
+                let _ = w.update(cx, |ws, window, cx| {
+                    ws.drawers.clear();
+                    ws.activate(tab_index, window, cx);
+                    window.activate_window();
+                });
+                return;
+            }
+        }
+        if let Some(launch) = crate::launch::saved().into_iter().find(|l| l.id == session_id) {
+            if let Some(w) = pick_window_for_launch(&launch, cx) {
+                let _ = w.update(cx, |ws, window, cx| {
+                    ws.resume_launch(launch, window, cx);
+                    window.activate_window();
+                });
+                return;
+            }
+        }
+    }
+
+    // 2. If the reminder links to a single issue or PR that already has an open
+    //    or saved work session, resume that session directly.
+    let gh_links: Vec<&crate::links::Link> = todo_links
+        .iter()
+        .filter(|l| matches!(l, crate::links::Link::Issue { .. } | crate::links::Link::Pr { .. }))
+        .collect();
+    if gh_links.len() == 1 {
+        let link = gh_links[0];
+        let matches_launch = |l: &crate::launch::Launch| -> bool {
+            match link {
+                crate::links::Link::Issue { repo, number } => {
+                    l.flow == crate::launch::Flow::Work
+                        && l.subject.as_ref().is_some_and(|s| s.repo.eq_ignore_ascii_case(repo) && s.number == *number as i64)
+                }
+                crate::links::Link::Pr { repo, number } => {
+                    matches!(l.flow, crate::launch::Flow::Work | crate::launch::Flow::QuickChange)
+                        && l.pull_requests().iter().any(|u| crate::launch::is_pull_url(u, repo, *number as i64))
+                }
+                crate::links::Link::Note(_) => false,
+            }
+        };
+        for &w in &windows {
+            let found = w.read(cx).ok().and_then(|ws| ws.find_open_launch(matches_launch, cx));
+            if let Some((tab_index, launch_id)) = found {
+                remember_session(&todo.id, launch_id, cx);
+                let _ = w.update(cx, |ws, window, cx| {
+                    ws.drawers.clear();
+                    ws.activate(tab_index, window, cx);
+                    window.activate_window();
+                });
+                return;
+            }
+        }
+        let saved = match link {
+            crate::links::Link::Issue { repo, number } => crate::launch::saved().into_iter().find(|l| {
+                l.flow == crate::launch::Flow::Work
+                    && l.subject.as_ref().is_some_and(|s| s.repo.eq_ignore_ascii_case(repo) && s.number == *number as i64)
+            }),
+            crate::links::Link::Pr { repo, number } => crate::launch::opened_pull(repo, *number as i64),
+            crate::links::Link::Note(_) => None,
+        };
+        if let Some(launch) = saved {
+            if let Some(w) = pick_window_for_launch(&launch, cx) {
+                remember_session(&todo.id, launch.id.clone(), cx);
+                let _ = w.update(cx, |ws, window, cx| {
+                    ws.resume_launch(launch, window, cx);
+                    window.activate_window();
+                });
+                return;
+            }
+        }
+    }
+
+    // 3. No existing session found: start a fresh reminder session in the best
+    //    matching window (preferring the plan's or linked repo's harness & org).
+    let hint_harness = todo.plan.as_ref().map(|p| p.harness.as_str());
+    let hint_repo = gh_links.first().and_then(|l| match l {
+        crate::links::Link::Issue { repo, .. } | crate::links::Link::Pr { repo, .. } => Some(repo.as_str()),
+        crate::links::Link::Note(_) => None,
+    });
+    let hint_org = hint_harness
+        .and_then(|h| h.split('/').next())
+        .or_else(|| hint_repo.and_then(|r| r.split('/').next()));
+
+    let target = windows
+        .iter()
+        .copied()
+        .filter_map(|w| {
+            w.read(cx).ok().map(|ws| {
+                let matches_harness = hint_harness.is_some_and(|h| ws.projects.iter().any(|p| p.id.eq_ignore_ascii_case(h)))
+                    || hint_repo.is_some_and(|r| ws.harness_for(r).is_some());
+                let matches_org = hint_org.is_some_and(|o| ws.org.as_deref().is_some_and(|wo| wo.eq_ignore_ascii_case(o)));
+                let has_any_harness = !ws.projects.is_empty();
+                let on_server = ws.on_server();
+                let is_active = active == Some(w);
+                (w, (matches_harness, matches_org, has_any_harness, on_server, is_active))
+            })
+        })
+        .max_by_key(|(_, score)| *score)
+        .map(|(w, _)| w);
+
+    if let Some(window) = target {
+        let _ = window.update(cx, |workspace, window, cx| {
+            workspace.start_todo_session(&todo, &todo_links, window, cx);
+            window.activate_window();
+        });
     }
 }

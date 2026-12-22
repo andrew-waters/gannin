@@ -130,6 +130,8 @@ pub struct SessionPage {
     /// While Move to Server runs: where it's going and the step it's on.
     /// The whole page is covered, so nothing in it can be used meanwhile.
     pub moving: Option<(String, String)>,
+    /// True when SSH failed to reach the remote server for this session.
+    connect_failed: bool,
     last_output: Instant,
     _subscriptions: Vec<gpui::Subscription>,
     _tick: Task<()>,
@@ -214,6 +216,7 @@ pub fn spawn_terminal(kind: Kind, folder: PathBuf, launch: Option<&crate::launch
     // its terminal can't take yet.
     if let Some(launch) = launch {
         let dir = launch.dir();
+        let _ = std::fs::remove_file(dir.join(crate::servers::CONNECT_FAILED));
         if dir.join("started").exists() {
             // A plan cut off waiting on the room, or mid-turn: its panel
             // asks claude to pick up again once it's back.
@@ -260,11 +263,20 @@ pub fn spawn_terminal(kind: Kind, folder: PathBuf, launch: Option<&crate::launch
                     Kind::Shell => "exec \"${SHELL:-/bin/bash}\" -l".to_string(),
                 };
                 let remote = format!("cd {} && {run}", crate::launch::quote_path(&folder));
+                let failed = crate::launch::quote(&format!("Couldn't reach {} to start the session. Check it from the server button in the title bar.", server.name()));
                 (
                     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
                     Some(util::shell::Shell::WithArguments {
                         program: crate::paths::shell(),
-                        args: vec!["-l".into(), "-c".into(), format!("{} {}", server.ssh_command(true), crate::launch::quote(&remote))],
+                        args: vec![
+                            "-l".into(),
+                            "-c".into(),
+                            format!(
+                                "{} {}; if [ \"$?\" -eq 255 ]; then printf '\\033[31mGannin: %s\\033[0m\\n' {failed}; exec \"${{SHELL:-/bin/zsh}}\" -l; fi",
+                                server.ssh_command(true),
+                                crate::launch::quote(&remote)
+                            ),
+                        ],
                         title_override: None,
                     }),
                 )
@@ -454,9 +466,22 @@ impl SessionPage {
             opened: std::time::SystemTime::now(),
             server,
             moving: None,
+            connect_failed: false,
             last_output: Instant::now(),
             _subscriptions: subscriptions,
             _tick: tick,
+        }
+    }
+
+    fn active_server(&self) -> Option<&crate::servers::Server> {
+        self.launch.as_ref().and_then(|l| l.server.as_ref()).or(self.server.as_ref())
+    }
+
+    fn set_connect_failed(&mut self, failed: bool, cx: &mut Context<Self>) {
+        if self.connect_failed != failed {
+            self.connect_failed = failed;
+            cx.emit(Changed);
+            cx.notify();
         }
     }
 
@@ -477,15 +502,30 @@ impl SessionPage {
     }
 
     fn settle(&mut self, cx: &mut Context<Self>) {
-        // A launched session's hooks say where it is.
+        // A launched session's hooks say where it is, unless SSH failed to
+        // reach the server before the remote agent could start.
         if let Some(launch) = &self.launch {
-            let state = match launch.state().as_deref() {
-                Some("needs-you") => State::NeedsYou,
-                Some("idle") => State::YourTurn,
-                Some("exited") | Some("stopped") => State::Ended,
-                _ => State::Working,
+            // Rely only on the exit-code marker written by `servers::start_command`:
+            // OpenSSH can print transient `mux_client_request_session` warnings on
+            // stderr and still succeed via a direct fallback connection.
+            let failed = launch.server.is_some() && launch.dir().join(crate::servers::CONNECT_FAILED).exists();
+            let state = if failed {
+                State::Ended
+            } else {
+                match launch.state().as_deref() {
+                    Some("needs-you") => State::NeedsYou,
+                    Some("idle") => State::YourTurn,
+                    Some("exited") | Some("stopped") => State::Ended,
+                    _ => State::Working,
+                }
             };
+            self.set_connect_failed(failed, cx);
             self.set_state(state, cx);
+            return;
+        }
+        if self.server.is_some() && has_connect_failure(&self.terminal.read(cx).get_content()) {
+            self.set_connect_failed(true, cx);
+            self.set_state(State::Ended, cx);
             return;
         }
         // A plain tab started with its hooks says the same way.
@@ -791,6 +831,19 @@ fn asks_on_screen(screen: &str) -> bool {
         || tail.iter().any(|l| l.trim_start().starts_with("❯ 1."))
 }
 
+/// True when the tail of a plain remote session's terminal ends with Gannin's
+/// own SSH-failure line (exit 255). Never matches transient OpenSSH warnings
+/// like `mux_client_request_session`, which OpenSSH can print before falling
+/// back to a direct connection that succeeds.
+fn has_connect_failure(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .any(|l| l.contains("Gannin: Couldn't reach ") && l.contains("to start the session"))
+}
+
 impl Focusable for SessionPage {
     /// The terminal's, but a review's own panel for a review: its terminal
     /// is often hidden, and focus on something not drawn would leave the
@@ -831,6 +884,38 @@ impl SessionPage {
             .child(div().text_lg().font_weight(gpui::FontWeight::MEDIUM).child(title))
             .child(div().max_w(px(520.)).text_sm().text_color(theme.secondary).text_center().child(step))
             .child(div().text_xs().text_color(theme.tertiary).child("The session can't be used until it's moved."))
+    }
+
+    fn connect_failed_banner(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let server_name = self.active_server().map(|s| s.name()).unwrap_or_else(|| "the server".into());
+        div()
+            .flex_none()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.critical().opacity(0.1))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(theme.critical()))
+            .child(div().flex_1().min_w_0().text_xs().text_color(theme.fg).truncate().child(format!("Couldn't reach {server_name} to start this session.")))
+            .child(
+                div()
+                    .id("session-try-again")
+                    .flex_none()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(theme.selected)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.on_selected)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(crate::work_panel::WorkEvent::Resume)))
+                    .child("Try Again"),
+            )
     }
 }
 
@@ -873,6 +958,29 @@ impl Render for SessionPage {
                     }))
             })
             .child(div().flex_1())
+            .when(self.active_server().is_some() && !self.connect_failed, |d| {
+                let ended = state == State::Ended;
+                d.child(
+                    div()
+                        .id("session-reconnect")
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .text_xs()
+                        .cursor_pointer()
+                        .map(|d| {
+                            if ended {
+                                d.bg(theme.selected).border_color(theme.selected).text_color(theme.on_selected)
+                            } else {
+                                d.border_color(theme.border).text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                            }
+                        })
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(crate::work_panel::WorkEvent::Resume)))
+                        .child(if ended { "Try Again" } else { "Reconnect" }),
+                )
+            })
             // A review lays out its own conversation pane, so has no switch;
             // nor has an Ask, filed under Asks with the plain Claude Code
             // tabs (the tab column's kind): they're a conversation, shown
@@ -912,6 +1020,7 @@ impl Render for SessionPage {
             .when_some(self.moving.clone(), |d, (title, step)| d.child(Self::moving_cover(title, step, &theme)))
             // A review's own header says all this, in one row.
             .when(self.review.is_none() && self.work.is_none(), |d| d.child(header))
+            .when(self.connect_failed, |d| d.child(self.connect_failed_banner(&theme, cx)))
             .child(div().flex_1().min_h_0().flex().flex_row().map(|d| match self.show {
                 _ if self.review.is_some() => d.child(changes),
                 _ if self.work.is_some() => d.children(self.work.clone()),
@@ -953,5 +1062,17 @@ mod tests {
 
         // Review Again pressed on a finished tab holds the slot again.
         assert!(unattended_review_active(State::YourTurn, stale, now, true, true, true, true));
+    }
+
+    #[test]
+    fn detects_ssh_connect_failures_from_terminal_output() {
+        let actual_failure = "Starting on mini\nmux_client_request_session: session request failed: Session open refused by peer\nkex_exchange_identification: read: Connection reset by peer\nGannin: Couldn't reach mini to start the session. Check it from the server button in the title bar.\n➜  ~\n";
+        assert!(has_connect_failure(actual_failure));
+
+        // OpenSSH prints mux_client_request_session when ControlMaster is full,
+        // then falls back to a direct connection and starts the agent normally.
+        let recovered_mux = "Starting on mini\nmux_client_request_session: session request failed: Session open refused by peer\nWelcome to Claude Code\nRead(~/code/ctrl-hub/harness/STANDARDS.md)\nRunning command...\n";
+        assert!(!has_connect_failure(recovered_mux));
+        assert!(!has_connect_failure("Starting on mini\nWelcome to Claude Code\n"));
     }
 }

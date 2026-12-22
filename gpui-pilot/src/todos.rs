@@ -36,6 +36,9 @@ pub struct Todo {
     pub reminded: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanItem>,
+    /// Launch ID of the coding session started from (or resumed for) this reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// An item in a harness plan's checklist, found again by its text.
@@ -88,14 +91,14 @@ pub fn add(todos: &mut Vec<Todo>, text: &str, links: Vec<String>) {
     if text.is_empty() {
         return;
     }
-    todos.push(Todo { id: new_id(), text, added: Local::now(), done: None, links, due: due.map(|d| d.0), due_time: due.and_then(|d| d.1), notes: String::new(), reminded: None, plan: None });
+    todos.push(Todo { id: new_id(), text, added: Local::now(), done: None, links, due: due.map(|d| d.0), due_time: due.and_then(|d| d.1), notes: String::new(), reminded: None, plan: None, session_id: None });
     save(todos);
 }
 
 /// A todo for a plan's checklist item, due when chosen. Its title starts as
 /// the item's wording, and can change without changing the plan.
 pub fn add_plan(todos: &mut Vec<Todo>, plan: PlanItem, due: Option<When>, links: Vec<String>) {
-    todos.push(Todo { id: new_id(), text: plan.item.clone(), added: Local::now(), done: None, links, due: due.map(|d| d.0), due_time: due.and_then(|d| d.1), notes: String::new(), reminded: None, plan: Some(plan) });
+    todos.push(Todo { id: new_id(), text: plan.item.clone(), added: Local::now(), done: None, links, due: due.map(|d| d.0), due_time: due.and_then(|d| d.1), notes: String::new(), reminded: None, plan: Some(plan), session_id: None });
     save(todos);
 }
 
@@ -124,6 +127,16 @@ pub fn set_due(todos: &mut [Todo], id: &str, due: Option<When>) {
         todo.due_time = due.and_then(|d| d.1);
         todo.reminded = None;
         save(todos);
+    }
+}
+
+/// Records the launch ID of the session associated with this todo.
+pub fn set_session(todos: &mut [Todo], id: &str, session_id: Option<String>) {
+    if let Some(todo) = todos.iter_mut().find(|t| t.id == id) {
+        if todo.session_id != session_id {
+            todo.session_id = session_id;
+            save(todos);
+        }
     }
 }
 
@@ -520,7 +533,7 @@ mod tests {
     #[test]
     fn took_reads_as_a_duration() {
         let added = Local::now() - chrono::Duration::minutes(185);
-        let todo = Todo { id: "a".into(), text: "x".into(), added, done: Some(added + chrono::Duration::minutes(185)), links: Vec::new(), due: None, due_time: None, notes: String::new(), reminded: None, plan: None };
+        let todo = Todo { id: "a".into(), text: "x".into(), added, done: Some(added + chrono::Duration::minutes(185)), links: Vec::new(), due: None, due_time: None, notes: String::new(), reminded: None, plan: None, session_id: None };
         assert_eq!(took(&todo).as_deref(), Some("3h 5m"));
         assert_eq!(took(&Todo { done: None, ..todo }), None);
     }
@@ -596,7 +609,7 @@ mod tests {
     fn reminds_once_from_nine_on_its_day() {
         let today = day("2026-11-22");
         let at = |d: NaiveDate, h: u32| d.and_hms_opt(h, 0, 0).unwrap().and_local_timezone(Local).unwrap();
-        let todo = Todo { id: "a".into(), text: "x".into(), added: at(today, 8), done: None, links: Vec::new(), due: Some(today), due_time: None, notes: String::new(), reminded: None, plan: None };
+        let todo = Todo { id: "a".into(), text: "x".into(), added: at(today, 8), done: None, links: Vec::new(), due: Some(today), due_time: None, notes: String::new(), reminded: None, plan: None, session_id: None };
         assert!(!should_remind(&todo, at(today, 8)));
         assert!(should_remind(&todo, at(today, 9)));
         assert!(!should_remind(&Todo { reminded: Some(today), ..todo.clone() }, at(today, 10)));
@@ -632,5 +645,17 @@ mod tests {
         assert_eq!(due_label(today, t(10, 40), now), ("Due in 40m".into(), Urgency::Imminent));
         assert_eq!(due_label(today, t(9, 30), now), ("Overdue 30m".into(), Urgency::Overdue));
         assert_eq!(due_label(day("2026-11-27"), t(9, 30), now).0, "Due Fri 09:30");
+    }
+
+    #[test]
+    fn session_id_round_trips_and_defaults_to_none() {
+        let legacy: Todo = serde_json::from_str(r#"{"id":"abc","text":"Check sizing","added":"2026-11-22T10:00:00Z"}"#).unwrap();
+        assert_eq!(legacy.session_id, None);
+
+        let with_session = Todo { session_id: Some("LAUNCH-123".into()), ..legacy };
+        let json = serde_json::to_string(&with_session).unwrap();
+        assert!(json.contains("LAUNCH-123"));
+        let read: Todo = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.session_id.as_deref(), Some("LAUNCH-123"));
     }
 }

@@ -17,9 +17,20 @@
 //! repo projects (the home harness's `repo-projects.json`, else its settings').
 
 use crate::detail::Workflow;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+/// A prompt from a harness's `prompts/` directory chosen for picking up a
+/// ticket (Work on This), stored per org on this Mac.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkPrompt {
+    /// Path inside the harness, e.g. `"prompts/work-on-ticket.md"`.
+    pub path: String,
+    /// Harness repo (`owner/name`) that owns `path`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Project {
@@ -189,6 +200,53 @@ pub fn make_home(org: &str, repo: &str) {
     });
 }
 
+fn work_prompt_from_json(config: &Value) -> Option<WorkPrompt> {
+    match &config["workPrompt"] {
+        Value::String(path) => {
+            let trimmed = path.trim();
+            (!trimmed.is_empty()).then(|| WorkPrompt { path: trimmed.to_string(), harness: None })
+        }
+        Value::Object(_) => serde_json::from_value::<WorkPrompt>(config["workPrompt"].clone())
+            .ok()
+            .filter(|p| !p.path.trim().is_empty())
+            .map(|mut p| {
+                p.path = p.path.trim().to_string();
+                p.harness = p.harness.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+                p
+            }),
+        _ => None,
+    }
+}
+
+/// The org's configured prompt from `prompts/` for picking up a ticket, or
+/// None to use only Gannin's default opening prompt.
+pub fn work_prompt(org: &str) -> Option<WorkPrompt> {
+    work_prompt_from_json(&config_json(org))
+}
+
+/// Saves or clears the org's ticket pickup prompt in `~/.gannin/orgs/<org>.json`.
+pub fn set_work_prompt(org: &str, prompt: Option<&WorkPrompt>) {
+    let mut config = config_json(org);
+    if !config.is_object() {
+        config = json!({});
+    }
+    match prompt {
+        Some(p) if !p.path.trim().is_empty() => {
+            let cleaned = WorkPrompt {
+                path: p.path.trim().to_string(),
+                harness: p.harness.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(str::to_string),
+            };
+            config["workPrompt"] = serde_json::to_value(cleaned).unwrap_or(Value::Null);
+        }
+        _ => {
+            if let Some(map) = config.as_object_mut() {
+                map.remove("workPrompt");
+            }
+        }
+    }
+    save_config(org, &config);
+}
+
 /// JSON as Gannin's team files are written (`TeamCoding`): keys sorted,
 /// two-space indents and `"key" : value`, so a file the Swift app wrote
 /// changes only where it's edited.
@@ -345,5 +403,20 @@ mod tests {
         let changed = project_file(Some(existing), "Gannin", &[]);
         assert_eq!(changed, "{\n  \"boardsRepo\" : \"andrew-waters/gannin\",\n  \"name\" : \"Gannin\",\n  \"repos\" : [\n\n  ]\n}\n");
         assert_eq!(project_file(None, "x", &["o/a".into(), "o/b".into()]), "{\n  \"name\" : \"x\",\n  \"repos\" : [\n    \"o/a\",\n    \"o/b\"\n  ]\n}\n");
+    }
+
+    #[test]
+    fn work_prompt_parses_object_string_and_absent() {
+        assert_eq!(work_prompt_from_json(&json!({})), None);
+        assert_eq!(work_prompt_from_json(&json!({ "workPrompt": null })), None);
+        assert_eq!(work_prompt_from_json(&json!({ "workPrompt": "   " })), None);
+        assert_eq!(
+            work_prompt_from_json(&json!({ "workPrompt": "prompts/ticket.md" })),
+            Some(WorkPrompt { path: "prompts/ticket.md".into(), harness: None })
+        );
+        assert_eq!(
+            work_prompt_from_json(&json!({ "workPrompt": { "path": "prompts/ticket.md", "harness": "acme/harness" } })),
+            Some(WorkPrompt { path: "prompts/ticket.md".into(), harness: Some("acme/harness".into()) })
+        );
     }
 }

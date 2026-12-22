@@ -158,6 +158,68 @@ pub fn load(org: &str) -> Vec<Doc> {
     docs
 }
 
+/// Reads `prompts/*.md` from a local harness checkout directory, skipping
+/// `README.md` and `_template.md` via `harness_doc::parse`.
+fn local_prompts_in(root: &std::path::Path, harness_repo: &str) -> Vec<Doc> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, harness_repo: &str, out: &mut Vec<Doc>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, harness_repo, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(base) else { continue };
+            let rel_path = rel.to_string_lossy().replace('\\', "/");
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            if let Some(doc) = crate::harness_doc::parse(&rel_path, &raw, harness_repo, "local") {
+                if doc.kind == HarnessKind::Prompts {
+                    out.push(doc);
+                }
+            }
+        }
+    }
+    let prompts_dir = root.join("prompts");
+    let mut out = Vec::new();
+    if prompts_dir.is_dir() {
+        walk(root, &prompts_dir, harness_repo, &mut out);
+    }
+    out
+}
+
+/// Every prompt in the org's harnesses' `prompts/` directories (both committed
+/// on the default branch and any present in local harness checkouts), sorted
+/// alphabetically by title. Call off the main thread.
+pub fn load_prompts(org: &str) -> Vec<Doc> {
+    let mut docs: Vec<Doc> = load(org).into_iter().filter(|d| d.kind == HarnessKind::Prompts).collect();
+    for repo in crate::projects::harness_repos(org) {
+        let root = crate::launch::harness_path(org, &repo);
+        for local in local_prompts_in(&root, &repo) {
+            if let Some(existing) = docs.iter_mut().find(|d| d.harness.eq_ignore_ascii_case(&local.harness) && d.path == local.path) {
+                let branch = existing.branch.clone();
+                *existing = Doc { branch, ..local };
+            } else {
+                docs.push(local);
+            }
+        }
+    }
+    docs.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.harness.to_lowercase().cmp(&b.harness.to_lowercase()))
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    docs
+}
+
 /// How many documents of each kind, for the Harness panel.
 pub fn counts(docs: &[Doc]) -> std::collections::HashMap<HarnessKind, usize> {
     let mut counts = std::collections::HashMap::new();
@@ -708,5 +770,23 @@ mod tests {
         assert_eq!(order(SortColumn::Status, true), vec!["Beta", "Alpha", "Gamma"]);
         assert_eq!(order(SortColumn::Tasks, true), vec!["Alpha", "Beta", "Gamma"]);
         assert_eq!(order(SortColumn::Tasks, false), vec!["Beta", "Alpha", "Gamma"]);
+    }
+
+    #[test]
+    fn local_prompts_reads_markdown_and_skips_readme_and_templates() {
+        let tmp = std::env::temp_dir().join(format!("gannin-local-prompts-test-{}", std::process::id()));
+        let prompts_dir = tmp.join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join("README.md"), "# Prompts\n").unwrap();
+        std::fs::write(prompts_dir.join("_template.md"), "---\ntype: prompt\n---\n# Template\n").unwrap();
+        std::fs::write(prompts_dir.join("ticket.md"), "---\ntype: prompt\nsummary: Pick up a ticket\n---\n\n# Ticket pickup\n\nFollow the checklist.\n").unwrap();
+
+        let docs = local_prompts_in(&tmp, "acme/harness");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].path, "prompts/ticket.md");
+        assert_eq!(docs[0].title, "Ticket pickup");
+        assert_eq!(docs[0].summary.as_deref(), Some("Pick up a ticket"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
