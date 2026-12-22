@@ -17,7 +17,7 @@ use crate::charts::Theme;
 use crate::harness::Doc;
 use crate::issues::Tooltip;
 use crate::projects::{Project, WorkPrompt};
-use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight, SharedString, Subscription, Window};
+use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, SharedString, Subscription, Window};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -64,7 +64,19 @@ pub struct SettingsPage {
     available_sounds: Vec<crate::sounds::NativeSound>,
     picking_sound: Option<crate::sounds::SoundEvent>,
     auto_approve_max_risk: Option<String>,
+    dictate: crate::dictate::DictatePrefs,
+    recording_shortcut: bool,
+    shortcut_note: Option<String>,
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for SettingsPage {
+    fn drop(&mut self) {
+        if self.recording_shortcut {
+            crate::dictate::set_recording_shortcut(false);
+        }
+    }
 }
 
 /// The account's repos, by org, fetched once a run.
@@ -146,6 +158,10 @@ impl SettingsPage {
             available_sounds: crate::sounds::available(),
             picking_sound: None,
             auto_approve_max_risk: crate::schedule::Schedule::load().settings.auto_approve_max_risk,
+            dictate: crate::dictate::prefs(),
+            recording_shortcut: false,
+            shortcut_note: None,
+            focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         page.load(window, cx);
@@ -1052,6 +1068,116 @@ impl SettingsPage {
             .when_some(caption, |d, c| d.child(c))
     }
 
+    fn set_dictate_shortcut(&mut self, canonical: String, cx: &mut Context<Self>) {
+        self.recording_shortcut = false;
+        crate::dictate::set_recording_shortcut(false);
+        self.shortcut_note = None;
+        self.dictate.shortcut = canonical;
+        crate::dictate::save_prefs(&self.dictate);
+        cx.notify();
+    }
+
+    fn dictation_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = crate::dictate::Shortcut::parse(&self.dictate.shortcut)
+            .unwrap_or_else(crate::dictate::current_shortcut);
+        let current_canonical = current.canonical();
+        let current_display = current.display();
+        let hold = self.dictate.hold_to_talk;
+        let auto_send = self.dictate.auto_send;
+        let recording = self.recording_shortcut;
+        let summary = match (hold, auto_send) {
+            (true, true) => format!("Hold {current_display} (or the mic button) to speak; release to stop and send straight to the LLM."),
+            (true, false) => format!("Hold {current_display} (or the mic button) to speak; release to stop and review before sending."),
+            (false, true) => format!("Press {current_display} (or click mic) to start, press again to stop and send straight to the LLM."),
+            (false, false) => format!("Press {current_display} (or click mic) to start, press again to stop and review before sending."),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Voice Dictation"))
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Dictate prompts locally on this Mac and send the transcribed text to your local or SSH LLM sessions.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(110.)).flex_none().text_sm().text_color(theme.secondary).child("Mode"))
+                    .child(Self::button("dictate-mode-toggle", "Toggle", !hold, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                        page.dictate.hold_to_talk = false;
+                        crate::dictate::save_prefs(&page.dictate);
+                        cx.notify();
+                    })))
+                    .child(Self::button("dictate-mode-hold", "Hold to talk", hold, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                        page.dictate.hold_to_talk = true;
+                        crate::dictate::save_prefs(&page.dictate);
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(110.)).flex_none().text_sm().text_color(theme.secondary).child("On stop"))
+                    .child(Self::button("dictate-send-review", "Review first", !auto_send, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                        page.dictate.auto_send = false;
+                        crate::dictate::save_prefs(&page.dictate);
+                        cx.notify();
+                    })))
+                    .child(Self::button("dictate-send-auto", "Auto-send", auto_send, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                        page.dictate.auto_send = true;
+                        crate::dictate::save_prefs(&page.dictate);
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(110.)).flex_none().text_sm().text_color(theme.secondary).child("Keybinding"))
+                    .children(crate::dictate::preset_shortcuts().into_iter().enumerate().map(|(i, (spec, label))| {
+                        let parsed = crate::dictate::Shortcut::parse(spec).map(|s| s.canonical()).unwrap_or_else(|| spec.to_string());
+                        let on = !recording && parsed == current_canonical;
+                        Self::button(format!("dictate-key-{i}"), label, on, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.set_dictate_shortcut(parsed.clone(), cx);
+                        }))
+                    }))
+                    .child(
+                        Self::button(
+                            "dictate-key-record",
+                            if recording { "Press shortcut… (Esc to cancel)".to_string() } else { format!("Record ({current_display})") },
+                            recording,
+                            theme,
+                        )
+                        .on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+                            page.recording_shortcut = !page.recording_shortcut;
+                            crate::dictate::set_recording_shortcut(page.recording_shortcut);
+                            page.shortcut_note = None;
+                            if page.recording_shortcut {
+                                window.focus(&page.focus, cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when_some(self.shortcut_note.clone(), |d, note| {
+                d.child(div().text_xs().text_color(theme.orange()).child(note))
+            })
+            .child(div().text_xs().text_color(theme.secondary).child(summary))
+    }
+
     fn auto_approve_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.auto_approve_max_risk.as_deref().unwrap_or("low");
         let desc = crate::approve::RISK_LEVELS
@@ -1176,6 +1302,26 @@ impl Render for SettingsPage {
         };
         div()
             .id("settings")
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
+                if !page.recording_shortcut {
+                    return;
+                }
+                cx.stop_propagation();
+                if event.keystroke.key == "escape" {
+                    page.recording_shortcut = false;
+                    crate::dictate::set_recording_shortcut(false);
+                    page.shortcut_note = None;
+                    cx.notify();
+                    return;
+                }
+                if let Some(shortcut) = crate::dictate::Shortcut::from_keystroke(&event.keystroke) {
+                    page.set_dictate_shortcut(shortcut.canonical(), cx);
+                } else {
+                    page.shortcut_note = Some("Include ⌘, ⌥, or ⌃ with a key (or use a function key like F5).".into());
+                    cx.notify();
+                }
+            }))
             .size_full()
             .overflow_y_scroll()
             .bg(theme.bg)
@@ -1188,6 +1334,7 @@ impl Render for SettingsPage {
                     .gap_5()
                     .child(self.agent_section(&theme, cx))
                     .child(self.auto_approve_section(&theme, cx))
+                    .child(self.dictation_section(&theme, cx))
                     .child(self.sounds_section(&theme, cx))
                     .child(body),
             )

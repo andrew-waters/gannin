@@ -9046,6 +9046,51 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(window, cx)))
+            // Global voice dictation keybinding: routes to the active session tab
+            // (local or SSH) even when the terminal or sidebar has focus, while
+            // letting docked Marra handle its own dictation when focused there.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !crate::dictate::is_trigger_key_down(event) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            session.update(cx, |s, cx| s.press_dictation_key(window, cx));
+                        }
+                    }
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if !crate::dictate::is_trigger_key_up(event) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        session.update(cx, |s, cx| s.release_dictation_hold(cx));
+                    }
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                if !crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        session.update(cx, |s, cx| s.release_dictation_hold(cx));
+                    }
+                }
+            }))
             // Escape closes the top drawer; the switcher takes it first when open.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.sign_in.is_some() {

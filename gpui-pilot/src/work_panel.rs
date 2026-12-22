@@ -837,12 +837,19 @@ impl WorkPanel {
         }
     }
 
-    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.data.state.running() {
             return;
         }
+        let hold = crate::dictate::prefs().hold_to_talk;
         let editor = self.composer.clone();
-        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+        self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::send_composer);
+    }
+
+    pub fn release_dictation_hold(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.release_hold() {
+            cx.notify();
+        }
     }
 
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1435,19 +1442,25 @@ impl WorkPanel {
                             .child(self.composer.clone()),
                     )
                     .child(self.shortcuts.clone())
-                    .child(
+                    .child({
+                        let hold = crate::dictate::prefs().hold_to_talk;
                         crate::dictate::mic_button("work-dictate", dictating, self.dictation.status(), self.dictation.level(), running, false, theme)
-                            .when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx)))),
-                    )
+                            .when(running && hold, |b| {
+                                b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                    this.press_dictation_key(window, cx);
+                                }))
+                            })
+                            .when(running && !hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx))))
+                    })
                     .child(Self::button("work-send", "Send", false, running, theme).when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(window, cx)))))
                     .child(Self::button("work-stop", "Stop", false, state == WorkState::Working, theme).when(state == WorkState::Working, |b| {
                         // Esc stops the agent mid-turn, to say something else.
                         b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx)))
                     }))
                     .when_some(self.data.last_check, |d, passed| {
-                        d.child(div().flex_none().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
+                        d.child(div().flex_none().h(px(26.)).flex().items_center().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
                     })
-                    .child(div().flex_none().text_xs().text_color(gauge_tint).child(format!("{}%", (self.data.context * 100.).round())))
+                    .child(div().flex_none().h(px(26.)).flex().items_center().text_xs().text_color(gauge_tint).child(format!("{}%", (self.data.context * 100.).round())))
                     .child(Self::button("work-panel-toggle", if self.panel_open { "Hide Panel" } else { "Show Panel" }, false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.panel_open = !this.panel_open;
                         cx.notify();
@@ -2496,10 +2509,26 @@ impl Render for WorkPanel {
             .flex_col()
             .bg(theme.bg)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if crate::dictate::is_toggle_keystroke(event) && this.data.state.running() {
+                if crate::dictate::is_trigger_key_down(event) && this.data.state.running() {
                     cx.stop_propagation();
-                    this.toggle_dictation(window, cx);
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
                 }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
             }))
             .when_some(self.data.workflow.clone(), |d, run| d.child(self.workflow_strip(&run, &theme, cx)))
             .child(

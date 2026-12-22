@@ -326,9 +326,16 @@ impl PlanningPanel {
         text
     }
 
-    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hold = crate::dictate::prefs().hold_to_talk;
         let editor = self.comment.clone();
-        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+        self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::send_comment);
+    }
+
+    pub fn release_dictation_hold(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.release_hold() {
+            cx.notify();
+        }
     }
 
     fn send_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,20 +716,23 @@ impl PlanningPanel {
                             .border_color(if dictating { theme.critical() } else { theme.border })
                             .bg(theme.bg)
                             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if crate::dictate::is_toggle_keystroke(event) {
-                                    cx.stop_propagation();
-                                    this.toggle_dictation(window, cx);
-                                } else if event.keystroke.key == "enter" {
+                                if event.keystroke.key == "enter" {
                                     cx.stop_propagation();
                                     this.send_comment(window, cx);
                                 }
                             }))
                             .child(self.comment.clone()),
                     )
-                    .child(
+                    .child({
+                        let hold = crate::dictate::prefs().hold_to_talk;
                         crate::dictate::mic_button("plan-dictate", dictating, self.dictation.status(), self.dictation.level(), true, false, theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx))),
-                    )
+                            .when(hold, |b| {
+                                b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                    this.press_dictation_key(window, cx);
+                                }))
+                            })
+                            .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx))))
+                    })
                     .child(button("plan-send", "Send", true, theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_comment(window, cx)))),
             )
             .into_any_element()
@@ -763,6 +773,28 @@ impl PlanningPanel {
             .flex_col()
             .bg(theme.bg)
             .text_color(theme.fg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::dictate::is_trigger_key_down(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
+            }))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
                 "left" => step(this, -1, cx),
@@ -1750,6 +1782,28 @@ impl Render for PlanningPanel {
             .flex_col()
             .bg(theme.bg)
             .text_color(theme.fg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::dictate::is_trigger_key_down(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
+            }))
             .child(div().flex_none().flex().flex_row().items_center().gap_2().px_3().py_2().border_b_1().border_color(theme.border).child(div().flex_none().child(stepper)).children(self.activity(&theme)).children(self.thread_toggle(&theme, cx)))
             .child(body)
             .child(

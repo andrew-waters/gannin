@@ -7,13 +7,315 @@
 //! text over the local or SSH terminal.
 
 use crate::charts::Theme;
-use gpui::{div, prelude::*, px, Context, Entity, Focusable, SharedString, Task, Window};
-use std::sync::atomic::{AtomicU64, Ordering};
+use gpui::{div, prelude::*, px, Context, Entity, Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, SharedString, Task, Window};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+static RECORDING_SHORTCUT: AtomicBool = AtomicBool::new(false);
+
+/// Default keyboard shortcut string for voice dictation.
+pub fn default_shortcut() -> String {
+    if cfg!(target_os = "macos") {
+        "cmd-shift-d".into()
+    } else {
+        "ctrl-shift-d".into()
+    }
+}
+
+/// Built-in preset keybindings shown in Settings: `(stored, label)`.
+pub fn preset_shortcuts() -> Vec<(&'static str, &'static str)> {
+    if cfg!(target_os = "macos") {
+        vec![
+            ("cmd-shift-d", "⌘⇧D"),
+            ("alt-space", "⌥Space"),
+            ("ctrl-space", "⌃Space"),
+            ("cmd-.", "⌘."),
+            ("f5", "F5"),
+        ]
+    } else {
+        vec![
+            ("ctrl-shift-d", "Ctrl+Shift+D"),
+            ("alt-space", "Alt+Space"),
+            ("ctrl-space", "Ctrl+Space"),
+            ("f5", "F5"),
+        ]
+    }
+}
+
+/// User preferences for voice dictation, saved at `~/.gannin/dictation.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DictatePrefs {
+    /// Send the dictated prompt to the LLM automatically once dictation stops.
+    #[serde(default)]
+    pub auto_send: bool,
+    /// Hold-to-talk mode: hold the keybinding (or mic button) while speaking
+    /// and release to finish; when false, press once to start and again to stop.
+    #[serde(default)]
+    pub hold_to_talk: bool,
+    /// Keyboard shortcut that triggers dictation (e.g. `"cmd-shift-d"`, `"alt-space"`).
+    #[serde(default = "default_shortcut")]
+    pub shortcut: String,
+}
+
+impl Default for DictatePrefs {
+    fn default() -> Self {
+        Self { auto_send: false, hold_to_talk: false, shortcut: default_shortcut() }
+    }
+}
+
+fn prefs_path() -> PathBuf {
+    crate::paths::app_dir().join("dictation.json")
+}
+
+static PREFS: OnceLock<Mutex<DictatePrefs>> = OnceLock::new();
+
+fn prefs_store() -> &'static Mutex<DictatePrefs> {
+    PREFS.get_or_init(|| {
+        let loaded = std::fs::read_to_string(prefs_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<DictatePrefs>(&s).ok())
+            .map(|mut p| {
+                if Shortcut::parse(&p.shortcut).is_none() {
+                    p.shortcut = default_shortcut();
+                }
+                p
+            })
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+/// Current in-memory dictation preferences (fast to read on key events).
+pub fn prefs() -> DictatePrefs {
+    prefs_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Updates and persists dictation preferences.
+pub fn save_prefs(next: &DictatePrefs) {
+    if let Ok(mut guard) = prefs_store().lock() {
+        *guard = next.clone();
+    }
+    let path = prefs_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(next) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+}
+
+pub fn set_recording_shortcut(recording: bool) {
+    RECORDING_SHORTCUT.store(recording, Ordering::SeqCst);
+}
+
+pub fn is_recording_shortcut() -> bool {
+    RECORDING_SHORTCUT.load(Ordering::SeqCst)
+}
+
+/// Parsed keyboard shortcut for matching key-down, key-up, and modifier-release events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub platform: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .is_some_and(|n| (1..=20).contains(&n))
+}
+
+fn normalize_key(key: &str) -> String {
+    match key.trim().to_ascii_lowercase().as_str() {
+        " " | "spacebar" | "space" => "space".into(),
+        "return" | "enter" => "enter".into(),
+        "esc" | "escape" => "escape".into(),
+        "period" => ".".into(),
+        "comma" => ",".into(),
+        "slash" => "/".into(),
+        "backslash" => "\\".into(),
+        other => other.to_string(),
+    }
+}
+
+impl Shortcut {
+    /// Parses strings like `"cmd-shift-d"`, `"alt-space"`, `"ctrl-space"`, `"f5"`.
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut platform = false;
+        let mut control = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut key: Option<String> = None;
+        for raw in spec.split('-').map(str::trim).filter(|s| !s.is_empty()) {
+            match raw.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" | "super" | "platform" => platform = true,
+                "ctrl" | "control" => control = true,
+                "alt" | "opt" | "option" => alt = true,
+                "shift" => shift = true,
+                other => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(normalize_key(other));
+                }
+            }
+        }
+        let key = key?;
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self { platform, control, alt, shift, key })
+    }
+
+    /// Converts a live GPUI `Keystroke` recorded in Settings into a valid shortcut.
+    /// Requires at least one primary modifier (`cmd`, `ctrl`, or `alt`) unless the
+    /// key is a function key (`F1`..`F20`), so ordinary typing keys aren't bound.
+    pub fn from_keystroke(ks: &Keystroke) -> Option<Self> {
+        let key = normalize_key(&ks.key);
+        if key.is_empty() || matches!(key.as_str(), "escape" | "shift" | "control" | "alt" | "platform" | "cmd" | "meta" | "capslock") {
+            return None;
+        }
+        let has_primary_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
+        if !has_primary_mod && !is_function_key(&key) {
+            return None;
+        }
+        Some(Self {
+            platform: ks.modifiers.platform,
+            control: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            key,
+        })
+    }
+
+    /// Canonical string stored in `dictation.json` (e.g. `"cmd-shift-d"`).
+    pub fn canonical(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.control {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.platform {
+            parts.push("cmd");
+        }
+        parts.push(&self.key);
+        parts.join("-")
+    }
+
+    /// Human-friendly display label (`⌘⇧D`, `⌥Space`, `Ctrl+Shift+D`, etc.).
+    pub fn display(&self) -> String {
+        let key_label = match self.key.as_str() {
+            "space" => "Space".to_string(),
+            "enter" => "Return".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "⌫".to_string(),
+            other if is_function_key(other) => other.to_ascii_uppercase(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other => other.to_string(),
+        };
+        if cfg!(target_os = "macos") {
+            let mut out = String::new();
+            if self.control {
+                out.push('⌃');
+            }
+            if self.alt {
+                out.push('⌥');
+            }
+            if self.shift {
+                out.push('⇧');
+            }
+            if self.platform {
+                out.push('⌘');
+            }
+            out.push_str(&key_label);
+            out
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if self.control {
+                parts.push("Ctrl".into());
+            }
+            if self.alt {
+                parts.push("Alt".into());
+            }
+            if self.shift {
+                parts.push("Shift".into());
+            }
+            if self.platform {
+                parts.push("Super".into());
+            }
+            parts.push(key_label);
+            parts.join("+")
+        }
+    }
+
+    pub fn matches_down(&self, event: &KeyDownEvent) -> bool {
+        let m = &event.keystroke.modifiers;
+        m.platform == self.platform
+            && m.control == self.control
+            && m.alt == self.alt
+            && m.shift == self.shift
+            && normalize_key(&event.keystroke.key) == self.key
+    }
+
+    pub fn matches_release_key(&self, event: &KeyUpEvent) -> bool {
+        normalize_key(&event.keystroke.key) == self.key
+    }
+
+    /// True if any modifier required by this shortcut is no longer held.
+    pub fn modifiers_released(&self, mods: &Modifiers) -> bool {
+        (self.platform && !mods.platform)
+            || (self.control && !mods.control)
+            || (self.alt && !mods.alt)
+            || (self.shift && !mods.shift)
+    }
+}
+
+/// Active configured shortcut (falls back to default if somehow malformed).
+pub fn current_shortcut() -> Shortcut {
+    let p = prefs();
+    Shortcut::parse(&p.shortcut).unwrap_or_else(|| Shortcut::parse(&default_shortcut()).unwrap())
+}
+
+/// True when `event` matches the user's configured dictation keybinding (and we
+/// aren't currently recording a new keybinding in Settings).
+pub fn is_trigger_key_down(event: &KeyDownEvent) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_shortcut().matches_down(event)
+}
+
+/// True when `event` releases the primary key of the configured shortcut.
+pub fn is_trigger_key_up(event: &KeyUpEvent) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_shortcut().matches_release_key(event)
+}
+
+/// True when a modifier required by the configured shortcut was released.
+pub fn is_trigger_modifier_released(mods: &Modifiers) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_shortcut().modifiers_released(mods)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -145,7 +447,8 @@ pub fn merge_text(prefix: &str, spoken: &str) -> String {
     }
 }
 
-/// Per-composer controller that streams live dictation into an `editor::Editor`.
+/// Per-composer controller that streams live dictation into an `editor::Editor`,
+/// with support for hold-to-talk and auto-send on stop.
 pub struct Dictation {
     owner: u64,
     prefix: String,
@@ -153,6 +456,10 @@ pub struct Dictation {
     status: Status,
     level: f32,
     error: Option<String>,
+    /// True while started by a hold-to-talk key or button press.
+    holding: bool,
+    /// True when explicitly cancelled (Esc / Close / manual Send) so auto-send won't fire.
+    cancelled: bool,
     _poll: Option<Task<()>>,
 }
 
@@ -171,12 +478,18 @@ impl Dictation {
             status: Status::Idle,
             level: 0.0,
             error: None,
+            holding: false,
+            cancelled: false,
             _poll: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.status != Status::Idle
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.holding && self.is_active()
     }
 
     pub fn status(&self) -> Status {
@@ -195,29 +508,54 @@ impl Dictation {
         self.error = None;
     }
 
-    /// Starts or stops dictation targeting `editor`.
-    pub fn toggle<V: 'static>(
+    /// Starts or stops dictation targeting `editor` (toggle mode), or starts a
+    /// hold-to-talk press when `hold` is true. When dictation finishes cleanly
+    /// and `prefs().auto_send` is enabled, invokes `on_auto_send`.
+    pub fn trigger<V: 'static>(
         &mut self,
         editor: Entity<editor::Editor>,
+        hold: bool,
         window: &mut Window,
         cx: &mut Context<V>,
         get: fn(&mut V) -> &mut Dictation,
+        on_auto_send: fn(&mut V, &mut Window, &mut Context<V>),
     ) {
+        if hold {
+            if !self.is_active() {
+                self.start_with(editor, true, window, cx, get, on_auto_send);
+            }
+            return;
+        }
         if self.is_active() {
             self.stop();
             cx.notify();
             return;
         }
-        self.start(editor, window, cx, get);
+        self.start_with(editor, false, window, cx, get, on_auto_send);
+    }
+
+    /// Releases a hold-to-talk key or button, stopping recording gracefully so
+    /// the final words flush (and auto-sending if enabled).
+    pub fn release_hold(&mut self) -> bool {
+        if self.holding && self.is_active() {
+            self.holding = false;
+            self.stop();
+            true
+        } else {
+            self.holding = false;
+            false
+        }
     }
 
     /// Starts dictating into `editor`, preserving any text already typed.
-    pub fn start<V: 'static>(
+    pub fn start_with<V: 'static>(
         &mut self,
         editor: Entity<editor::Editor>,
+        holding: bool,
         window: &mut Window,
         cx: &mut Context<V>,
         get: fn(&mut V) -> &mut Dictation,
+        on_auto_send: fn(&mut V, &mut Window, &mut Context<V>),
     ) {
         let existing = editor.read(cx).text(cx);
         self.prefix = existing.clone();
@@ -225,6 +563,8 @@ impl Dictation {
         self.error = None;
         self.status = Status::Starting;
         self.level = 0.0;
+        self.holding = holding;
+        self.cancelled = false;
         let owner = self.owner;
         start(owner);
         window.focus(&editor.focus_handle(cx), cx);
@@ -249,10 +589,20 @@ impl Dictation {
                             }
                         }
                         if !snap.active {
+                            let should_send = !d.cancelled
+                                && snap.error.is_none()
+                                && !snap.transcript.trim().is_empty()
+                                && prefs().auto_send;
+                            d.holding = false;
                             d._poll = None;
+                            cx.notify();
+                            if should_send {
+                                on_auto_send(view, window, cx);
+                            }
+                            return true;
                         }
                         cx.notify();
-                        !snap.active
+                        false
                     })
                     .unwrap_or(true)
                 })
@@ -273,8 +623,10 @@ impl Dictation {
         }
     }
 
-    /// Cancels recording immediately (e.g. when sending or closing).
+    /// Cancels recording immediately without triggering auto-send.
     pub fn cancel(&mut self) {
+        self.cancelled = true;
+        self.holding = false;
         if self.is_active() {
             cancel(self.owner);
             self.status = Status::Idle;
@@ -302,10 +654,24 @@ pub fn mic_button(
     compact_round: bool,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
+    let p = prefs();
+    let key_label = current_shortcut().display();
     let tip = if active {
-        "Stop dictation (⌘⇧D)"
+        if p.hold_to_talk {
+            format!("Release to stop ({key_label})")
+        } else {
+            format!("Stop dictation ({key_label})")
+        }
+    } else if p.hold_to_talk {
+        if p.auto_send {
+            format!("Hold to dictate & auto-send ({key_label})")
+        } else {
+            format!("Hold to dictate ({key_label})")
+        }
+    } else if p.auto_send {
+        format!("Dictate & auto-send on stop ({key_label})")
     } else {
-        "Dictate prompt (⌘⇧D)"
+        format!("Dictate prompt ({key_label})")
     };
     let label = match status {
         Status::Starting => "Starting…",
@@ -324,7 +690,8 @@ pub fn mic_button(
         .gap_1p5()
         .border_1()
         .when(compact_round && !active, |d| d.size(px(28.)).rounded_full())
-        .when(!compact_round || active, |d| d.px_2().py_0p5().rounded_md())
+        .when(compact_round && active, |d| d.h(px(28.)).px_2p5().rounded_full())
+        .when(!compact_round, |d| d.h(px(26.)).min_w(px(26.)).px_2().rounded_md())
         .map(|d| {
             if active {
                 d.bg(theme.critical().opacity(0.15))
@@ -336,7 +703,7 @@ pub fn mic_button(
         })
         .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme.row_selected).text_color(theme.fg)))
         .when(!enabled, |d| d.opacity(0.4))
-        .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.into())).into());
+        .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into());
 
     if active {
         base.child(div().size(dot_size).rounded_full().bg(theme.critical()))
@@ -350,16 +717,6 @@ pub fn mic_button(
                 .text_color(theme.secondary),
         )
     }
-}
-
-/// True for the app-wide dictation toggle keystroke (`⌘⇧D` on macOS, `Ctrl+Shift+D` on Linux).
-pub fn is_toggle_keystroke(event: &gpui::KeyDownEvent) -> bool {
-    let m = &event.keystroke.modifiers;
-    #[cfg(target_os = "macos")]
-    let primary = m.platform && !m.control && !m.alt;
-    #[cfg(not(target_os = "macos"))]
-    let primary = m.control && !m.platform && !m.alt;
-    primary && m.shift && event.keystroke.key.eq_ignore_ascii_case("d")
 }
 
 #[cfg(target_os = "macos")]
@@ -487,5 +844,43 @@ mod tests {
         assert_eq!(merge_text("please ", "fix the bug"), "please fix the bug");
         assert_eq!(merge_text("line one\n", "line two"), "line one\nline two");
         assert_eq!(merge_text("existing text", "   "), "existing text");
+    }
+
+    #[test]
+    fn shortcut_parses_formats_and_checks_modifiers() {
+        let s = Shortcut::parse("cmd-shift-d").unwrap();
+        assert!(s.platform && s.shift && !s.alt && !s.control);
+        assert_eq!(s.key, "d");
+        assert_eq!(s.canonical(), "shift-cmd-d");
+
+        let alt_space = Shortcut::parse("option-space").unwrap();
+        assert!(alt_space.alt && !alt_space.platform);
+        assert_eq!(alt_space.key, "space");
+        assert_eq!(alt_space.canonical(), "alt-space");
+        assert!(alt_space.modifiers_released(&Modifiers::default()));
+        assert!(!alt_space.modifiers_released(&Modifiers { alt: true, ..Default::default() }));
+
+        let f5 = Shortcut::parse("F5").unwrap();
+        assert_eq!(f5.key, "f5");
+        assert!(!f5.modifiers_released(&Modifiers::default()));
+
+        // Plain letters without modifiers are rejected by from_keystroke.
+        let plain = Keystroke { key: "d".into(), ..Default::default() };
+        assert!(Shortcut::from_keystroke(&plain).is_none());
+        let with_alt = Keystroke { key: "space".into(), modifiers: Modifiers { alt: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(Shortcut::from_keystroke(&with_alt).unwrap().canonical(), "alt-space");
+    }
+
+    #[test]
+    fn prefs_round_trip_with_defaults() {
+        let p: DictatePrefs = serde_json::from_str("{}").unwrap();
+        assert!(!p.auto_send);
+        assert!(!p.hold_to_talk);
+        assert_eq!(p.shortcut, default_shortcut());
+
+        let custom = DictatePrefs { auto_send: true, hold_to_talk: true, shortcut: "alt-space".into() };
+        let json = serde_json::to_string(&custom).unwrap();
+        let read: DictatePrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, custom);
     }
 }

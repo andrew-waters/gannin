@@ -644,15 +644,50 @@ impl SessionPage {
         .detach();
     }
 
-    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dictation.is_active() {
+    pub fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(work) = self.work.clone() {
+            work.update(cx, |w, cx| w.press_dictation_key(window, cx));
+            return;
+        }
+        if let Some(review) = self.review.clone() {
+            review.update(cx, |r, cx| r.press_dictation_key(window, cx));
+            return;
+        }
+        if let Some(planning) = self.planning.clone() {
+            planning.update(cx, |p, cx| p.press_dictation_key(window, cx));
+            return;
+        }
+        let hold = crate::dictate::prefs().hold_to_talk;
+        if !hold && self.dictation.is_active() {
             self.dictation.stop();
             cx.notify();
             return;
         }
         self.dictate_open = true;
         let editor = self.dictate_editor.clone();
-        self.dictation.start(editor, window, cx, |this| &mut this.dictation);
+        self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::auto_send_dictated);
+    }
+
+    pub fn release_dictation_hold(&mut self, cx: &mut Context<Self>) {
+        if let Some(work) = self.work.clone() {
+            work.update(cx, |w, cx| w.release_dictation_hold(cx));
+            return;
+        }
+        if let Some(review) = self.review.clone() {
+            review.update(cx, |r, cx| r.release_dictation_hold(cx));
+            return;
+        }
+        if let Some(planning) = self.planning.clone() {
+            planning.update(cx, |p, cx| p.release_dictation_hold(cx));
+            return;
+        }
+        if self.dictation.release_hold() {
+            cx.notify();
+        }
+    }
+
+    fn auto_send_dictated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_dictated(true, window, cx);
     }
 
     fn send_dictated(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1008,19 +1043,27 @@ impl SessionPage {
                             }))
                             .child(self.dictate_editor.clone()),
                     )
-                    .child(
+                    .child({
+                        let hold = crate::dictate::prefs().hold_to_talk;
                         crate::dictate::mic_button("session-dictate-bar-mic", dictating, self.dictation.status(), self.dictation.level(), true, false, theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx))),
-                    )
+                            .when(hold, |b| {
+                                b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                    this.press_dictation_key(window, cx);
+                                }))
+                            })
+                            .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx))))
+                    })
                     .child(
                         div()
                             .id("session-dictate-paste")
                             .flex_none()
+                            .h(px(26.))
                             .px_2()
-                            .py_0p5()
                             .rounded_md()
                             .border_1()
                             .border_color(theme.border)
+                            .flex()
+                            .items_center()
                             .text_xs()
                             .text_color(theme.secondary)
                             .cursor_pointer()
@@ -1032,10 +1075,12 @@ impl SessionPage {
                         div()
                             .id("session-dictate-send")
                             .flex_none()
+                            .h(px(26.))
                             .px_2p5()
-                            .py_0p5()
                             .rounded_md()
                             .bg(theme.selected)
+                            .flex()
+                            .items_center()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.on_selected)
@@ -1048,9 +1093,11 @@ impl SessionPage {
                         div()
                             .id("session-dictate-close")
                             .flex_none()
-                            .px_1p5()
-                            .py_0p5()
+                            .size(px(26.))
                             .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_xs()
                             .text_color(theme.secondary)
                             .cursor_pointer()
@@ -1134,6 +1181,7 @@ impl Render for SessionPage {
             })
             .child(div().flex_1())
             .when(self.planning.is_none(), |d| {
+                let hold = crate::dictate::prefs().hold_to_talk;
                 d.child(
                     crate::dictate::mic_button(
                         "session-dictate",
@@ -1144,7 +1192,12 @@ impl Render for SessionPage {
                         false,
                         &theme,
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx))),
+                    .when(hold, |b| {
+                        b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                            this.press_dictation_key(window, cx);
+                        }))
+                    })
+                    .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx)))),
                 )
             })
             .when(self.active_server().is_some() && !self.connect_failed, |d| {
@@ -1202,14 +1255,30 @@ impl Render for SessionPage {
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let m = &event.keystroke.modifiers;
-                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && crate::dictate::is_toggle_keystroke(event) {
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && crate::dictate::is_trigger_key_down(event) {
                     cx.stop_propagation();
-                    this.toggle_dictation(window, cx);
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
                     return;
                 }
                 if event.keystroke.key == "v" && m.control && !m.platform && !m.alt && !m.shift && this.paste_on_server(window, cx) {
                     cx.stop_propagation();
                 }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
             }))
             .when_some(self.moving.clone(), |d, (title, step)| d.child(Self::moving_cover(title, step, &theme)))
             // A review's own header says all this, in one row.
