@@ -927,6 +927,13 @@ impl Workspace {
                 if !this.project.as_ref().is_some_and(|id| this.projects.iter().any(|p| &p.id == id)) {
                     this.project = this.projects.first().map(|p| p.id.clone());
                 }
+                if let Some(harness) = this.projects.first().map(|p| p.id.clone()) {
+                    for session in this.sessions.clone() {
+                        if session.read(cx).launch.is_none() {
+                            session.update(cx, |s, cx| s.set_shortcut_place(&org, &harness, cx));
+                        }
+                    }
+                }
                 this.apply_focus(cx);
             })
             .ok();
@@ -1755,9 +1762,24 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 let id = this.next_session;
                 this.next_session += 1;
+                let shortcut_place = launch
+                    .as_ref()
+                    .map(|l| (l.org.clone(), l.harness_repo.clone()))
+                    .or_else(|| {
+                        let org = this.org.as_ref()?;
+                        let harness = this
+                            .projects
+                            .first()
+                            .map(|p| p.id.clone())
+                            .or_else(|| crate::projects::harness_repos(org).into_iter().next())?;
+                        Some((org.clone(), harness))
+                    });
                 let page = cx.new(|cx| {
                     let mut page = SessionPage::new(id, kind, folder, launch, server, builder, window, cx);
                     page.claude_id = claude_id;
+                    if let Some((org, harness)) = shortcut_place {
+                        page.set_shortcut_place(&org, &harness, cx);
+                    }
                     page
                 });
                 this._subscriptions.push(cx.subscribe(&page, |this, _, _: &Changed, cx| {
@@ -9046,6 +9068,51 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(window, cx)))
+            // Global voice dictation keybinding: routes to the active session tab
+            // (local or SSH) even when the terminal or sidebar has focus, while
+            // letting docked Marra handle its own dictation when focused there.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !crate::dictate::is_trigger_key_down(event) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            session.update(cx, |s, cx| s.press_dictation_key(window, cx));
+                        }
+                    }
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if !crate::dictate::is_trigger_key_up(event) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        session.update(cx, |s, cx| s.release_dictation_hold(cx));
+                    }
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                if !crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    return;
+                }
+                if this.marra_dock.as_ref().is_some_and(|m| m.focus_handle(cx).contains_focused(window, cx)) {
+                    return;
+                }
+                if let Some(Nav::Session(id)) = this.tabs.get(this.active).map(|t| t.nav) {
+                    if let Some(session) = this.session(id, cx) {
+                        session.update(cx, |s, cx| s.release_dictation_hold(cx));
+                    }
+                }
+            }))
             // Escape closes the top drawer; the switcher takes it first when open.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.sign_in.is_some() {

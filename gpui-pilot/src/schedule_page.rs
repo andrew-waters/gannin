@@ -916,7 +916,23 @@ impl SchedulePage {
                 cx,
             ))
             .child(label("Risk"))
-            .child(choices("risk", vec![("Any", None), ("Low only", Some("low".into())), ("Medium or lower", Some("medium".into()))], rules.max_risk.clone(), |r, v| r.max_risk = v, cx))
+            .child({
+                let default_label = format!("Default ({})", crate::approve::risk_label(self.schedule.settings.auto_approve_max_risk.as_deref()));
+                let risk_options: Vec<(String, Option<String>)> = vec![
+                    (default_label, None),
+                    ("Low only".into(), Some("low".into())),
+                    ("Medium or lower".into(), Some("medium".into())),
+                    ("High or lower".into(), Some("high".into())),
+                    ("Any".into(), Some("any".into())),
+                ];
+                div().flex().flex_row().flex_wrap().gap_1().children(risk_options.into_iter().enumerate().map(|(i, (text, value))| {
+                    let on = value == rules.max_risk;
+                    Self::button(format!("risk-{i}"), text, on, theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let value = value.clone();
+                        this.change_rules(cx, |r| r.max_risk = value);
+                    }))
+                }))
+            })
             .child(label("A condition the review or GitHub can't answer (no effort or risk given, size unknown) counts as failed."))
             .into_any_element()
     }

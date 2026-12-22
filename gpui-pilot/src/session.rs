@@ -132,6 +132,13 @@ pub struct SessionPage {
     pub moving: Option<(String, String)>,
     /// True when SSH failed to reach the remote server for this session.
     connect_failed: bool,
+    /// Local voice dictation and composer strip for Ask / ⌘T agent sessions
+    /// (and collapsible dictation bar for plain shells).
+    dictation: crate::dictate::Dictation,
+    dictate_editor: Entity<editor::Editor>,
+    dictate_open: bool,
+    /// The team's prompt shortcuts beside the composer, matching WorkPanel.
+    shortcuts: Entity<crate::shortcuts::ShortcutBar>,
     last_output: Instant,
     _subscriptions: Vec<gpui::Subscription>,
     _tick: Task<()>,
@@ -442,6 +449,27 @@ impl SessionPage {
                 return;
             }
         });
+        let placeholder = match kind.provider() {
+            Some(provider) => format!("Tell {} something", provider.name()),
+            None => "Speak or type a prompt to send to this session".into(),
+        };
+        let dictate_editor = cx.new(|cx| {
+            let mut editor = editor::Editor::auto_height(1, 5, window, cx);
+            editor.set_placeholder_text(&placeholder, window, cx);
+            editor
+        });
+        let shortcuts = cx.new(|cx| {
+            let mut bar = crate::shortcuts::ShortcutBar::new();
+            if let Some(launch) = &launch {
+                bar.set_place(&launch.org, &launch.harness_repo, cx);
+            }
+            bar
+        });
+        subscriptions.push(cx.subscribe(&shortcuts, |this: &mut Self, _, event: &crate::shortcuts::SendShortcut, cx| {
+            if this.state != State::Ended {
+                this.tell(&event.0, cx);
+            }
+        }));
         Self {
             id,
             kind,
@@ -467,10 +495,19 @@ impl SessionPage {
             server,
             moving: None,
             connect_failed: false,
+            dictation: crate::dictate::Dictation::new(),
+            dictate_editor,
+            dictate_open: false,
+            shortcuts,
             last_output: Instant::now(),
             _subscriptions: subscriptions,
             _tick: tick,
         }
+    }
+
+    /// Sets the org and home harness for this session's prompt shortcuts bar.
+    pub fn set_shortcut_place(&mut self, org: &str, harness: &str, cx: &mut Context<Self>) {
+        self.shortcuts.update(cx, |bar, cx| bar.set_place(org, harness, cx));
     }
 
     fn active_server(&self) -> Option<&crate::servers::Server> {
@@ -630,6 +667,90 @@ impl SessionPage {
             terminal.update(cx, |t, _| t.input(b"\r".to_vec()));
         })
         .detach();
+    }
+
+    /// True for Ask / ⌘T agent sessions that render their own terminal directly
+    /// (without a Work, Review, or Planning panel) and get the persistent
+    /// composer + shortcuts + dictation strip at the bottom.
+    fn has_agent_composer(&self) -> bool {
+        self.review.is_none() && self.work.is_none() && self.planning.is_none() && self.kind.is_agent()
+    }
+
+    pub fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(work) = self.work.clone() {
+            work.update(cx, |w, cx| w.press_dictation_key(window, cx));
+            return;
+        }
+        if let Some(review) = self.review.clone() {
+            review.update(cx, |r, cx| r.press_dictation_key(window, cx));
+            return;
+        }
+        if let Some(planning) = self.planning.clone() {
+            planning.update(cx, |p, cx| p.press_dictation_key(window, cx));
+            return;
+        }
+        if self.has_agent_composer() && self.state == State::Ended {
+            return;
+        }
+        let hold = crate::dictate::prefs().hold_to_talk;
+        if !hold && self.dictation.is_active() {
+            self.dictation.stop();
+            cx.notify();
+            return;
+        }
+        self.dictate_open = true;
+        let editor = self.dictate_editor.clone();
+        self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::auto_send_dictated);
+    }
+
+    pub fn release_dictation_hold(&mut self, cx: &mut Context<Self>) {
+        if let Some(work) = self.work.clone() {
+            work.update(cx, |w, cx| w.release_dictation_hold(cx));
+            return;
+        }
+        if let Some(review) = self.review.clone() {
+            review.update(cx, |r, cx| r.release_dictation_hold(cx));
+            return;
+        }
+        if let Some(planning) = self.planning.clone() {
+            planning.update(cx, |p, cx| p.release_dictation_hold(cx));
+            return;
+        }
+        if self.dictation.release_hold() {
+            cx.notify();
+        }
+    }
+
+    fn auto_send_dictated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_dictated(true, window, cx);
+    }
+
+    fn send_dictated(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
+        let text = self.dictate_editor.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.dictate_editor.update(cx, |e, cx| e.set_text("", window, cx));
+        self.dictation.clear_error();
+        if !self.has_agent_composer() {
+            self.dictate_open = false;
+            window.focus(&self.view.focus_handle(cx), cx);
+        }
+        if submit {
+            self.tell(&text, cx);
+        } else {
+            self.terminal.update(cx, |t, _| t.paste(&text));
+        }
+        cx.notify();
+    }
+
+    fn close_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
+        self.dictation.clear_error();
+        self.dictate_open = false;
+        window.focus(&self.view.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// A paste into a session on a server, when the clipboard holds an
@@ -886,6 +1007,254 @@ impl SessionPage {
             .child(div().text_xs().text_color(theme.tertiary).child("The session can't be used until it's moved."))
     }
 
+    fn bar_button(id: &'static str, label: &'static str, enabled: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .text_sm()
+            .border_1()
+            .border_color(theme.border)
+            .when(enabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+            .when(!enabled, |d| d.opacity(0.4))
+            .child(label)
+    }
+
+    /// Persistent bottom strip for Ask and ⌘T agent sessions: composer, team
+    /// prompt shortcuts, voice dictation, Send, and Stop — matching WorkPanel.
+    fn agent_composer_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.state != State::Ended;
+        let working = self.state == State::Working;
+        self.shortcuts.update(cx, |bar, cx| bar.set_enabled(running, cx));
+        let dictating = self.dictation.is_active();
+        let dictate_err = self.dictation.error().map(str::to_string);
+        let remote_hint = self.active_server().map(|s| format!("Dictating locally → sending over SSH to {}", s.name()));
+        let hold = crate::dictate::prefs().hold_to_talk;
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .when_some(dictate_err, |d, err| {
+                d.child(
+                    div()
+                        .px(px(10.))
+                        .pt_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("session-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
+            .when_some(remote_hint.filter(|_| dictating), |d, hint| {
+                d.child(div().px(px(10.)).pt_1().text_xs().text_color(theme.secondary).child(hint))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if dictating { theme.critical() } else { theme.border })
+                            .bg(theme.bg)
+                            .when(!running, |d| d.opacity(0.5))
+                            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "enter" && !event.keystroke.modifiers.shift {
+                                    cx.stop_propagation();
+                                    this.send_dictated(true, window, cx);
+                                } else if event.keystroke.key == "escape" && this.dictation.is_active() {
+                                    cx.stop_propagation();
+                                    this.dictation.stop();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(self.dictate_editor.clone()),
+                    )
+                    .child(self.shortcuts.clone())
+                    .child(
+                        crate::dictate::mic_button("session-dictate", dictating, self.dictation.status(), self.dictation.level(), running, false, theme)
+                            .when(running && hold, |b| {
+                                b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                    this.press_dictation_key(window, cx);
+                                }))
+                            })
+                            .when(running && !hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx)))),
+                    )
+                    .child(Self::bar_button("session-send", "Send", running, theme).when(running, |b| {
+                        b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_dictated(true, window, cx)))
+                    }))
+                    .child(Self::bar_button("session-stop", "Stop", working, theme).when(working, |b| {
+                        b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.interrupt(cx)))
+                    })),
+            )
+    }
+
+    fn dictate_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let dictating = self.dictation.is_active();
+        let dictate_err = self.dictation.error().map(str::to_string);
+        let remote_hint = self.active_server().map(|s| format!("Dictating locally → sending over SSH to {}", s.name()));
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .when_some(dictate_err, |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pt_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("session-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
+            .when_some(remote_hint.filter(|_| dictating), |d, hint| {
+                d.child(div().px_3().pt_1().text_xs().text_color(theme.secondary).child(hint))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if dictating { theme.critical() } else { theme.border })
+                            .bg(theme.bg)
+                            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "enter" && !event.keystroke.modifiers.shift {
+                                    cx.stop_propagation();
+                                    this.send_dictated(true, window, cx);
+                                } else if event.keystroke.key == "escape" {
+                                    cx.stop_propagation();
+                                    if this.dictation.is_active() {
+                                        this.dictation.stop();
+                                        cx.notify();
+                                    } else {
+                                        this.close_dictation(window, cx);
+                                    }
+                                }
+                            }))
+                            .child(self.dictate_editor.clone()),
+                    )
+                    .child({
+                        let hold = crate::dictate::prefs().hold_to_talk;
+                        crate::dictate::mic_button("session-dictate-bar-mic", dictating, self.dictation.status(), self.dictation.level(), true, false, theme)
+                            .when(hold, |b| {
+                                b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                    this.press_dictation_key(window, cx);
+                                }))
+                            })
+                            .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx))))
+                    })
+                    .child(
+                        div()
+                            .id("session-dictate-paste")
+                            .flex_none()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(theme.secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_dictated(false, window, cx)))
+                            .child("Paste"),
+                    )
+                    .child(
+                        div()
+                            .id("session-dictate-send")
+                            .flex_none()
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded_md()
+                            .bg(theme.selected)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.on_selected)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_dictated(true, window, cx)))
+                            .child("Send"),
+                    )
+                    .child(
+                        div()
+                            .id("session-dictate-close")
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme.secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_dictation(window, cx)))
+                            .child("×"),
+                    ),
+            )
+    }
+
     fn connect_failed_banner(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let server_name = self.active_server().map(|s| s.name()).unwrap_or_else(|| "the server".into());
         div()
@@ -958,6 +1327,26 @@ impl Render for SessionPage {
                     }))
             })
             .child(div().flex_1())
+            .when(self.planning.is_none() && !self.has_agent_composer(), |d| {
+                let hold = crate::dictate::prefs().hold_to_talk;
+                d.child(
+                    crate::dictate::mic_button(
+                        "session-dictate",
+                        self.dictation.is_active(),
+                        self.dictation.status(),
+                        self.dictation.level(),
+                        true,
+                        false,
+                        &theme,
+                    )
+                    .when(hold, |b| {
+                        b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                            this.press_dictation_key(window, cx);
+                        }))
+                    })
+                    .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx)))),
+                )
+            })
             .when(self.active_server().is_some() && !self.connect_failed, |d| {
                 let ended = state == State::Ended;
                 d.child(
@@ -1013,9 +1402,30 @@ impl Render for SessionPage {
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let m = &event.keystroke.modifiers;
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && crate::dictate::is_trigger_key_down(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
+                    return;
+                }
                 if event.keystroke.key == "v" && m.control && !m.platform && !m.alt && !m.shift && this.paste_on_server(window, cx) {
                     cx.stop_propagation();
                 }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.review.is_none() && this.work.is_none() && this.planning.is_none() && this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
             }))
             .when_some(self.moving.clone(), |d, (title, step)| d.child(Self::moving_cover(title, step, &theme)))
             // A review's own header says all this, in one row.
@@ -1028,6 +1438,15 @@ impl Render for SessionPage {
                 Show::Changes => d.child(changes),
                 Show::Both => d.child(terminal).child(div().w(px(1.)).h_full().bg(theme.border)).child(changes),
             }))
+            .when(self.has_agent_composer(), |d| d.child(self.agent_composer_bar(&theme, cx)))
+            .when(
+                !self.has_agent_composer()
+                    && self.review.is_none()
+                    && self.work.is_none()
+                    && self.planning.is_none()
+                    && (self.dictate_open || self.dictation.is_active() || self.dictation.error().is_some()),
+                |d| d.child(self.dictate_bar(&theme, cx)),
+            )
     }
 }
 
