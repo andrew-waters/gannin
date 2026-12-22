@@ -51,6 +51,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$build</string>
     <key>LSMinimumSystemVersion</key><string>$min_macos</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Gannin uses the microphone to dictate prompts into your local and SSH sessions.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Gannin uses speech recognition to transcribe your spoken prompts into text.</string>
 </dict>
 </plist>
 PLIST

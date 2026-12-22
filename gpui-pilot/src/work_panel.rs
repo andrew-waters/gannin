@@ -258,6 +258,7 @@ pub struct WorkPanel {
     uncommitted: bool,
     file: Option<String>,
     composer: Entity<editor::Editor>,
+    dictation: crate::dictate::Dictation,
     /// Adds a todo about the issue (`note_editor::linked_section`).
     linked_todo: Entity<editor::Editor>,
     /// The team's prompt shortcuts beside the composer.
@@ -359,6 +360,7 @@ impl WorkPanel {
             uncommitted: false,
             file,
             composer,
+            dictation: crate::dictate::Dictation::new(),
             linked_todo,
             shortcuts,
             ask_away: false,
@@ -835,7 +837,16 @@ impl WorkPanel {
         }
     }
 
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.data.state.running() {
+            return;
+        }
+        let editor = self.composer.clone();
+        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+    }
+
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         let text = self.composer.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -1362,50 +1373,86 @@ impl WorkPanel {
         } else {
             theme.secondary
         };
+        let dictating = self.dictation.is_active();
+        let dictate_err = self.dictation.error().map(str::to_string);
         div()
             .flex_none()
             .flex()
-            .flex_row()
-            .items_end()
-            .gap_2()
-            .px(px(10.))
-            .py(px(7.))
+            .flex_col()
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
+            .when_some(dictate_err, |d, err| {
+                d.child(
+                    div()
+                        .px(px(10.))
+                        .pt_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("work-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.bg)
-                    .when(!running, |d| d.opacity(0.5))
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" && !event.keystroke.modifiers.shift {
-                            cx.stop_propagation();
-                            this.send_composer(window, cx);
-                        }
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if dictating { theme.critical() } else { theme.border })
+                            .bg(theme.bg)
+                            .when(!running, |d| d.opacity(0.5))
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "enter" && !event.keystroke.modifiers.shift {
+                                    cx.stop_propagation();
+                                    this.send_composer(window, cx);
+                                }
+                            }))
+                            .child(self.composer.clone()),
+                    )
+                    .child(self.shortcuts.clone())
+                    .child(
+                        crate::dictate::mic_button("work-dictate", dictating, self.dictation.status(), self.dictation.level(), running, false, theme)
+                            .when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx)))),
+                    )
+                    .child(Self::button("work-send", "Send", false, running, theme).when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(window, cx)))))
+                    .child(Self::button("work-stop", "Stop", false, state == WorkState::Working, theme).when(state == WorkState::Working, |b| {
+                        // Esc stops the agent mid-turn, to say something else.
+                        b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx)))
                     }))
-                    .child(self.composer.clone()),
+                    .when_some(self.data.last_check, |d, passed| {
+                        d.child(div().flex_none().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
+                    })
+                    .child(div().flex_none().text_xs().text_color(gauge_tint).child(format!("{}%", (self.data.context * 100.).round())))
+                    .child(Self::button("work-panel-toggle", if self.panel_open { "Hide Panel" } else { "Show Panel" }, false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.panel_open = !this.panel_open;
+                        cx.notify();
+                    }))),
             )
-            .child(self.shortcuts.clone())
-            .child(Self::button("work-send", "Send", false, running, theme).when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(window, cx)))))
-            .child(Self::button("work-stop", "Stop", false, state == WorkState::Working, theme).when(state == WorkState::Working, |b| {
-                // Esc stops the agent mid-turn, to say something else.
-                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx)))
-            }))
-            .when_some(self.data.last_check, |d, passed| {
-                d.child(div().flex_none().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
-            })
-            .child(div().flex_none().text_xs().text_color(gauge_tint).child(format!("{}%", (self.data.context * 100.).round())))
-            .child(Self::button("work-panel-toggle", if self.panel_open { "Hide Panel" } else { "Show Panel" }, false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.panel_open = !this.panel_open;
-                cx.notify();
-            })))
     }
 
     fn ask_card(&self, ask: &Ask, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2448,6 +2495,12 @@ impl Render for WorkPanel {
             .flex()
             .flex_col()
             .bg(theme.bg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::dictate::is_toggle_keystroke(event) && this.data.state.running() {
+                    cx.stop_propagation();
+                    this.toggle_dictation(window, cx);
+                }
+            }))
             .when_some(self.data.workflow.clone(), |d, run| d.child(self.workflow_strip(&run, &theme, cx)))
             .child(
                 div()

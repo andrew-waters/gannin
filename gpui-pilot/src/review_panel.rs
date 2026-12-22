@@ -173,6 +173,7 @@ pub struct ReviewPanel {
     conversation_height: f32,
     resizing: Option<(f32, f32)>,
     composer: Entity<editor::Editor>,
+    dictation: crate::dictate::Dictation,
     /// The team's prompt shortcuts beside the composer.
     shortcuts: Entity<crate::shortcuts::ShortcutBar>,
     review_menu_open: bool,
@@ -491,6 +492,7 @@ impl ReviewPanel {
             conversation_height: 260.,
             resizing: None,
             composer: Self::composer(provider, window, cx),
+            dictation: crate::dictate::Dictation::new(),
             shortcuts,
             review_menu_open: false,
             post: None,
@@ -554,6 +556,7 @@ impl ReviewPanel {
             conversation_height: 260.,
             resizing: None,
             composer: Self::composer(crate::agent::default_provider(), window, cx),
+            dictation: crate::dictate::Dictation::new(),
             shortcuts: Self::shortcut_bar(None, window, cx),
             review_menu_open: false,
             post,
@@ -727,7 +730,17 @@ impl ReviewPanel {
     /// Sends what was typed, and shows the conversation, where claude's
     /// answer is. Review Again leaves it as it was: the panel shows the
     /// review being redone.
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_input() {
+            return;
+        }
+        self.conversation = Some(true);
+        let editor = self.composer.clone();
+        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+    }
+
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         let text = self.composer.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -1207,7 +1220,9 @@ impl ReviewPanel {
         let _ = std::fs::write(dir.join("auto-posted"), "");
         let (repo, number) = self.subject();
         let from = launch.window.clone();
-        let rules = from.as_deref().and_then(|id| crate::schedule::Schedule::load().windows.into_iter().find(|w| w.id == id)).map(|w| w.approve);
+        let sched = crate::schedule::Schedule::load();
+        let default_max_risk = sched.settings.auto_approve_max_risk.clone();
+        let rules = from.as_deref().and_then(|id| sched.windows.into_iter().find(|w| w.id == id)).map(|w| w.approve);
         let risk = self.risk();
         cx.spawn(async move |this, cx| {
             let label = format!("{repo}#{number}");
@@ -1221,7 +1236,7 @@ impl ReviewPanel {
                     let mut held = None;
                     if event == "APPROVE" {
                         let decided = match &rules {
-                            Some(rules) => crate::approve::decide(rules, &crate::approve::Facts::of(&snapshot), &result, risk.as_ref()),
+                            Some(rules) => crate::approve::decide(rules, &crate::approve::Facts::of(&snapshot), &result, risk.as_ref(), default_max_risk.as_deref()),
                             None => Err(vec!["the window that started it is gone".to_string()]),
                         };
                         if let Err(why) = decided {
@@ -3014,42 +3029,79 @@ impl ReviewPanel {
                         .child(format!("{}'s terminal shows here in a real review.", self.provider().name())),
                 ),
             })
-            .child(
+            .child({
+                let dictating = self.dictation.is_active();
+                let takes_input = self.takes_input();
+                let dictate_err = self.dictation.error().map(str::to_string);
                 div()
                     .flex_none()
-                    .px_3()
-                    .py_2()
+                    .flex()
+                    .flex_col()
                     .border_t_1()
                     .border_color(theme.border)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
+                    .when_some(dictate_err, |d, err| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .pt_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme.orange())
+                                .child(div().flex_1().min_w_0().child(err))
+                                .child(
+                                    div()
+                                        .id("review-dictate-err-dismiss")
+                                        .cursor_pointer()
+                                        .text_color(theme.secondary)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.dictation.clear_error();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "enter" {
-                                    cx.stop_propagation();
-                                    this.send_composer(window, cx);
-                                }
-                            }))
-                            .map(|d| {
-                                if self.takes_input() {
-                                    d.child(self.composer.clone())
-                                } else {
-                                    d.flex().flex_row().items_center().gap_2().text_sm().text_color(theme.secondary).child(Self::spinner("composer-starting", 12., theme)).child(format!("{} is starting", self.provider().label()))
-                                }
-                            }),
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if dictating { theme.critical() } else { theme.border })
+                                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "enter" {
+                                            cx.stop_propagation();
+                                            this.send_composer(window, cx);
+                                        }
+                                    }))
+                                    .map(|d| {
+                                        if takes_input {
+                                            d.child(self.composer.clone())
+                                        } else {
+                                            d.flex().flex_row().items_center().gap_2().text_sm().text_color(theme.secondary).child(Self::spinner("composer-starting", 12., theme)).child(format!("{} is starting", self.provider().label()))
+                                        }
+                                    }),
+                            )
+                            .child(
+                                crate::dictate::mic_button("review-dictate", dictating, self.dictation.status(), self.dictation.level(), takes_input, false, theme)
+                                    .when(takes_input, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx)))),
+                            )
+                            .child(self.shortcuts.clone()),
                     )
-                    .child(self.shortcuts.clone()),
-            )
+            })
     }
 
     /// A button that can't go yet, with a spinner, while Claude Code starts.
@@ -3601,6 +3653,12 @@ impl Render for ReviewPanel {
             .flex_col()
             .bg(theme.bg)
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::dictate::is_toggle_keystroke(event) && this.takes_input() {
+                    cx.stop_propagation();
+                    this.toggle_dictation(window, cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 let Some((start, height)) = this.resizing else { return };
                 if event.pressed_button != Some(gpui::MouseButton::Left) {

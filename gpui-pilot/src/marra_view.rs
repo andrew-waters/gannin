@@ -64,6 +64,7 @@ pub struct MarraView {
     docked: bool,
     focus: FocusHandle,
     composer: Entity<editor::Editor>,
+    dictation: crate::dictate::Dictation,
     /// The thread open: "main", "e:<id>" or "s:<window:id>".
     open: Option<String>,
     /// The org the window is narrowed to.
@@ -205,6 +206,7 @@ impl MarraView {
             docked,
             focus: cx.focus_handle(),
             composer,
+            dictation: crate::dictate::Dictation::new(),
             open: None,
             scope: None,
             unread_only: false,
@@ -595,7 +597,13 @@ impl MarraView {
         cx.notify();
     }
 
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.composer.clone();
+        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         let text = self.composer.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -2940,6 +2948,30 @@ impl MarraView {
                         })),
                 )
             })
+            .when_some(self.dictation.error().map(str::to_string), |d, err| {
+                d.child(
+                    div()
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("marra-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2950,7 +2982,7 @@ impl MarraView {
                     .py_2()
                     .rounded(px(18.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if self.dictation.is_active() { theme.critical() } else { theme.border })
                     .bg(theme.bg)
                     .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
@@ -2973,7 +3005,10 @@ impl MarraView {
                         }
                         // Return sends; Shift-Return (or Option, Control) is a new line.
                         let m = &event.keystroke.modifiers;
-                        if key == "enter" && !m.shift && !m.alt && !m.control {
+                        if crate::dictate::is_toggle_keystroke(event) {
+                            cx.stop_propagation();
+                            this.toggle_dictation(window, cx);
+                        } else if key == "enter" && !m.shift && !m.alt && !m.control {
                             cx.stop_propagation();
                             this.send(window, cx);
                         } else if key == "escape" && this.open.is_some() && this.composer.read(cx).text(cx).is_empty() {
@@ -2982,6 +3017,18 @@ impl MarraView {
                         }
                     }))
                     .child(div().flex_1().min_w_0().py_0p5().child(self.composer.clone()))
+                    .child(
+                        crate::dictate::mic_button(
+                            "marra-dictate",
+                            self.dictation.is_active(),
+                            self.dictation.status(),
+                            self.dictation.level(),
+                            true,
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx))),
+                    )
                     .child(if busy {
                         div()
                             .id("stop")

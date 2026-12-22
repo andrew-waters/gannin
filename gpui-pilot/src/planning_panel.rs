@@ -94,6 +94,7 @@ pub struct PlanningPanel {
     /// Focus the recap at the next draw, for its keys (opened where
     /// there's no window to focus it).
     focus_recap: bool,
+    dictation: crate::dictate::Dictation,
 }
 
 /// A diagram opened in the panel: what it's of, and its picture.
@@ -279,6 +280,7 @@ impl PlanningPanel {
             show_thread: true,
             recap: None,
             focus_recap: false,
+            dictation: crate::dictate::Dictation::new(),
         }
     }
 
@@ -324,7 +326,13 @@ impl PlanningPanel {
         text
     }
 
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.comment.clone();
+        self.dictation.toggle(editor, window, cx, |this| &mut this.dictation);
+    }
+
     fn send_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         let stage = self.stage().title().to_lowercase();
         let on = self
             .screen
@@ -655,30 +663,68 @@ impl PlanningPanel {
 
     /// The room's message box and Send.
     fn composer(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let dictating = self.dictation.is_active();
+        let dictate_err = self.dictation.error().map(str::to_string);
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1()
+            .when_some(dictate_err, |d, err| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("plan-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.bg)
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" {
-                            cx.stop_propagation();
-                            this.send_comment(window, cx);
-                        }
-                    }))
-                    .child(self.comment.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if dictating { theme.critical() } else { theme.border })
+                            .bg(theme.bg)
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if crate::dictate::is_toggle_keystroke(event) {
+                                    cx.stop_propagation();
+                                    this.toggle_dictation(window, cx);
+                                } else if event.keystroke.key == "enter" {
+                                    cx.stop_propagation();
+                                    this.send_comment(window, cx);
+                                }
+                            }))
+                            .child(self.comment.clone()),
+                    )
+                    .child(
+                        crate::dictate::mic_button("plan-dictate", dictating, self.dictation.status(), self.dictation.level(), true, false, theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_dictation(window, cx))),
+                    )
+                    .child(button("plan-send", "Send", true, theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_comment(window, cx)))),
             )
-            .child(button("plan-send", "Send", true, theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_comment(window, cx))))
             .into_any_element()
     }
 

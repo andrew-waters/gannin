@@ -63,6 +63,7 @@ pub struct SettingsPage {
     sounds: crate::sounds::SoundPrefs,
     available_sounds: Vec<crate::sounds::NativeSound>,
     picking_sound: Option<crate::sounds::SoundEvent>,
+    auto_approve_max_risk: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,6 +145,7 @@ impl SettingsPage {
             sounds: crate::sounds::prefs(),
             available_sounds: crate::sounds::available(),
             picking_sound: None,
+            auto_approve_max_risk: crate::schedule::Schedule::load().settings.auto_approve_max_risk,
             _subscriptions: subscriptions,
         };
         page.load(window, cx);
@@ -1050,6 +1052,65 @@ impl SettingsPage {
             .when_some(caption, |d, c| d.child(c))
     }
 
+    fn auto_approve_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.auto_approve_max_risk.as_deref().unwrap_or("low");
+        let desc = crate::approve::RISK_LEVELS
+            .iter()
+            .find(|(k, _, _)| *k == current)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("Auto-approve low merge risk only");
+        let sched = crate::schedule::Schedule::load();
+        let overridden = sched.windows.iter().filter(|w| w.approve.enabled && w.approve.max_risk.is_some()).count();
+        let active_windows = sched.windows.iter().filter(|w| w.approve.enabled).count();
+        let window_note = if active_windows == 0 {
+            "No scheduled review windows currently have auto-approve enabled (turn it on per window in Schedule).".to_string()
+        } else if overridden == 0 {
+            format!(
+                "Applies to {} scheduled review window{} with auto-approve enabled.",
+                active_windows,
+                if active_windows == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "Applies to scheduled review windows without a per-window override ({} of {} currently override risk in Schedule).",
+                overridden, active_windows
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Review Auto-Approve"))
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Maximum merge risk level that unattended reviews may approve automatically after finishing. Unmet acceptance criteria and changes to agent instruction files (CLAUDE.md, AGENTS.md, etc.) still post as comments.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(crate::approve::RISK_LEVELS.into_iter().map(|(key, label, tip)| {
+                        let on = current == key;
+                        Self::button(format!("auto-approve-risk-{key}"), label, on, theme)
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                let mut sched = crate::schedule::Schedule::load();
+                                sched.settings.auto_approve_max_risk = Some(key.to_string());
+                                sched.save();
+                                page.auto_approve_max_risk = Some(key.to_string());
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.secondary).child(desc))
+            .child(div().text_xs().text_color(theme.tertiary).child(window_note))
+    }
+
     fn agent_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = crate::agent::default_provider();
         div()
@@ -1120,7 +1181,16 @@ impl Render for SettingsPage {
             .bg(theme.bg)
             .text_color(theme.fg)
             .p_6()
-            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(self.sounds_section(&theme, cx)).child(body))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(self.agent_section(&theme, cx))
+                    .child(self.auto_approve_section(&theme, cx))
+                    .child(self.sounds_section(&theme, cx))
+                    .child(body),
+            )
     }
 }
 

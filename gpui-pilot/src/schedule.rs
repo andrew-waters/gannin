@@ -343,6 +343,10 @@ pub fn combine_prompt(sourced_body: &str, skills: &[String], extra_context: &str
     parts.join("\n\n")
 }
 
+fn default_auto_approve_max_risk() -> Option<String> {
+    Some("low".into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     /// Minutes between unattended pull requests.
@@ -355,11 +359,22 @@ pub struct Settings {
     pub approve_by_itself: bool,
     /// At most this many window reviews at once.
     pub reviews_at_once: usize,
+    /// Maximum merge risk level allowed for auto-approval when a review window
+    /// doesn't set its own limit: `"off"`, `"low"` (default), `"medium"`,
+    /// `"high"`, or `"any"`.
+    #[serde(default = "default_auto_approve_max_risk")]
+    pub auto_approve_max_risk: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { gap_minutes: 30, paused_all: false, approve_by_itself: false, reviews_at_once: 2 }
+        Self {
+            gap_minutes: 30,
+            paused_all: false,
+            approve_by_itself: false,
+            reviews_at_once: 2,
+            auto_approve_max_risk: default_auto_approve_max_risk(),
+        }
     }
 }
 
