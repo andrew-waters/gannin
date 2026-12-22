@@ -45,7 +45,9 @@ struct IssueTimelineSection: View {
         // assignee's, as on the Standup.
         items += record.assignedAt.map { StandupItem(at: $0, kind: .assigned, subject: issue, person: owner) }
         items += record.statusChanges.map { StandupItem(at: $0.at, kind: .moved($0.status), subject: issue, person: owner) }
-        items += record.subIssuesAddedAt.map { StandupItem(at: $0, kind: .subIssueAdded, subject: issue, person: owner) }
+        let history = issueStore.history(for: reference.org)
+        let added = IssueSubIssueAdded.entries(dates: record.subIssuesAddedAt, named: record.subIssuesAdded) { history?.issues[$0] }
+        items += added.map { StandupItem(at: $0.at, kind: .subIssueAdded($0.sub), subject: issue, person: owner) }
         items += record.reopenedAt.map { StandupItem(at: $0, kind: .reopened, subject: issue, person: owner) }
         if let closedAt = record.closedAt {
             items.append(StandupItem(at: closedAt, kind: .issueClosed, subject: issue, person: owner))
@@ -94,7 +96,7 @@ struct IssueTimelineSection: View {
     /// The org member, for their name and avatar, else just the login.
     private func person(_ login: String?) -> Person {
         guard let login else { return Person(login: "", name: "Someone", avatarUrl: nil) }
-        if let member = orgs.snapshot(for: reference.org)?.members.first(where: { $0.login == login }) { return member }
+        if let member = orgs.members(for: reference.org).first(where: { $0.login == login }) { return member }
         return Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
     }
 

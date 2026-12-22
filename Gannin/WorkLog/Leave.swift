@@ -3,7 +3,7 @@ import SwiftUI
 /// The org's holiday allowance: when the leave year starts, the days a
 /// full-time person gets, and whether part-timers get a share of it.
 /// Allowances are in working days, bank holidays on top.
-struct LeavePolicy: Codable, Hashable {
+nonisolated struct LeavePolicy: Codable, Hashable {
     /// 1 for January to 12 for December.
     var yearStartMonth = 1
     var allowance: Double = 25

@@ -40,6 +40,56 @@ struct SharedIssueStoreTests {
         #expect(StoredIssue(history: closed).issueRecord == closed)
     }
 
+    private func added(_ id: String, at seconds: Double, title: String = "Sub") -> IssueSubIssueAdded {
+        IssueSubIssueAdded(at: at(seconds), id: id, number: 9, title: title, url: URL(string: "https://github.com/acme/api/issues/9")!, repo: "acme/api")
+    }
+
+    @Test func theSubIssuesAddedRoundTripThroughTheStore() throws {
+        var original = record()
+        original.subIssuesAdded = [added("s1", at: 3)]
+        #expect(StoredIssue(history: original).issueRecord == original)
+        let data = try JSONEncoder().encode(StoredIssue(history: original))
+        let decoded = try JSONDecoder().decode(StoredIssue.self, from: data)
+        #expect(decoded.issueRecord?.subIssuesAdded == original.subIssuesAdded)
+    }
+
+    @Test func anIssueStoredBeforeSubIssuesWereKeptStillDecodes() throws {
+        let data = try JSONEncoder().encode(StoredIssue(history: record()))
+        var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var history = try #require(object["history"] as? [String: Any])
+        history.removeValue(forKey: "subIssuesAdded")
+        object["history"] = history
+        let old = try JSONDecoder().decode(StoredIssue.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(old.issueRecord?.subIssuesAdded == nil)
+        #expect(old.issueRecord?.subIssuesAddedAt == [at(3)])
+    }
+
+    @Test func aTimelineEntryKeepsItsNameWhenAnotherIsUnknown() {
+        let entries = IssueSubIssueAdded.entries(dates: [at(1), at(2), at(3)], named: [added("a", at: 1), added("c", at: 3)]) { _ in nil }
+        #expect(entries.map(\.sub?.id) == ["a", nil, "c"])
+    }
+
+    @Test func aTimelineEntryHasNoNameWhenNoneWereKept() {
+        let entries = IssueSubIssueAdded.entries(dates: [at(1)], named: nil) { _ in nil }
+        #expect(entries.count == 1)
+        #expect(entries[0].sub == nil)
+    }
+
+    @Test func aTimelineEntryShowsTheSubIssuesCurrentTitle() {
+        var renamed = record("s1")
+        renamed = IssueRecord(
+            id: "s1", number: 12, title: "Renamed", url: renamed.url, repo: "acme/web", author: nil, assignees: [], labels: [],
+            issueType: nil, milestone: nil, parentID: nil, createdAt: at(0), closedAt: nil, stateReason: nil, statusChanges: [],
+            assignedAt: [], reopenedAt: [], subIssuesAddedAt: [], linkedPullRequests: [], mentionedInPullRequests: nil, projectFields: []
+        )
+        let entries = IssueSubIssueAdded.entries(dates: [at(1), at(2)], named: [added("s1", at: 1, title: "Old"), added("gone", at: 2, title: "Kept")]) { $0 == "s1" ? renamed : nil }
+        #expect(entries[0].sub?.title == "Renamed")
+        #expect(entries[0].sub?.number == 12)
+        #expect(entries[0].sub?.repo == "acme/web")
+        // One the history doesn't hold keeps the title it was fetched with.
+        #expect(entries[1].sub?.title == "Kept")
+    }
+
     @Test func aWorkloadAndAHistoryFetchOfTheSameIssueShareOneCopy() {
         let store = SharedIssueStore(folder: folder)
         defer { store.clear() }
@@ -135,10 +185,13 @@ struct SharedIssueStoreTests {
         let store = SharedIssueStore(folder: folder)
         defer { store.clear() }
         store.merge([StoredIssue(history: record("a"))], org: "acme")
+        store.flush()
         let file = store.cacheDirectory.appending(path: "acme.json")
         try FileManager.default.removeItem(at: file)
 
         store.prune(.workload, org: "acme", keeping: [])
+        // Waits for any write the prune made, so the absence below means none.
+        store.flush()
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
@@ -169,8 +222,56 @@ struct SharedIssueStoreTests {
         let store = SharedIssueStore(folder: folder)
         defer { store.clear() }
         store.merge([StoredIssue(workload: workload()), StoredIssue(history: record("b"))], org: "acme")
+        store.flush()
         let reread = SharedIssueStore(folder: folder)
         #expect(reread.issues(org: "acme") == store.issues(org: "acme"))
+    }
+
+    @Test func aClearRightAfterAMergeLeavesNoFolderBehind() {
+        let store = SharedIssueStore(folder: folder)
+        defer { store.clear() }
+        store.merge([StoredIssue(history: record("a"))], org: "acme")
+        store.clear()
+        store.flush()
+        #expect(!FileManager.default.fileExists(atPath: store.cacheDirectory.path))
+    }
+
+    @Test func aReadRightAfterAClearSeesNothingBeforeTheFolderIsGone() {
+        let store = SharedIssueStore(folder: folder)
+        defer { store.clear() }
+        store.merge([StoredIssue(history: record("a"))], org: "acme")
+        store.flush()
+        store.clear()
+        #expect(store.issues(org: "acme").isEmpty)
+    }
+
+    @Test func prepareDoesNotReplaceWhatWasLoadedWhileItRead() async {
+        let writer = SharedIssueStore(folder: folder)
+        defer { writer.clear() }
+        writer.merge([StoredIssue(history: record("a"))], org: "acme")
+        writer.flush()
+
+        let store = SharedIssueStore(folder: folder)
+        let preparing = Task { await store.prepare("acme") }
+        // Lets `prepare` start its read, then changes the org before it ends.
+        await Task.yield()
+        store.merge([StoredIssue(history: record("b"))], org: "acme")
+        await preparing.value
+        #expect(store.issues(org: "acme").keys.sorted() == ["a", "b"])
+    }
+
+    @Test func prepareDoesNotBringBackWhatWasClearedWhileItRead() async {
+        let writer = SharedIssueStore(folder: folder)
+        defer { writer.clear() }
+        writer.merge([StoredIssue(history: record("a"))], org: "acme")
+        writer.flush()
+
+        let store = SharedIssueStore(folder: folder)
+        let preparing = Task { await store.prepare("acme") }
+        await Task.yield()
+        store.clear()
+        await preparing.value
+        #expect(store.issues(org: "acme").isEmpty)
     }
 
     @Test func aHistoryFileHoldsNoIssuesAndAnOldOneStillDecodes() throws {
@@ -234,6 +335,7 @@ struct SharedIssueStoreTests {
         #expect(rewritten?["issues"] == nil)
 
         // A fresh launch reads the rewritten file and the store.
+        shared.flush()
         let again = issueStore(SharedIssueStore(folder: folder), directory)
         again.loadCached("acme")
         #expect(again.history(for: "acme")?.issues.count == 2)
@@ -265,6 +367,9 @@ struct SharedIssueStoreTests {
         try writeOldHistory([record("a")], to: directory)
         issueStore(shared, directory).loadCached("acme")
         shared.clear()
+        // The second store has its own writer, so it can't see that `shared` is still
+        // resetting and would read the file the migration saved.
+        shared.flush()
 
         let store = issueStore(SharedIssueStore(folder: folder), directory)
         store.loadCached("acme")

@@ -18,38 +18,44 @@ use std::sync::Arc;
 use crate::metrics::RepoStats;
 use crate::page::{ActionsPage, OpenRepo};
 use crate::session::{self, Changed, Kind, SessionPage, State};
-use crate::prs::{OpenPr, PrItem, PrState, PrsPage, PrsSaved, ReviewPrs};
+use crate::prs::{OpenPr, OpenPrs, ResumePrs, PrItem, PrState, PrsPage, PrsSaved, ReviewPrs, ShowReview};
 use crate::state::{remove_slot, CiSaved, SavedState, SavedTab};
-use crate::work::{self, Pr, Work};
+use crate::work::{self, Work};
 use gpui::{
     actions, anchored, Focusable, black, deferred, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, AnyElement, ClickEvent, Context, App, Entity, FocusHandle, FontWeight, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Window,
     WindowAppearance,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-actions!(shell, [ToggleSidebar, ToggleInspector, ToggleSync, Refresh, NewClaudeSession, NewTerminal, NewAsk, NewQuickChange, NewPlan, CloseTab, NextTab, PreviousTab, OpenSwitcher, NewWindow]);
+actions!(shell, [OpenSettings, CheckForUpdates, ToggleSidebar, ToggleSync, ToggleTabsOnLeft, ToggleHarness, Refresh, NewAgentSession, NewClaudeSession, NewAgySession, UseClaudeDefault, UseAgyDefault, NewTerminal, NewAsk, NewQuickChange, NewPlan, CloseTab, NextTab, PreviousTab, OpenSwitcher, OpenFolder, NewWindow]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-alt-i", ToggleInspector, None),
-        KeyBinding::new("cmd-t", NewClaudeSession, None),
+        KeyBinding::new(crate::zed::keys("ctrl-secondary-s"), ToggleSidebar, None),
+        // The panels in the order the bar along the bottom shows them.
+        KeyBinding::new(crate::zed::keys("secondary-,"), OpenSettings, None),
+        KeyBinding::new(crate::zed::keys("secondary-1"), ToggleSidebar, None),
+        KeyBinding::new(crate::zed::keys("secondary-2"), ToggleHarness, None),
+        KeyBinding::new(crate::zed::keys("secondary-3"), ToggleTabsOnLeft, None),
+        KeyBinding::new(crate::zed::keys("secondary-4"), ToggleSync, None),
+        KeyBinding::new(crate::zed::keys("secondary-t"), NewAgentSession, None),
         KeyBinding::new("ctrl-`", NewTerminal, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("cmd-shift-n", NewWindow, None),
-        KeyBinding::new("cmd-shift-right", NextTab, None),
-        KeyBinding::new("cmd-shift-left", PreviousTab, None),
-        KeyBinding::new("cmd-shift-]", NextTab, None),
-        KeyBinding::new("cmd-shift-[", PreviousTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-w"), CloseTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-shift-n"), NewWindow, None),
+        KeyBinding::new(crate::zed::keys("secondary-shift-right"), NextTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-shift-left"), PreviousTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-shift-]"), NextTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-shift-["), PreviousTab, None),
         // ⇧⌘[ and ⇧⌘] arrive as ⌘{ and ⌘}, as Zed binds them.
-        KeyBinding::new("cmd-}", NextTab, None),
-        KeyBinding::new("cmd-{", PreviousTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-}"), NextTab, None),
+        KeyBinding::new(crate::zed::keys("secondary-{"), PreviousTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("cmd-alt-o", OpenSwitcher, None),
-        KeyBinding::new("cmd-r", Refresh, None),
+        KeyBinding::new(crate::zed::keys("secondary-alt-o"), OpenSwitcher, None),
+        KeyBinding::new(crate::zed::keys("secondary-o"), OpenFolder, None),
+        KeyBinding::new(crate::zed::keys("secondary-r"), Refresh, None),
     ]
 }
 
@@ -92,12 +98,21 @@ pub enum Nav {
     WaitingOnYou,
     Routines,
     Queue,
+    /// Security › Scans: the harness's scan targets and their runs.
+    Scans,
+    /// Security › SBOM: apps, direct dependencies with provenance, and k8s deployments in `sbom/`.
+    Sbom,
     Settings,
     /// A session's tab, by the pilot's own number for it. Not restored at
     /// launch: its terminal ended with the last run.
     Session(u32),
+    /// A pull request as a page (the drawer's Open in Page), by the
+    /// pilot's own number for it. Not restored at launch.
+    Pull(u32),
     /// A kind of document in the team's harness.
     Harness(crate::harness::HarnessKind),
+    /// Browse and upload files in the connected harness (local or remote).
+    HarnessFiles,
     /// The review panel in each state, from a made-up PR (the pilot's own).
     ReviewPreview,
     /// The scheduler: its week and month.
@@ -139,9 +154,13 @@ impl Nav {
             Nav::WaitingOnYou => "Waiting on You",
             Nav::Routines => "Routines",
             Nav::Queue => "Queue",
+            Nav::Scans => "Scans",
+            Nav::Sbom => "SBOM",
             Nav::Settings => "Settings",
             Nav::Session(_) => "Session",
+            Nav::Pull(_) => "Pull Request",
             Nav::Harness(kind) => kind.title(),
+            Nav::HarnessFiles => "Files",
             Nav::ReviewPreview => "Review Preview",
             Nav::SchedulePreview => "Schedule",
             Nav::WorkflowsPreview => "Workflows",
@@ -178,6 +197,7 @@ fn sections() -> Vec<Section> {
             rows: vec![
                 Item(PullRequests),
                 Item(Issues),
+                Item(Planning),
                 // Item(Epics),
                 // Item(Repositories),
                 // Group(Projects, vec![]),
@@ -191,7 +211,7 @@ fn sections() -> Vec<Section> {
                 Item(Scorecards),
                 // Item(PrFlow),
                 // Item(IssueFlow),
-                // Item(Releases),
+                Item(Releases),
                 // Item(Investments),
                 // Item(RdTime),
                 Item(Ci),
@@ -218,19 +238,50 @@ fn sections() -> Vec<Section> {
         //     rows: vec![Item(AgentMetrics), Item(WaitingOnYou), Item(Routines), Item(Queue)],
         // },
         // Claude Code's agents: the workflows sessions run through.
-        Section { id: "agents", title: Some("Agents"), rows: vec![Item(SchedulePreview), Item(WorkflowsPreview)] },
+        Section { id: "agents", title: Some("Agents"), rows: vec![Item(AgentMetrics), Item(SchedulePreview), Item(WorkflowsPreview)] },
+        Section { id: "security", title: Some("Security"), rows: vec![Item(Scans), Item(Sbom)] },
     ]
 }
 
 /// The orgs being synced now, by any window.
 static SYNCING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// The Wayland app ID / X11 WM_CLASS. Desktop environments match it to
+/// `gannin-gpui-pilot.desktop` for the window's icon (`task install-desktop`).
+pub const APP_ID: &str = "gannin-gpui-pilot";
+
 /// The window every Gannin window opens with: its own title bar, with the
 /// traffic lights over it.
 pub fn window_options(cx: &App) -> gpui::WindowOptions {
+    window_options_for(None, cx)
+}
+
+/// A window's options, where it was when `saved`'s screen is still
+/// attached and the place is on it; else centred on the main screen.
+/// The place is relative to its screen, as GPUI gives and takes it.
+pub fn window_options_for(saved: Option<crate::state::SavedBounds>, cx: &App) -> gpui::WindowOptions {
+    let mut display_id = None;
+    let placed = saved.and_then(|b| {
+        let bounds = gpui::Bounds::new(gpui::point(px(b.x), px(b.y)), gpui::size(px(b.width.max(480.)), px(b.height.max(320.))));
+        // Its screen: the one saved, else (saved before screens were) the main one.
+        let display = match &b.display {
+            Some(uuid) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == *uuid))?,
+            None => cx.primary_display()?,
+        };
+        // Its top-left corner (with room to grab the title bar) on that screen.
+        let size = display.bounds().size;
+        let (gx, gy) = (b.x + 40., b.y + 10.);
+        if gx < 0. || gy < 0. || gx > f32::from(size.width) || gy > f32::from(size.height) {
+            return None;
+        }
+        display_id = Some(display.id());
+        Some(if b.maximized { gpui::WindowBounds::Maximized(bounds) } else { gpui::WindowBounds::Windowed(bounds) })
+    });
     gpui::WindowOptions {
-        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(None, gpui::size(px(1440.), px(940.)), cx))),
+        window_bounds: Some(placed.unwrap_or_else(|| gpui::WindowBounds::Windowed(gpui::Bounds::centered(None, gpui::size(px(1440.), px(940.)), cx)))),
+        display_id,
         titlebar: Some(gpui::TitlebarOptions { title: Some("Gannin".into()), appears_transparent: true, traffic_light_position: Some(gpui::point(px(14.), px(12.))) }),
+        app_id: Some(crate::shell::APP_ID.into()),
         ..Default::default()
     }
 }
@@ -252,25 +303,41 @@ impl TabStatus {
     }
 }
 
+/// What Resume All tells each session Pause All stopped.
+const RESUME: &str = "Carry on from where you were interrupted.";
+
+/// Message: one message to several Claude Code sessions at once. While
+/// it's open, each session's tab has a checkbox; those ticked get it.
+struct Broadcast {
+    field: Entity<editor::Editor>,
+    picked: std::collections::HashSet<u32>,
+    /// The team's shortcuts, each sent to the sessions ticked.
+    shortcuts: Entity<crate::shortcuts::ShortcutBar>,
+    _shortcut_sent: gpui::Subscription,
+}
+
 /// What a tab is, for its icon and the tab bar's filter; in the order
 /// grouped tabs go.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TabKind {
     Pages,
     Work,
-    Reviews,
+    /// Pull requests open as pages, and their reviews: one tab per PR,
+    /// as a review takes over its PR's page.
+    #[serde(alias = "Reviews")]
+    Prs,
     Plans,
     Asks,
 }
 
 impl TabKind {
-    const ALL: [TabKind; 5] = [TabKind::Pages, TabKind::Work, TabKind::Reviews, TabKind::Plans, TabKind::Asks];
+    const ALL: [TabKind; 5] = [TabKind::Pages, TabKind::Prs, TabKind::Work, TabKind::Plans, TabKind::Asks];
 
     fn title(self) -> &'static str {
         match self {
             TabKind::Pages => "Pages",
             TabKind::Work => "Work",
-            TabKind::Reviews => "Reviews",
+            TabKind::Prs => "PRs",
             TabKind::Plans => "Plans",
             TabKind::Asks => "Asks",
         }
@@ -279,8 +346,8 @@ impl TabKind {
     fn icon(self) -> &'static str {
         match self {
             TabKind::Pages => "icons/file.svg",
-            TabKind::Work => "icons/pull_request.svg",
-            TabKind::Reviews => "icons/eye.svg",
+            TabKind::Work => "icons/git_branch.svg",
+            TabKind::Prs => "icons/pull_request.svg",
             TabKind::Plans => "icons/list_todo.svg",
             TabKind::Asks => "icons/chat.svg",
         }
@@ -311,9 +378,14 @@ struct Drawer {
     /// Unique per drawer opened, so each one slides in once.
     seq: usize,
     item: DrawerItem,
+    /// Whether the non-default agent dropdown on Work on This is open.
+    work_menu_open: bool,
     /// Its description and comments: nil while they load, then what's
     /// cached, then what GitHub sent.
     text: Option<Option<Arc<IssueText>>>,
+    /// A PR's Related (what it closes, what mentions it, its plans and
+    /// requirements), fetched for the drawer's sidebar.
+    related: Option<Entity<crate::pull_page::PullPage>>,
 }
 
 enum DrawerItem {
@@ -378,9 +450,17 @@ enum Page {
     Scorecard(Entity<crate::scorecard::ScorecardPage>),
     Activity(Entity<crate::activity::ActivityPage>),
     Harness(Entity<crate::harness::HarnessPage>),
+    HarnessFiles(Entity<crate::harness_files::HarnessFilesPage>),
     ReviewPreview(Entity<crate::review_preview::ReviewPreview>),
     SchedulePreview(Entity<crate::schedule_page::SchedulePage>),
     WorkflowsPreview(Entity<crate::workflows_page::WorkflowsPage>),
+    Planning(Entity<crate::planning_page::PlanningPage>),
+    AgentMetrics(Entity<crate::agent_metrics::AgentMetricsPage>),
+    Releases(Entity<crate::releases::ReleasesPage>),
+    Settings(Entity<crate::settings_page::SettingsPage>),
+    Scans(Entity<crate::security_page::ScansPage>),
+    Sbom(Entity<crate::sbom_page::SbomPage>),
+    Pull(Entity<crate::pull_page::PullPage>),
     None,
 }
 
@@ -400,7 +480,8 @@ struct DraggedTab(usize, String);
 /// What a title bar switcher picks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
-    Org,
+    /// Open Recent: the folders opened, and opening another.
+    Folder,
     Project,
 }
 
@@ -409,11 +490,25 @@ struct Switcher {
     pick: Pick,
     query: String,
     highlighted: usize,
+    /// Typing a path on this server to open, in place of the list.
+    server: Option<crate::servers::Server>,
+}
+
+/// A stack reviewed in order: the PRs, which is under review (claude's
+/// session id), and the results so far, which brief the ones after.
+pub struct StackRun {
+    prs: Vec<crate::review_stack::StackPr>,
+    provider: crate::agent::Provider,
+    at: usize,
+    current: Option<String>,
+    done: Vec<(crate::review_stack::StackPr, crate::review::ReviewResult)>,
 }
 
 pub struct Workspace {
     focus: FocusHandle,
     switcher_focus: FocusHandle,
+    agent_picker: Option<usize>,
+    agent_picker_focus: FocusHandle,
     /// A tab being renamed (by its id), in Zed's single-line editor.
     renaming: Option<(u64, Entity<editor::Editor>)>,
     _rename_subscription: Option<Subscription>,
@@ -422,6 +517,15 @@ pub struct Workspace {
     /// The org's projects, each a harness, and the one picked by its id.
     projects: Vec<Project>,
     project: Option<String>,
+    /// The folder the window has open, as a Zed window has a project: its
+    /// org's harnesses there are the window's projects, and its sessions
+    /// run where it is (this Mac or a server).
+    folder: Option<crate::folders::Opened>,
+    /// The folder saved, kept while it can't be read (a server that's
+    /// off), so it isn't forgotten.
+    saved_folder: Option<crate::folders::Location>,
+    /// A folder being read, by its place, for the title bar.
+    opening: Option<String>,
     /// How the org's issues move through its board, for drawer timing.
     workflow: Workflow,
     collapsed_sections: HashSet<&'static str>,
@@ -433,12 +537,19 @@ pub struct Workspace {
     active: usize,
     inspector: Option<Inspected>,
     sidebar_open: bool,
+    /// Tabs in a column on the left, in place of the bar across the top.
+    tabs_on_left: bool,
     inspector_open: bool,
     sidebar_width: f32,
     harness_width: f32,
     inspector_width: f32,
     resizing: Option<Edge>,
     switcher: Option<Switcher>,
+    /// The Remotes popover, open under the title bar.
+    remotes: Option<Entity<crate::remotes::Remotes>>,
+    /// Servers whose check is running, by key.
+    checking_servers: std::collections::HashSet<String>,
+    _remotes_subscription: Option<Subscription>,
     /// Bottom first; the last is on top.
     drawers: Vec<Drawer>,
     drawer_seq: usize,
@@ -446,6 +557,8 @@ pub struct Workspace {
     issues: Entity<IssuesPage>,
     sessions: Vec<Entity<SessionPage>>,
     next_session: u32,
+    /// Marra, docked down the right of this window (⌘J), when it's docked.
+    pub marra_dock: Option<Entity<crate::marra_view::MarraView>>,
     /// Reviews asked of you and your PRs, from the org's PR cache.
     work: Work,
     /// Who's signed in to the pilot with GitHub.
@@ -481,17 +594,35 @@ pub struct Workspace {
     session_prs: std::cell::RefCell<std::collections::HashMap<String, (std::time::Instant, Vec<i64>)>>,
     group_tabs: bool,
     tab_filter_open: bool,
+    /// Sessions Pause All stopped, for Resume All to start again.
+    paused_sessions: std::collections::HashSet<u32>,
+    /// Message's composer and the sessions picked, while it's open.
+    broadcast: Option<Broadcast>,
     /// Kinds whose group of tabs is folded away.
     collapsed_kinds: std::collections::HashSet<TabKind>,
     /// Which window this is, for where its state is saved (0 is the first).
     slot: usize,
+    /// Closed by the person: its state is gone and must never be written
+    /// again, though its pages may still update (a fetch finishing) and
+    /// call `persist` after the window's gone, which would bring it back
+    /// at the next launch.
+    closed: bool,
     /// Sessions being reopened at launch, which open without switching,
     /// but for the one that was showing (by its launch).
     reopening: usize,
     show_on_reopen: Option<String>,
-    /// The schedule's clock (the first window only), how often it's
-    /// ticked, and this window, for the clock to act in.
-    _scheduler: Option<gpui::Task<()>>,
+    /// Session tabs' names, by saved key, waiting for their session to
+    /// open; and the window's place as last drawn, to save.
+    session_names: HashMap<String, String>,
+    window_place: Option<crate::state::SavedBounds>,
+    /// When each session's tab was last on screen (the active tab of the
+    /// active window): a session that's finished since then wants you.
+    seen: HashMap<u32, chrono::DateTime<chrono::Local>>,
+    /// Folded sections (<details>) opened in a drawer's text, by key.
+    open_details: HashSet<String>,
+    /// The schedule's clock, once per running app: ticks every half minute
+    /// across whichever workspace windows remain open, and how often it's
+    /// ticked.
     schedule_ticks: u64,
     window_handle: Option<gpui::AnyWindowHandle>,
     /// Workflows for launches being started, by launch id.
@@ -504,11 +635,70 @@ pub struct Workspace {
     schedule_sheet: Option<(Entity<crate::schedule_sheet::ScheduleSheet>, Subscription)>,
     /// Explain's sheet, while it's open.
     explain: Option<(Entity<crate::explain::ExplainSheet>, Subscription)>,
+    /// Review Stack's confirm sheet, while it's open.
+    review_stack_sheet: Option<(Entity<crate::review_stack::ReviewStackSheet>, Subscription)>,
+    /// A stack being reviewed in order, and the watch on its current review.
+    stack_run: Option<StackRun>,
+    _stack_poll: Option<gpui::Task<()>>,
     sync: SyncStatus,
     _sync_loop: Option<gpui::Task<()>>,
     /// What was last written, so unchanged state isn't written again.
     last_saved: Option<SavedState>,
+    /// Adds a todo about the drawer's issue or PR (`note_editor::linked_section`).
+    linked_todo: Entity<editor::Editor>,
+    /// Pinned tabs, by `tab_key`: no close button, and Close Tab passes them by.
+    pinned: HashSet<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// An issue or PR to open from a link (`Workspace::open_item`).
+#[derive(Clone)]
+pub struct ItemLink {
+    /// GitHub's node ID, when the link has it.
+    pub id: Option<String>,
+    pub repo: String,
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    /// Whether it's a PR; None when the link doesn't say.
+    pub pull: Option<bool>,
+    pub open: Option<bool>,
+}
+
+impl ItemLink {
+    /// From a GitHub URL (`github.com/owner/name/issues/12`, or `pull/12`), which
+    /// says the repo, number and kind; None for any other URL.
+    pub fn from_url(url: &str, id: Option<String>, title: &str) -> Option<Self> {
+        let path = url.split_once("github.com/")?.1;
+        let mut parts = path.split(['/', '#', '?']);
+        let (owner, name, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+        let pull = match kind {
+            "pull" => true,
+            "issues" => false,
+            _ => return None,
+        };
+        Some(Self { id: id.filter(|i| !i.is_empty()), repo: format!("{owner}/{name}"), number, title: title.into(), url: url.into(), pull: Some(pull), open: None })
+    }
+
+    /// An issue linked from a PR page.
+    pub fn linked(e: &crate::pull_page::OpenLinked) -> Self {
+        Self { id: Some(e.id.clone()).filter(|i| !i.is_empty()), repo: e.repo.clone(), number: e.number, title: e.title.clone(), url: e.url.clone(), pull: Some(false), open: Some(e.open) }
+    }
+
+    /// A PR, maybe only a stub: the cache's copy is used when it has one.
+    pub fn pull(pr: &PrItem) -> Self {
+        Self { id: Some(pr.id.clone()).filter(|i| !i.is_empty()), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone(), pull: Some(true), open: None }
+    }
+}
+
+/// An issue or PR's node ID, whether it's a PR, and its title, by its repo
+/// and number.
+fn lookup_item(token: &str, repo: &str, number: i64) -> Option<(String, bool, String)> {
+    let (owner, name) = repo.split_once('/')?;
+    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) { __typename ... on Issue { id title } ... on PullRequest { id title } } } }";
+    let data = crate::github::graphql(token, query, serde_json::json!({ "owner": owner, "name": name, "number": number })).ok()?;
+    let node = &data["repository"]["issueOrPullRequest"];
+    Some((node["id"].as_str()?.to_string(), node["__typename"] == "PullRequest", node["title"].as_str().unwrap_or_default().to_string()))
 }
 
 impl Workspace {
@@ -516,11 +706,17 @@ impl Workspace {
         SavedState {
             org: self.org.clone(),
             project: self.project.clone(),
+            folder: self.folder.as_ref().map(|f| f.location.clone()).or_else(|| self.saved_folder.clone()),
             tabs: Vec::new(),
+            pinned_tabs: {
+                let mut pinned: Vec<String> = self.pinned.iter().cloned().collect();
+                pinned.sort();
+                pinned
+            },
             views: self
                 .tabs
                 .iter()
-                .filter(|tab| !matches!(tab.nav, Nav::Session(_)))
+                .filter(|tab| !matches!(tab.nav, Nav::Session(_) | Nav::Pull(_)))
                 .map(|tab| SavedTab {
                     nav: tab.nav,
                     name: tab.name.clone(),
@@ -542,17 +738,31 @@ impl Workspace {
                 .tabs
                 .iter()
                 .filter_map(|tab| match tab.nav {
-                    Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.id.clone())),
+                    Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).saved_key()),
+                    _ => None,
+                })
+                .collect(),
+            plain_sessions: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab.nav {
+                    Nav::Session(id) => self.session(id, cx).and_then(|p| {
+                        let page = p.read(cx);
+                        let id = page.claude_id.clone().filter(|_| page.launch.is_none())?;
+                        let provider = page.kind.provider().unwrap_or_default();
+                        Some(crate::state::PlainSession { id, location: page.location(), provider })
+                    }),
                     _ => None,
                 })
                 .collect(),
             active_session: match self.current() {
-                Some(Nav::Session(id)) => self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.id.clone())),
+                Some(Nav::Session(id)) => self.session(id, cx).and_then(|p| p.read(cx).saved_key()),
                 _ => None,
             },
             // Sessions open after the views, so the index counts the views.
-            active: self.tabs.iter().take(self.active).filter(|tab| !matches!(tab.nav, Nav::Session(_))).count(),
+            active: self.tabs.iter().take(self.active).filter(|tab| !matches!(tab.nav, Nav::Session(_) | Nav::Pull(_))).count(),
             sidebar_open: self.sidebar_open,
+            tabs_on_left: self.tabs_on_left,
             harness_open: self.harness_open,
             tab_filter: self.tab_filter,
             tab_status: self.tab_status,
@@ -578,6 +788,15 @@ impl Workspace {
                 groups
             },
             tab_names: Vec::new(),
+            session_names: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match (tab.nav, &tab.name) {
+                    (Nav::Session(id), Some(name)) => Some((self.session(id, cx)?.read(cx).saved_key()?, name.clone())),
+                    _ => None,
+                })
+                .collect(),
+            window: self.window_place.clone(),
             sync: self.sync.prefs.clone(),
             ci: self.template_ci(cx),
             issues: self.template_issues(cx),
@@ -593,7 +812,7 @@ impl Workspace {
             Page::Prs(page) => page.read(cx).is_resizing(),
             _ => false,
         });
-        if self.resizing.is_some() || resizing_column {
+        if self.closed || self.resizing.is_some() || resizing_column || crate::state::beside() {
             return;
         }
         let state = self.snapshot(cx);
@@ -608,45 +827,22 @@ impl Workspace {
         // with it; a closed window (but the first) doesn't open again.
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let Some(this) = this.upgrade() else { return true };
-            let running = this.read(cx).running(cx);
-            if running.is_empty() {
-                remove_slot(slot);
-                return true;
+            let Some(entity) = this.upgrade() else { return true };
+            let running = entity.read(cx).running(cx);
+            let close = Self::confirm_close(running, slot, this.clone(), window, cx);
+            if close {
+                entity.update(cx, |workspace, _| workspace.closed = true);
             }
-            let message = match running.len() {
-                1 => "Close this window and end the session that's running in it?".to_string(),
-                n => format!("Close this window and end the {n} sessions running in it?"),
-            };
-            let detail = Self::ending_detail(&running, cx);
-            let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(&detail), &["Close Window", "Cancel"], cx);
-            window
-                .spawn(cx, async move |cx| {
-                    if answer.await == Ok(0) {
-                        remove_slot(slot);
-                        cx.update(|window, _| window.remove_window()).ok();
-                    }
-                })
-                .detach();
-            false
+            close
         });
         let views = Self::saved_views(&saved);
         let sessions = saved.sessions.clone();
+        let plain_sessions = saved.plain_sessions.clone();
         let active_session = saved.active_session.clone();
         let active = saved.active;
         let mut workspace = Self::build(saved, window, cx);
         workspace.slot = slot;
         workspace.window_handle = Some(window.window_handle());
-        if slot == 0 {
-            // Scouts ended with the app: theirs start again.
-            let mut sched = crate::schedule::Schedule::load();
-            let before = sched.readiness.len();
-            sched.readiness.retain(|_, r| r.state != "scouting");
-            if sched.readiness.len() != before {
-                sched.save();
-            }
-            workspace.start_scheduler(cx);
-        }
         for view in &views {
             let tab = workspace.make_tab(view.nav, Some(view), window, cx);
             workspace.tabs.push(tab);
@@ -657,11 +853,17 @@ impl Workspace {
         // the one that was showing shows again.
         workspace.show_on_reopen = active_session;
         let launches = crate::launch::saved();
+        // A test copy leaves the sessions to the copy in use.
+        let sessions = if crate::state::beside() { Vec::new() } else { sessions };
         for id in &sessions {
-            if let Some(launch) = launches.iter().find(|l| &l.id == id).cloned() {
-                let folder = launch.harness_path.clone();
+            if let Some(plain) = id.strip_prefix("plain:").and_then(|id| plain_sessions.iter().find(|p| p.id == id)).cloned() {
                 workspace.reopening += 1;
-                workspace.open_session(Kind::Claude, folder, Some(launch), window, cx);
+                workspace.open_session_on(Kind::from_provider(plain.provider), plain.location.path, None, plain.location.server, Some(plain.id), window, cx);
+            } else if let Some(launch) = launches.iter().find(|l| &l.id == id).cloned() {
+                let folder = launch.harness_path.clone();
+                let kind = Kind::from_provider(launch.provider);
+                workspace.reopening += 1;
+                workspace.open_session(kind, folder, Some(launch), window, cx);
             }
         }
         if workspace.harness_open {
@@ -670,6 +872,16 @@ impl Workspace {
         crate::github::set_reserve(workspace.sync.prefs.reserve);
         workspace.start_sync_loop(cx);
         workspace.load_settings(cx);
+        // The folder it had open; a window from before folders opens its
+        // project's harness, where it's checked out here.
+        let folder = workspace.saved_folder.clone().or_else(|| {
+            let (org, project) = (workspace.org.clone()?, workspace.project.clone()?);
+            let path = crate::launch::harness_path(&org, &project);
+            path.is_dir().then(|| crate::folders::Location::here(path))
+        });
+        if let Some(folder) = folder {
+            workspace.open_folder(folder, false, window, cx);
+        }
         workspace
     }
 
@@ -682,7 +894,7 @@ impl Workspace {
         saved
             .tabs
             .iter()
-            .filter(|nav| !matches!(nav, Nav::Session(_)))
+            .filter(|nav| !matches!(nav, Nav::Session(_) | Nav::Pull(_)))
             .map(|&nav| SavedTab {
                 nav,
                 name: saved.tab_names.iter().find(|(n, _)| *n == nav).map(|(_, name)| name.clone()),
@@ -706,7 +918,7 @@ impl Workspace {
                 if this.org.as_deref() != Some(org.as_str()) {
                     return;
                 }
-                this.projects = settings.projects;
+                this.projects = this.folder_projects(settings.projects);
                 this.workflow = settings.workflow;
                 if !this.project.as_ref().is_some_and(|id| this.projects.iter().any(|p| &p.id == id)) {
                     this.project = this.projects.first().map(|p| p.id.clone());
@@ -725,11 +937,19 @@ impl Workspace {
     }
 
     fn apply_focus(&mut self, cx: &mut Context<Self>) {
-        // The Workflows pages follow the window's project.
+        // The Workflows, Schedule and Harness Files pages follow the window's org and harness.
         let (org, project) = (self.org.clone(), self.project.clone());
+        let harness = self.active_harness();
+        let harnesses = self.known_harnesses();
+        let files_target = self.active_harness_target();
         for page in self.pages() {
-            if let Page::WorkflowsPreview(page) = page {
-                page.update(cx, |page, cx| page.set_project(org.clone(), project.clone(), cx));
+            match page {
+                Page::WorkflowsPreview(page) => page.update(cx, |page, cx| page.set_project(org.clone(), project.clone(), cx)),
+                Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), harnesses.clone(), cx)),
+                Page::HarnessFiles(page) => page.update(cx, |page, cx| page.set_target(files_target.clone(), cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
+                _ => {}
             }
         }
         let focus = self.focus_repos();
@@ -738,6 +958,7 @@ impl Workspace {
                 Page::Issues(page) => page.update(cx, |page, cx| page.set_focus(focus.clone(), cx)),
                 Page::Prs(page) => page.update(cx, |page, cx| page.set_focus(focus.clone(), cx)),
                 Page::Ci(page) => page.update(cx, |page, cx| page.set_focus(focus.clone(), cx)),
+                Page::Releases(page) => page.update(cx, |page, cx| page.set_focus(focus.clone(), cx)),
                 _ => {}
             }
         }
@@ -745,6 +966,10 @@ impl Workspace {
     }
 
     fn choose_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Only one of the window's harness's projects.
+        if !self.projects.iter().any(|p| p.id == id) {
+            return;
+        }
         self.project = Some(id);
         self.switcher = None;
         self.drawers.clear();
@@ -754,6 +979,7 @@ impl Workspace {
     }
 
     fn build(saved: SavedState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (session_names, window_place): (HashMap<String, String>, _) = (saved.session_names.iter().cloned().collect(), saved.window.clone());
         let sync_prefs = saved.sync.clone();
         let orgs = data::orgs();
         // The saved org, while it still has a cache.
@@ -762,16 +988,22 @@ impl Workspace {
         let issues = cx.new(|cx| IssuesPage::new(org.clone(), &IssuesSaved::default(), window, cx));
         let tab_search = cx.new(|cx| {
             let mut editor = editor::Editor::single_line(window, cx);
-            editor.set_placeholder_text("Find PR #", window, cx);
+            editor.set_placeholder_text("Filter", window, cx);
             editor
         });
+        let pinned: HashSet<String> = saved.pinned_tabs.iter().cloned().collect();
+        let linked_todo = crate::note_editor::todo_field(window, cx);
+        let notes = crate::notes::NotesStore::get(cx);
         let subscriptions = vec![
+            // Notes and todos show in drawers and on session tabs.
+            cx.observe(&notes, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| {
                 crate::zed::follow_appearance(window, cx);
                 cx.notify();
             }),
-            cx.subscribe(&tab_search, |_, _, event: &editor::EditorEvent, cx| {
+            cx.subscribe(&tab_search, |this, _, event: &editor::EditorEvent, cx| {
                 if matches!(event, editor::EditorEvent::BufferEdited) {
+                    this.feed_filter(cx);
                     cx.notify();
                 }
             }),
@@ -782,12 +1014,17 @@ impl Workspace {
         Self {
             focus,
             switcher_focus: cx.focus_handle(),
+            agent_picker: None,
+            agent_picker_focus: cx.focus_handle(),
             renaming: None,
             _rename_subscription: None,
             orgs,
             org,
             projects: Vec::new(),
             project: saved.project.clone(),
+            folder: None,
+            saved_folder: saved.folder.clone(),
+            opening: None,
             workflow: Workflow::default(),
             collapsed_sections: sections().iter().map(|s| s.id).filter(|id| saved.collapsed_sections.iter().any(|c| c == id)).collect(),
             expanded_groups: saved.expanded_groups.iter().copied().collect(),
@@ -797,6 +1034,7 @@ impl Workspace {
             templates: (saved.issues.clone(), saved.prs.clone(), saved.ci.clone()),
             inspector: None,
             sidebar_open: saved.sidebar_open,
+            tabs_on_left: saved.tabs_on_left,
             collapsed_kinds: saved.collapsed_kinds.iter().copied().collect(),
             tab_filter: saved.tab_filter,
             tab_status: saved.tab_status,
@@ -811,6 +1049,9 @@ impl Workspace {
             last_saved: Some(saved),
             resizing: None,
             switcher: None,
+            remotes: None,
+            checking_servers: Default::default(),
+            _remotes_subscription: None,
             drawers: Vec::new(),
             drawer_seq: 0,
             issues,
@@ -827,28 +1068,40 @@ impl Workspace {
             new_issue: None,
             pr_picker: None,
             explain: None,
+            review_stack_sheet: None,
+            stack_run: None,
+            _stack_poll: None,
             schedule_sheet: None,
             scouting: Default::default(),
             prepared: None,
             launch_workflows: Default::default(),
-            _scheduler: None,
             schedule_ticks: 0,
             window_handle: None,
+            marra_dock: None,
             reopening: 0,
+            session_names,
+            window_place,
+            seen: HashMap::new(),
+            open_details: HashSet::new(),
             slot: 0,
+            closed: false,
             show_on_reopen: None,
             tab_filter_open: false,
+            paused_sessions: Default::default(),
+            broadcast: None,
             sync: SyncStatus { prefs: sync_prefs, ..SyncStatus::default() },
             _sync_loop: None,
+            linked_todo,
+            pinned,
             _subscriptions: subscriptions,
         }
     }
 
     /// Shows `nav`: switches to a tab of it that hasn't been named, else
-    /// puts it in the current tab, else (Command held, or the current tab is
-    /// named, a session's, or holds a New Issue draft) opens a new tab beside
-    /// it. A named tab is a view someone made, and a draft is work started,
-    /// so neither is switched to or replaced from here.
+    /// (or with Command held) opens a new tab beside the current one. Never
+    /// replaces a tab: the page in it (a PR, a filtered list) may be one
+    /// someone means to come back to. A named tab is a view someone made,
+    /// and a draft is work started, so neither is switched to from here.
     fn navigate(&mut self, nav: Nav, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Drawers belong to the page under them.
         self.drawers.clear();
@@ -861,17 +1114,37 @@ impl Workspace {
             }
         }
         let tab = self.make_tab(nav, None, window, cx);
-        if !new_tab && self.tabs.get(self.active).is_some_and(reusable) {
-            self.tabs[self.active] = tab;
-        } else if self.tabs.is_empty() {
+        if self.tabs.is_empty() {
             self.tabs.push(tab);
             self.active = 0;
         } else {
             self.tabs.insert(self.active + 1, tab);
             self.active += 1;
         }
+        self.feed_filter(cx);
         self.focus_current(window, cx);
         cx.notify();
+    }
+
+    /// The Filter box's text into every page with a search of its own
+    /// (Issues, Pull Requests, the harness's kinds), narrowing each with
+    /// its own search; the tabs it filters are in `tab_matches_search`.
+    fn feed_filter(&mut self, cx: &mut Context<Self>) {
+        let text = self.tab_search.read(cx).text(cx).trim().to_string();
+        for tab in &self.tabs {
+            match &tab.page {
+                Page::Issues(page) => page.update(cx, |p, cx| p.set_outer(&text, cx)),
+                Page::Prs(page) => page.update(cx, |p, cx| p.set_outer(&text, cx)),
+                Page::Harness(page) => page.update(cx, |p, cx| p.set_outer(&text, cx)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a tab's page takes the Filter box's text, so it stays while
+    /// filtering.
+    fn takes_filter(tab: &Tab) -> bool {
+        matches!(tab.page, Page::Issues(_) | Page::Prs(_) | Page::Harness(_))
     }
 
     /// A tab for `nav`, with a page of its own made from `saved` (a saved
@@ -881,13 +1154,20 @@ impl Workspace {
         let page = match nav {
             Nav::Issues => {
                 let state = saved.and_then(|s| s.issues.clone()).unwrap_or_else(|| self.template_issues(cx).fresh());
-                Page::Issues(cx.new(|cx| IssuesPage::new(org, &state, window, cx)))
+                let page = cx.new(|cx| IssuesPage::new(org, &state, window, cx));
+                let related = self.related_sessions(cx);
+                page.update(cx, |page, cx| page.set_related(related, cx));
+                Page::Issues(page)
             }
             Nav::PullRequests => {
                 let state = saved.and_then(|s| s.prs.clone()).unwrap_or_else(|| self.template_prs(cx).fresh());
                 let page = cx.new(|cx| PrsPage::new(org, &state, window, cx));
                 let me = self.viewer.as_ref().map(|v| v.login.clone());
                 page.update(cx, |page, cx| page.set_me(me, cx));
+                let reviewing = self.reviewing(cx);
+                page.update(cx, |page, cx| page.set_reviewing(reviewing, cx));
+                let related = self.related_sessions(cx);
+                page.update(cx, |page, cx| page.set_related(related, cx));
                 Page::Prs(page)
             }
             Nav::Ci => {
@@ -897,9 +1177,24 @@ impl Workspace {
             Nav::Scorecards => Page::Scorecard(cx.new(|cx| crate::scorecard::ScorecardPage::new(org, cx))),
             Nav::Activity => Page::Activity(cx.new(|cx| crate::activity::ActivityPage::new(org, cx))),
             Nav::ReviewPreview => Page::ReviewPreview(cx.new(|cx| crate::review_preview::ReviewPreview::new(window, cx))),
-            Nav::SchedulePreview => Page::SchedulePreview(cx.new(|cx| crate::schedule_page::SchedulePage::new(org.clone(), window, cx))),
+            Nav::SchedulePreview => Page::SchedulePreview(cx.new(|cx| crate::schedule_page::SchedulePage::new(org.clone(), self.active_harness(), self.known_harnesses(), window, cx))),
             Nav::WorkflowsPreview => Page::WorkflowsPreview(cx.new(|cx| crate::workflows_page::WorkflowsPage::new(org.clone(), self.project.clone(), window, cx))),
+            Nav::Planning => {
+                let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+                Page::Planning(cx.new(|cx| crate::planning_page::PlanningPage::new(org.clone(), server, cx)))
+            }
             Nav::Harness(kind) => Page::Harness(cx.new(|cx| crate::harness::HarnessPage::new(org, kind, window, cx))),
+            Nav::HarnessFiles => Page::HarnessFiles(cx.new(|cx| crate::harness_files::HarnessFilesPage::new(self.active_harness_target(), window, cx))),
+            Nav::AgentMetrics => Page::AgentMetrics(cx.new(|cx| crate::agent_metrics::AgentMetricsPage::new(org.clone(), cx))),
+            Nav::Releases => Page::Releases(cx.new(|cx| crate::releases::ReleasesPage::new(org.clone(), window, cx))),
+            Nav::Settings => Page::Settings(cx.new(|cx| crate::settings_page::SettingsPage::new(org.clone(), window, cx))),
+            Nav::Scans => {
+                let page = cx.new(|cx| crate::security_page::ScansPage::new(org.clone(), self.active_harness(), window, cx));
+                let me = self.viewer.as_ref().map(|v| v.login.clone());
+                page.update(cx, |page, _| page.set_me(me));
+                Page::Scans(page)
+            }
+            Nav::Sbom => Page::Sbom(cx.new(|cx| crate::sbom_page::SbomPage::new(org.clone(), self.active_harness(), window, cx))),
             _ => Page::None,
         };
         let subscriptions = Self::watch(&page, window, cx);
@@ -909,6 +1204,7 @@ impl Workspace {
             Page::Issues(p) => p.update(cx, |p, cx| p.set_focus(focus, cx)),
             Page::Prs(p) => p.update(cx, |p, cx| p.set_focus(focus, cx)),
             Page::Ci(p) => p.update(cx, |p, cx| p.set_focus(focus, cx)),
+            Page::Releases(p) => p.update(cx, |p, cx| p.set_focus(focus, cx)),
             _ => {}
         }
         self.next_tab += 1;
@@ -919,12 +1215,13 @@ impl Workspace {
     fn watch(page: &Page, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
         match page {
             Page::Issues(page) => vec![
+                cx.subscribe_in(page, window, |this, _, event: &crate::issues::ShowSession, window, cx| this.show_session_tab(event.0, window, cx)),
                 // A row picked in a list replaces the stack.
                 cx.subscribe(page, |this, _, event: &OpenIssue, cx| {
                     this.drawers.clear();
                     this.push_drawer(event.0.clone(), cx);
                 }),
-                cx.subscribe_in(page, window, |this, _, event: &crate::issues::WorkOnIssues, window, cx| this.work_on_many(event.0.clone(), window, cx)),
+                cx.subscribe_in(page, window, |this, _, event: &crate::issues::WorkOnIssues, window, cx| this.work_on_many(event.0.clone(), event.1, window, cx)),
                 cx.subscribe_in(page, window, |this, _, _: &crate::issues::NewIssue, window, cx| this.open_new_issue(None, window, cx)),
                 cx.subscribe_in(page, window, |this, _, event: &crate::issues::ScheduleIssues, window, cx| this.schedule_issues(event.0.clone(), window, cx)),
                 // Also redraws the tab, which shows the page's count.
@@ -934,11 +1231,32 @@ impl Workspace {
                 }),
             ],
             Page::Prs(page) => vec![
+                cx.subscribe_in(page, window, |this, _, event: &crate::issues::ShowSession, window, cx| this.show_session_tab(event.0, window, cx)),
                 cx.subscribe(page, |this, _, event: &OpenPr, cx| {
                     this.drawers.clear();
                     this.push_pr_drawer(event.0.clone(), cx);
                 }),
-                cx.subscribe_in(page, window, |this, _, event: &ReviewPrs, window, cx| this.review_many(event.0.clone(), window, cx)),
+                cx.subscribe_in(page, window, |this, _, event: &ReviewPrs, window, cx| this.review_many(event.0.clone(), event.1, window, cx)),
+                // Each in its page (its review's tab when it has one), in the
+                // order picked; the last one shows.
+                cx.subscribe_in(page, window, |this, _, event: &OpenPrs, window, cx| {
+                    for pr in event.0.clone() {
+                        this.open_pull_page(pr, window, cx);
+                    }
+                }),
+                // Each PR's work session, once each (two PRs from one session
+                // open it once), open tabs shown, the rest reopened.
+                cx.subscribe_in(page, window, |this, _, event: &ResumePrs, window, cx| {
+                    let mut seen = HashSet::new();
+                    for pr in &event.0 {
+                        if let Some(launch) = this.work_session_for_pr(pr, cx).filter(|l| seen.insert(l.id.clone())) {
+                            this.resume_launch(launch, window, cx);
+                        }
+                    }
+                }),
+                cx.subscribe_in(page, window, |this, _, event: &ShowReview, window, cx| {
+                    this.show_session(&event.0.id, crate::launch::Flow::Review, window, cx);
+                }),
                 cx.observe(page, |this, _, cx| {
                     this.persist(cx);
                     cx.notify();
@@ -952,23 +1270,78 @@ impl Workspace {
                 }),
                 cx.observe(page, |this, _, cx| this.persist(cx)),
             ],
-            // An issue opens in a drawer when the store has it, else on
-            // GitHub; a PR on GitHub.
-            Page::Activity(page) => vec![cx.subscribe(page, |this, _, event: &crate::activity::OpenItem, cx| {
-                match event.issue_id.as_deref().and_then(|id| this.issues.read(cx).issue(id)) {
-                    Some(issue) => {
-                        this.drawers.clear();
-                        this.push_drawer(issue, cx);
-                    }
-                    None => cx.open_url(&event.url),
+            // An issue or PR opens in its drawer, from its URL.
+            Page::Activity(page) => vec![cx.subscribe(page, |this, _, event: &crate::activity::OpenItem, cx| match ItemLink::from_url(&event.url, event.issue_id.clone(), "") {
+                Some(link) => {
+                    this.drawers.clear();
+                    this.open_item(link, cx);
                 }
+                None => cx.open_url(&event.url),
+            })],
+            // A project added, removed, made home or saved: read them again.
+            Page::Settings(page) => vec![cx.subscribe(page, |this, _, _: &crate::settings_page::ProjectsChanged, cx| this.load_settings(cx))],
+            Page::Releases(page) => vec![cx.subscribe(page, |this, _, event: &crate::activity::OpenItem, cx| match ItemLink::from_url(&event.url, event.issue_id.clone(), "") {
+                Some(link) => {
+                    this.drawers.clear();
+                    this.open_item(link, cx);
+                }
+                None => cx.open_url(&event.url),
             })],
             Page::SchedulePreview(page) => vec![cx.subscribe_in(page, window, |this, _, event: &crate::schedule_page::RunNow, window, cx| this.run_now(&event.0, window, cx))],
+            Page::Planning(page) => vec![cx.subscribe_in(page, window, |this, _, event: &crate::planning_page::PlanningAction, window, cx| match event {
+                crate::planning_page::PlanningAction::Open(launch) => this.resume_launch(launch.clone(), window, cx),
+                crate::planning_page::PlanningAction::New => this.open_form(crate::launch::Flow::Plan, None, window, cx),
+            })],
             Page::Harness(page) => vec![cx.subscribe(page, |this, _, event: &crate::harness::OpenDoc, cx| {
                 this.drawers.clear();
                 let id = event.0.path.clone();
                 this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
             })],
+            Page::Pull(page) => vec![
+                cx.subscribe_in(page, window, |this, _, event: &crate::pull_page::PullAction, window, cx| match event {
+                    crate::pull_page::PullAction::Review(pr, provider) => {
+                        this.review_subject_as(crate::launch::Subject { id: pr.id.clone(), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone() }, Some(*provider), None, None, window, cx);
+                    }
+                    crate::pull_page::PullAction::ReviewStack(pr, provider) => this.review_stack(pr.clone(), *provider, window, cx),
+                    crate::pull_page::PullAction::Resume(pr) => {
+                        if let Some(launch) = this.work_session_for_pr(pr, cx) {
+                            this.resume_launch(launch, window, cx);
+                        }
+                    }
+                    crate::pull_page::PullAction::Explain(pr) => this.explain_pr(pr.clone(), window, cx),
+                }),
+                cx.subscribe(page, |this, _, event: &crate::pull_page::OpenLinked, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::linked(event), cx);
+                }),
+                // A related PR opens in its drawer; Open in Page is there.
+                cx.subscribe(page, |this, _, event: &crate::pull_page::OpenPull, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::pull(&event.0), cx);
+                }),
+                cx.subscribe_in(page, window, |this, _, event: &crate::issues::ShowSession, window, cx| this.show_session_tab(event.0, window, cx)),
+                cx.subscribe(page, |this, _, event: &crate::harness::OpenDoc, cx| {
+                    this.drawers.clear();
+                    let id = event.0.path.clone();
+                    this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
+                }),
+            ],
+            // The merged PR and review sketch: Related opens as the PR page's does.
+            Page::ReviewPreview(page) => vec![
+                cx.subscribe(page, |this, _, event: &crate::pull_page::OpenLinked, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::linked(event), cx);
+                }),
+                cx.subscribe(page, |this, _, event: &crate::pull_page::OpenPull, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::pull(&event.0), cx);
+                }),
+                cx.subscribe(page, |this, _, event: &crate::harness::OpenDoc, cx| {
+                    this.drawers.clear();
+                    let id = event.0.path.clone();
+                    this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
+                }),
+            ],
             _ => Vec::new(),
         }
     }
@@ -1002,6 +1375,24 @@ impl Workspace {
         pages.into_iter().find_map(|p| if let Page::Ci(p) = p { Some(p.read(cx).saved()) } else { None }).unwrap_or_else(|| self.templates.2.clone())
     }
 
+    /// The window's sessions, for Marra.
+    pub fn session_pages(&self) -> &[Entity<SessionPage>] {
+        &self.sessions
+    }
+
+    /// Your Work as the window has it, for Marra.
+    pub fn work_lists(&self) -> &Work {
+        &self.work
+    }
+
+    /// Shows a session's tab, for Marra's Open.
+    pub fn reveal_session(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|t| t.nav == Nav::Session(id)) {
+            self.drawers.clear();
+            self.activate(index, window, cx);
+        }
+    }
+
     fn session(&self, id: u32, cx: &App) -> Option<&Entity<SessionPage>> {
         self.sessions.iter().find(|s| s.read(cx).id == id)
     }
@@ -1026,6 +1417,7 @@ impl Workspace {
         if !self.tab_query(cx).is_empty() && self.tabs.get(self.active).is_some_and(|t| !self.tab_matches_search(t, cx)) {
             self.tab_search.update(cx, |e, cx| e.set_text("", window, cx));
         }
+        self.feed_filter(cx);
         self.focus_current(window, cx);
         cx.notify();
     }
@@ -1042,14 +1434,145 @@ impl Workspace {
         }
     }
 
-    /// Asks where to start, then opens the session in a tab of its own.
+    fn open_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_menu_open = false;
+        self.account_open = false;
+        self.switcher = None;
+        let default = crate::agent::default_provider();
+        let idx = crate::agent::Provider::ALL.iter().position(|&p| p == default).unwrap_or(0);
+        self.agent_picker = Some(idx);
+        window.focus(&self.agent_picker_focus, cx);
+        cx.notify();
+    }
+
+    fn close_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_picker = None;
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    fn pick_agent(&mut self, provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_picker = None;
+        self.new_session(Kind::from_provider(provider), window, cx);
+        cx.notify();
+    }
+
+    fn agent_picker_sheet(&self, selected: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let providers = crate::agent::Provider::ALL;
+        let default = crate::agent::default_provider();
+        let place = self.folder.as_ref().map(|f| f.location.name()).unwrap_or_else(|| "Pick folder after choosing".into());
+        div()
+            .id("agent-picker")
+            .track_focus(&self.agent_picker_focus)
+            .w(px(340.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded_xl()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let count = crate::agent::Provider::ALL.len();
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close_agent_picker(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" | "left" => {
+                        if let Some(i) = this.agent_picker.as_mut() {
+                            *i = if *i == 0 { count - 1 } else { *i - 1 };
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "down" | "right" | "tab" => {
+                        if let Some(i) = this.agent_picker.as_mut() {
+                            *i = (*i + 1) % count;
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" | "space" => {
+                        if let Some(i) = this.agent_picker {
+                            if let Some(&provider) = crate::agent::Provider::ALL.get(i) {
+                                this.pick_agent(provider, window, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    "1" | "c" => {
+                        this.pick_agent(crate::agent::Provider::Claude, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "2" | "a" => {
+                        this.pick_agent(crate::agent::Provider::Agy, window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Open New Tab"))
+                    .child(div().text_xs().text_color(theme.secondary).child(place)),
+            )
+            .child(div().flex().flex_col().gap_1p5().children(providers.into_iter().enumerate().map(|(i, provider)| {
+                let active = i == selected;
+                let is_default = provider == default;
+                div()
+                    .id(SharedString::from(format!("agent-pick-{}", provider.key())))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active { theme.selected } else { theme.border })
+                    .when(active, |d| d.bg(theme.selected.opacity(0.14)))
+                    .hover(|s| s.bg(theme.row_selected))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_agent(provider, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(16.)).text_xs().text_color(theme.tertiary).child(format!("{}", i + 1)))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(if active { theme.selected } else { theme.fg }).child(provider.label()))
+                            .when(is_default, |d| d.child(div().text_xs().text_color(theme.secondary).child("Default"))),
+                    )
+                    .when(active, |d| d.child(div().text_xs().text_color(theme.secondary).child("⏎")))
+            })))
+            .child(div().text_xs().text_color(theme.tertiary).child("↑/↓ choose · ⏎ open · Esc cancel"))
+    }
+
+    /// Opens the session in a tab of its own, in the window's folder: on
+    /// this Mac, or over ssh in that folder on the window's server. Only a
+    /// window with no folder asks where to start.
     fn new_session(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(location) = self.folder.as_ref().map(|f| f.location.clone()) {
+            self.open_session_on(kind, location.path, None, location.server, None, window, cx);
+            return;
+        }
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some(match kind {
                 Kind::Claude => "Start Claude Code Here".into(),
+                Kind::Agy => "Start Antigravity Here".into(),
                 Kind::Shell => "Open Terminal Here".into(),
             }),
         });
@@ -1061,10 +1584,130 @@ impl Workspace {
         .detach();
     }
 
+    /// Move to Server: asks first, naming the server (the window's folder's,
+    /// else the only one set up), then moves the session there off the main
+    /// thread and resumes it there in its tab's place.
+    fn move_to_server(&mut self, session: u32, launch: crate::launch::Launch, window: &mut Window, cx: &mut Context<Self>) {
+        let servers = crate::servers::load().servers;
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone()).or_else(|| (servers.len() == 1).then(|| servers[0].clone()));
+        let Some(server) = server else {
+            let _ = window.prompt(
+                gpui::PromptLevel::Info,
+                "Which server?",
+                Some("Open the session's harness on the server (Remotes in the title bar), then Move to Server from that window."),
+                &["OK"],
+                cx,
+            );
+            return;
+        };
+        let detail = format!(
+            "Its worktrees go to {name} at the same commits, with what isn't committed, and {}'s conversation with them. Nothing is pushed to GitHub. The copies on this Mac stay as they are. Then it resumes on {name}.",
+            launch.provider.name(),
+            name = server.name()
+        );
+        let Some(page) = self.session(session, cx).cloned() else { return };
+        if page.read(cx).moving.is_some() {
+            return;
+        }
+        let answer = window.prompt(gpui::PromptLevel::Info, &format!("Move this session to {}?", server.name()), Some(&detail), &["Move", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            // The page is covered until the move ends; the step it's on is
+            // read from the move as it goes.
+            let title = format!("Moving to {}", server.name());
+            let step = std::sync::Arc::new(std::sync::Mutex::new("Starting".to_string()));
+            let started = cx
+                .update(|window, cx| {
+                    page.update(cx, |page, cx| {
+                        if page.moving.is_some() {
+                            return false;
+                        }
+                        page.moving = Some((title.clone(), "Starting".into()));
+                        cx.notify();
+                        true
+                    }) && {
+                        // Keys would still reach the terminal under the cover.
+                        window.blur(cx);
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+            let task = cx.background_executor().spawn({
+                let step = step.clone();
+                async move {
+                    crate::session_move::move_to(&launch, &server, &|now| {
+                        if let Ok(mut s) = step.lock() {
+                            *s = now;
+                        }
+                    })
+                }
+            });
+            let ticker = cx.spawn({
+                let page = page.downgrade();
+                let step = step.clone();
+                async move |cx| loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                    let now = step.lock().map(|s| s.clone()).unwrap_or_default();
+                    let alive = page
+                        .update(cx, |page, cx| {
+                            if let Some((_, shown)) = page.moving.as_mut() {
+                                if *shown != now {
+                                    *shown = now;
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        return;
+                    }
+                }
+            });
+            let moved = task.await;
+            drop(ticker);
+            page.update(cx, |page, cx| {
+                page.moving = None;
+                cx.notify();
+            });
+            this.update_in(cx, |this, window, cx| match moved {
+                Ok(launch) => {
+                    if let Some(index) = this.tabs.iter().position(|t| t.nav == Nav::Session(session)) {
+                        this.remove_tab(index, cx);
+                    }
+                    let folder = launch.harness_path.clone();
+                    let kind = Kind::from_provider(launch.provider);
+                    this.open_session(kind, folder, Some(launch), window, cx);
+                }
+                Err(error) => {
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't move the session", Some(&error), &["OK"], cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Opens a session in a tab of its own: a terminal in `folder`, or a
     /// launch's start script.
     fn open_session(&mut self, kind: Kind, folder: PathBuf, launch: Option<crate::launch::Launch>, window: &mut Window, cx: &mut Context<Self>) {
-        let task = session::spawn_terminal(kind, folder.clone(), launch.as_ref(), window, cx);
+        self.open_session_on(kind, folder, launch, None, None, window, cx);
+    }
+
+    /// As `open_session`, for a plain session on `server`: `folder` is a
+    /// path there. A plain Claude Code session gets a conversation ID of its
+    /// own (or `claude_id`, reopening one), so it can be saved and resumed.
+    fn open_session_on(&mut self, kind: Kind, folder: PathBuf, launch: Option<crate::launch::Launch>, server: Option<crate::servers::Server>, claude_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let claude_id = (kind.is_agent() && launch.is_none()).then(|| claude_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+        let background = launch.as_ref().is_some_and(|l| l.unattended.is_some());
+        if let Some(launch) = &launch {
+            launch.refresh_hooks();
+        }
+        let task = session::spawn_terminal(kind, folder.clone(), launch.as_ref(), server.as_ref(), claude_id.as_deref(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let builder = match task.await {
                 Ok(builder) => builder,
@@ -1076,21 +1719,33 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 let id = this.next_session;
                 this.next_session += 1;
-                let page = cx.new(|cx| SessionPage::new(id, kind, folder, launch, builder, window, cx));
-                this._subscriptions.push(cx.subscribe(&page, |_, _, _: &Changed, cx| cx.notify()));
+                let page = cx.new(|cx| {
+                    let mut page = SessionPage::new(id, kind, folder, launch, server, builder, window, cx);
+                    page.claude_id = claude_id;
+                    page
+                });
+                this._subscriptions.push(cx.subscribe(&page, |this, _, _: &Changed, cx| {
+                    this.sync_reviewing(cx);
+                    cx.notify();
+                }));
                 this._subscriptions.push(cx.subscribe_in(&page, window, move |this, page, event: &crate::work_panel::WorkEvent, window, cx| {
                     let launch = page.read(cx).launch.clone();
+                    if let (crate::work_panel::WorkEvent::MoveToServer, Some(launch)) = (event, launch.clone()) {
+                        this.move_to_server(id, launch, window, cx);
+                        return;
+                    }
                     let Some(index) = this.tabs.iter().position(|t| t.nav == Nav::Session(id)) else { return };
                     this.remove_tab(index, cx);
                     match (event, launch) {
-                        // Resume: a new terminal in its place, claude carrying on.
+                        // Resume: a new terminal in its place, agent carrying on.
                         (crate::work_panel::WorkEvent::Resume, Some(launch)) => {
                             let folder = launch.harness_path.clone();
-                            this.open_session(Kind::Claude, folder, Some(launch), window, cx);
+                            let kind = Kind::from_provider(launch.provider);
+                            this.open_session(kind, folder, Some(launch), window, cx);
                         }
                         // Forget (or after Finish): the pilot's record of it goes; its files stay.
                         (crate::work_panel::WorkEvent::Forget, Some(launch)) => {
-                            let _ = std::fs::remove_dir_all(launch.dir());
+                            launch.remove_dir();
                         }
                         _ => {}
                     }
@@ -1098,21 +1753,66 @@ impl Workspace {
                 this._subscriptions.push(cx.subscribe_in(&page, window, |this, _, event: &crate::review_panel::ExplainPr, window, cx| {
                     this.open_explain(event.0.clone(), event.1.clone(), window, cx)
                 }));
+                this._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::harness::OpenDoc, cx| {
+                    this.drawers.clear();
+                    let id = event.0.path.clone();
+                    this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
+                }));
+                // A review's PR sidebar: Related's issues and PRs open in
+                // their drawers, its sessions in their tabs.
+                this._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::pull_page::OpenLinked, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::linked(event), cx);
+                }));
+                this._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::pull_page::OpenPull, cx| {
+                    this.drawers.clear();
+                    this.open_item(ItemLink::pull(&event.0), cx);
+                }));
+                this._subscriptions.push(cx.subscribe_in(&page, window, |this, _, event: &crate::issues::ShowSession, window, cx| this.show_session_tab(event.0, window, cx)));
                 this.sessions.push(page);
-                this.drawers.clear();
+                this.sync_reviewing(cx);
                 this.next_tab += 1;
-                let tab = Tab { id: this.next_tab, nav: Nav::Session(id), name: None, page: Page::None };
+                // A name it was given before a relaunch comes back with it.
+                let name = this.session(id, cx).and_then(|p| p.read(cx).saved_key()).and_then(|key| this.session_names.remove(&key));
+                let tab = Tab { id: this.next_tab, nav: Nav::Session(id), name, page: Page::None };
+                // A review takes over its PR's page tab, where it stood, so
+                // the PR has one tab: the review's shows the PR as well.
+                let subject = this.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().filter(|l| l.flow == crate::launch::Flow::Review).and_then(|l| l.subject.clone()));
+                let pull_tab = subject.and_then(|s| this.tabs.iter().position(|t| matches!(&t.page, Page::Pull(p) if p.read(cx).pr_id() == s.id || p.read(cx).key() == crate::issues::related_key(&s.repo, s.number))));
+                if let Some(at) = pull_tab {
+                    let was_showing = this.active == at;
+                    let name = tab.name.clone().or_else(|| this.tabs[at].name.clone());
+                    this.tabs[at] = Tab { name, ..tab };
+                    let reopened = this.reopening > 0;
+                    if reopened {
+                        this.reopening -= 1;
+                        this.seen.insert(id, chrono::Local::now());
+                    }
+                    if (!reopened && !background) || was_showing {
+                        this.drawers.clear();
+                        this.activate(at, window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 this.tabs.push(tab);
-                // Sessions reopened at launch don't take the tab that was showing.
+                // Sessions reopened at launch or started unattended by the schedule
+                // open in the background without stealing focus or switching tabs.
                 if this.reopening > 0 {
                     this.reopening -= 1;
-                    let reopened = this.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.id.clone()));
+                    // Coming back at launch isn't news: it starts as seen.
+                    this.seen.insert(id, chrono::Local::now());
+                    let reopened = this.session(id, cx).and_then(|p| p.read(cx).saved_key());
                     if reopened.is_some() && reopened == this.show_on_reopen {
                         this.show_on_reopen = None;
+                        this.drawers.clear();
                         this.activate(this.tabs.len() - 1, window, cx);
                     }
                     cx.notify();
+                } else if background {
+                    cx.notify();
                 } else {
+                    this.drawers.clear();
                     this.activate(this.tabs.len() - 1, window, cx);
                 }
             })
@@ -1123,10 +1823,254 @@ impl Workspace {
 
     // MARK: Launching, as Gannin starts sessions
 
+    /// The active harness repo in this window (`project`, else first project).
+    fn active_harness(&self) -> Option<String> {
+        self.project.clone().or_else(|| self.projects.first().map(|p| p.id.clone()))
+    }
+
+    /// The connected harness folder (local or on a remote server) for browsing
+    /// and uploading files.
+    fn active_harness_target(&self) -> Option<crate::harness_files::HarnessTarget> {
+        if let Some(opened) = &self.folder {
+            let server = opened.location.server.clone();
+            let found = self
+                .org
+                .as_deref()
+                .zip(self.project.as_deref())
+                .and_then(|(org, proj)| opened.harnesses.iter().find(|h| h.repo_id(org).eq_ignore_ascii_case(proj)))
+                .or_else(|| opened.harnesses.first());
+            if let Some(h) = found {
+                let label = h
+                    .name
+                    .clone()
+                    .or_else(|| h.repo.as_deref().map(|r| r.rsplit('/').next().unwrap_or(r).to_string()))
+                    .unwrap_or_else(|| h.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Harness".into()));
+                return Some(crate::harness_files::HarnessTarget { root: h.path.clone(), server, label });
+            }
+            return Some(crate::harness_files::HarnessTarget { root: opened.location.path.clone(), server, label: opened.location.name() });
+        }
+        let org = self.org.as_deref()?;
+        let harness = self.active_harness()?;
+        let root = crate::launch::harness_path(org, &harness);
+        if !root.exists() {
+            return None;
+        }
+        let label = harness.rsplit('/').next().unwrap_or(&harness).to_string();
+        Some(crate::harness_files::HarnessTarget { root, server: None, label })
+    }
+
+    /// Unique harness repos known in this window's folder and org config.
+    fn known_harnesses(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |repo: String| {
+            if !out.iter().any(|r| r.eq_ignore_ascii_case(&repo)) {
+                out.push(repo);
+            }
+        };
+        for p in &self.projects {
+            push(p.id.clone());
+        }
+        if let Some(h) = self.project.clone() {
+            push(h);
+        }
+        if let Some(org) = self.org.as_deref() {
+            for r in crate::projects::harness_repos(org) {
+                push(r);
+            }
+        }
+        out
+    }
+
     /// The harness that covers `repo`: the project whose repos include it,
     /// else the org's first.
     fn harness_for(&self, repo: &str) -> Option<String> {
         self.projects.iter().find(|p| p.repos.iter().any(|r| r == repo)).or(self.projects.first()).map(|p| p.id.clone())
+    }
+
+    /// Best open window (`None` = `self`) and harness repo for reviewing `repo`.
+    fn review_target(&self, repo: &str, cx: &App) -> Option<(Option<gpui::WindowHandle<Workspace>>, String)> {
+        let mut best = self.review_fit(repo).zip(self.harness_for(repo)).map(|(fit, harness)| (None, fit, harness));
+        for h in cx.windows().into_iter().filter(|h| Some(*h) != self.window_handle).filter_map(|w| w.downcast::<Workspace>()) {
+            if let Ok(ws) = h.read(cx) {
+                if let Some((fit, harness)) = ws.review_fit(repo).zip(ws.harness_for(repo)) {
+                    if best.as_ref().is_none_or(|(_, b, _)| fit > *b) {
+                        best = Some((Some(h), fit, harness));
+                    }
+                }
+            }
+        }
+        best.map(|(h, _, harness)| (h, harness))
+    }
+
+    /// Whether this window's folder is on a server, where sessions are meant to run.
+    fn on_server(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| f.location.server.is_some())
+    }
+
+    /// Where a repo's harness is for this window: its server (None for this
+    /// Mac) and the harness's path there, as `new_launch` would use.
+    fn place_for(&self, repo: &str) -> Option<(Option<crate::servers::Server>, PathBuf)> {
+        let org = self.org.clone()?;
+        let harness = self.harness_for(repo)?;
+        let path = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.harnesses.iter().find(|h| h.repo_id(&org).eq_ignore_ascii_case(&harness)))
+            .map(|h| h.path.clone())
+            .unwrap_or_else(|| crate::launch::harness_path(&org, &harness));
+        Some((self.folder.as_ref().and_then(|f| f.location.server.clone()), path))
+    }
+
+    /// Another window that suits the work better than this one by `fit`
+    /// (whether its harness covers it, and whether it's on a server): the
+    /// schedule runs in the first window, whose folder may be on this Mac
+    /// while the harness the work needs is open on a server in another.
+    fn better_window(&self, fit: impl Fn(&Workspace) -> Option<(bool, bool)>, cx: &App) -> Option<gpui::WindowHandle<Workspace>> {
+        let own = fit(self);
+        let best = cx
+            .windows()
+            .into_iter()
+            .filter(|h| Some(*h) != self.window_handle)
+            .filter_map(|h| h.downcast::<Workspace>())
+            .filter_map(|w| w.read(cx).ok().and_then(|ws| fit(ws)).map(|f| (w, f)))
+            .max_by_key(|(_, f)| *f)?;
+        own.is_none_or(|own| best.1 > own).then_some(best.0)
+    }
+
+    /// The PRs with a review session in a tab, by id: whether it's running.
+    fn reviewing(&self, cx: &App) -> HashMap<String, bool> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                let s = s.read(cx);
+                let launch = s.launch.as_ref().filter(|l| l.flow == crate::launch::Flow::Review)?;
+                Some((launch.subject.as_ref()?.id.clone(), s.state != State::Ended))
+            })
+            .fold(HashMap::new(), |mut map, (id, running)| {
+                *map.entry(id).or_insert(false) |= running;
+                map
+            })
+    }
+
+    /// Tells the PR tables which PRs have a review session open, and the
+    /// Issues and PR tables which rows other sessions relate to.
+    fn sync_reviewing(&mut self, cx: &mut Context<Self>) {
+        let reviewing = self.reviewing(cx);
+        let related = self.related_sessions(cx);
+        for tab in &self.tabs {
+            match &tab.page {
+                Page::Prs(page) => {
+                    let (reviewing, related) = (reviewing.clone(), related.clone());
+                    page.update(cx, |page, cx| {
+                        page.set_reviewing(reviewing, cx);
+                        page.set_related(related, cx);
+                    });
+                }
+                Page::Issues(page) => {
+                    let related = related.clone();
+                    page.update(cx, |page, cx| page.set_related(related, cx));
+                }
+                Page::Pull(page) => {
+                    let key = page.read(cx).key();
+                    let mine = related.get(&key).cloned().unwrap_or_default();
+                    let (repo, number, url) = page.read(cx).place();
+                    let local = self.issues.read(cx).about_pull(&repo, number, &url);
+                    page.update(cx, |page, cx| {
+                        page.set_related(mine, cx);
+                        page.set_local(local, cx);
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The sessions open in this window by the issue or PR they relate to,
+    /// keyed "owner/repo#123": each launched session's subject, and the
+    /// PRs it opened (from its `pr` hook file).
+    fn related_sessions(&self, cx: &App) -> HashMap<String, Vec<crate::issues::Related>> {
+        use crate::launch::Flow;
+        let mut map: HashMap<String, Vec<crate::issues::Related>> = HashMap::new();
+        for session in &self.sessions {
+            let page = session.read(cx);
+            let Some(launch) = page.launch.as_ref() else { continue };
+            let base = crate::issues::Related {
+                session: page.id,
+                label: "",
+                name: page.title(cx),
+                running: page.state != State::Ended,
+                review: launch.flow == Flow::Review,
+            };
+            if let Some(subject) = &launch.subject {
+                let label = match launch.flow {
+                    Flow::Work => "Working on it",
+                    Flow::Review => "Reviewing",
+                    Flow::Plan => "Planning",
+                    Flow::QuickChange => "Quick change",
+                    Flow::Ask => "Asking",
+                };
+                map.entry(crate::issues::related_key(&subject.repo, subject.number)).or_default().push(crate::issues::Related { label, ..base.clone() });
+            }
+            // "https://github.com/owner/repo/pull/12" for each PR it opened.
+            for url in launch.pull_requests() {
+                let Some(rest) = url.trim().split("github.com/").nth(1) else { continue };
+                let Some((repo, number)) = rest.split_once("/pull/") else { continue };
+                let Some(number) = number.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<i64>().ok()) else { continue };
+                let key = crate::issues::related_key(repo, number);
+                let list = map.entry(key).or_default();
+                if !list.iter().any(|r| r.session == page.id) {
+                    list.push(crate::issues::Related { label: "PR opened", review: false, ..base.clone() });
+                }
+            }
+        }
+        map
+    }
+
+    /// A PR's page in a tab after the current one, or its tab when it's
+    /// open already.
+    fn open_pull_page(&mut self, pr: PrItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawers.clear();
+        // A PR being reviewed: its page is the review's tab.
+        if self.show_session(&pr.id, crate::launch::Flow::Review, window, cx) {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|t| matches!(&t.page, Page::Pull(p) if p.read(cx).pr_id() == pr.id)) {
+            self.activate(index, window, cx);
+            return;
+        }
+        let Some(org) = self.org.clone() else { return };
+        let key = crate::issues::related_key(&pr.repo, pr.number);
+        let related = self.related_sessions(cx).remove(&key).unwrap_or_default();
+        let (pr_repo, pr_number, pr_url) = (pr.repo.clone(), pr.number, pr.url.clone());
+        let page = cx.new(|cx| crate::pull_page::PullPage::new(pr, org, cx));
+        // It shows as the review panel with the PR merged in, the same page
+        // a review of it has.
+        let panel = cx.new(|cx| crate::review_panel::ReviewPanel::for_pull(&page, window, cx));
+        page.update(cx, |p, cx| p.set_merged(panel, cx));
+        let local = self.issues.read(cx).about_pull(&pr_repo, pr_number, &pr_url);
+        page.update(cx, |p, cx| {
+            p.set_related(related, cx);
+            p.set_local(local, cx);
+        });
+        let number = self.tabs.iter().filter_map(|t| match t.nav {
+            Nav::Pull(n) => Some(n),
+            _ => None,
+        }).max().map_or(0, |n| n + 1);
+        let tab = Tab { id: self.next_tab, nav: Nav::Pull(number), name: None, page: Page::Pull(page) };
+        self.next_tab += 1;
+        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+        let subscriptions = Self::watch(&tab.page, window, cx);
+        self._subscriptions.extend(subscriptions);
+        self.tabs.insert(at, tab);
+        self.activate(at, window, cx);
+    }
+
+    /// Switches to the tab of a session in this window.
+    fn show_session_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|t| t.nav == Nav::Session(id)) {
+            self.drawers.clear();
+            self.activate(index, window, cx);
+        }
     }
 
     /// The tab already showing a launch about `subject_id` of this flow.
@@ -1141,6 +2085,32 @@ impl Workspace {
 
     /// A launch the pilot started before about `subject_id` (in an earlier
     /// run), to resume.
+    /// The work session (Work on This or a quick change) that opened `pr`:
+    /// open in a tab, else kept from before, where this window runs
+    /// sessions (on this Mac or its server).
+    fn work_session_for_pr(&self, pr: &PrItem, cx: &App) -> Option<crate::launch::Launch> {
+        let opened = |l: &crate::launch::Launch| l.pull_requests().iter().any(|u| crate::launch::is_pull_url(u, &pr.repo, pr.number));
+        if let Some(open) = self.sessions.iter().filter_map(|s| s.read(cx).launch.clone()).find(|l| opened(l)) {
+            return Some(open);
+        }
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+        crate::launch::opened_pull(&pr.repo, pr.number).filter(|l| l.server == server)
+    }
+
+    /// Shows a launch's tab, or opens it again, claude resuming.
+    fn resume_launch(&mut self, launch: crate::launch::Launch, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawers.clear();
+        let open = self.tabs.iter().position(|t| matches!(t.nav, Nav::Session(id) if self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref()).is_some_and(|l| l.id == launch.id)));
+        match open {
+            Some(index) => self.activate(index, window, cx),
+            None => {
+                let folder = launch.harness_path.clone();
+                let kind = Kind::from_provider(launch.provider);
+                self.open_session(kind, folder, Some(launch), window, cx);
+            }
+        }
+    }
+
     fn saved_launch(subject_id: &str, flow: crate::launch::Flow) -> Option<crate::launch::Launch> {
         crate::launch::saved().into_iter().find(|l| l.flow == flow && l.subject.as_ref().is_some_and(|s| s.id == subject_id))
     }
@@ -1153,10 +2123,15 @@ impl Workspace {
             self.activate(index, window, cx);
             return true;
         }
-        if let Some(launch) = Self::saved_launch(subject_id, flow) {
+        // An earlier run, only where this window runs sessions: one that ran
+        // on this Mac isn't reopened from a server's window, or the reverse.
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+        let earlier = crate::launch::saved().into_iter().find(|l| l.flow == flow && l.server == server && l.subject.as_ref().is_some_and(|s| s.id == subject_id));
+        if let Some(launch) = earlier {
             self.drawers.clear();
             let folder = launch.harness_path.clone();
-            self.open_session(Kind::Claude, folder, Some(launch), window, cx);
+            let kind = Kind::from_provider(launch.provider);
+            self.open_session(kind, folder, Some(launch), window, cx);
             return true;
         }
         false
@@ -1169,6 +2144,21 @@ impl Workspace {
     /// Then it asks: switch it back (and pull) and start, start anyway, or
     /// not start.
     fn start_launch(&mut self, launch: crate::launch::Launch, brief: &str, prompt: &str, disallow_edits: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Never start while the window's folder isn't open: `new_launch`
+        // takes the server and harness from it, so a mini window still
+        // opening (or that failed to) would run the session on this Mac.
+        if self.folder.is_none() {
+            if let Some(saved) = self.saved_folder.clone() {
+                if launch.unattended.is_none() {
+                    self.folder_not_open(saved, window, cx);
+                }
+                return;
+            }
+        }
+        // On a server, the harness checked is there: its start script pulls it.
+        if launch.server.is_some() {
+            return self.start_now(launch, brief, prompt, disallow_edits, window, cx);
+        }
         let (brief, prompt) = (brief.to_string(), prompt.to_string());
         let harness = launch.harness_path.clone();
         let check = cx.background_executor().spawn(async move { crate::launch::harness_branch(&harness) });
@@ -1225,15 +2215,22 @@ impl Workspace {
         let workflow = self.launch_workflows.remove(&launch.id);
         let gate = workflow.as_ref().is_some_and(|w| !w.steps_when(crate::workflows::When::Local).is_empty());
         if let Err(error) = launch.prepare(brief, prompt, disallow_edits, gate) {
-            let _ = window.prompt(gpui::PromptLevel::Critical, "Couldn't start the session", Some(&error.to_string()), &["OK"], cx);
+            if launch.unattended.is_none() {
+                let _ = window.prompt(gpui::PromptLevel::Critical, "Couldn't start the session", Some(&error.to_string()), &["OK"], cx);
+            } else {
+                eprintln!("Couldn't start scheduled session {}: {error}", launch.id);
+            }
             return;
         }
         if let Some(workflow) = workflow {
             self.start_workflow(&launch, workflow, cx);
         }
-        self.drawers.clear();
+        if launch.unattended.is_none() {
+            self.drawers.clear();
+        }
         let folder = launch.harness_path.clone();
-        self.open_session(Kind::Claude, folder, Some(launch), window, cx);
+        let kind = Kind::from_provider(launch.provider);
+        self.open_session(kind, folder, Some(launch), window, cx);
     }
 
     /// Keeps the workflow with the session, and runs its prepare steps
@@ -1265,6 +2262,29 @@ impl Workspace {
             .detach();
     }
 
+    /// A session asked for before the window's folder is open: still
+    /// opening, or it couldn't be, with Try Again for that.
+    fn folder_not_open(&mut self, saved: crate::folders::Location, window: &mut Window, cx: &mut Context<Self>) {
+        let place = saved.place();
+        if self.opening.is_some() {
+            let _ = window.prompt(gpui::PromptLevel::Info, &format!("Still opening {place}"), Some("Sessions run where the window's folder is. Start it again once the folder's open."), &["OK"], cx);
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("{place} isn't open"),
+            Some("Sessions run where the window's folder is, and it couldn't be opened."),
+            &["Try Again", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| this.open_folder(saved, true, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     fn no_harness(window: &mut Window, cx: &mut App) {
         let _ = window.prompt(
             gpui::PromptLevel::Info,
@@ -1275,16 +2295,14 @@ impl Workspace {
         );
     }
 
-    /// Work on This: Claude Code on the issue in the harness, with Gannin's
-    /// brief and opening prompt; or the session it already has.
-    fn work_on(&mut self, issue: IssueItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.work_on_with(issue, None, window, cx);
+    /// Work on This: starts an agent on the issue in the harness, with Gannin's
+    /// brief and opening prompt; or shows the session it already has.
+    fn work_on_as(&mut self, issue: IssueItem, provider: Option<crate::agent::Provider>, window: &mut Window, cx: &mut Context<Self>) {
+        self.work_on_with_agent(issue, provider, None, None, window, cx);
     }
 
-    /// Work on This, attended or (`unattended`, with the PR gap's minutes)
-    /// started by the schedule. Returns the launch's id when it started one.
-    fn work_on_with(&mut self, issue: IssueItem, unattended: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        use crate::launch::{self, Flow, Launch, Subject};
+    fn work_on_with_agent(&mut self, issue: IssueItem, provider: Option<crate::agent::Provider>, model: Option<String>, unattended: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        use crate::launch::{self, Flow, Subject};
         if unattended.is_none() && self.show_session(&issue.id, Flow::Work, window, cx) {
             return None;
         }
@@ -1301,9 +2319,13 @@ impl Workspace {
         let branch = launch::issue_branch(issue.number, &issue.title);
         let reference = format!("{}#{}", issue.repo, issue.number);
         let subject = Subject { id: issue.id.clone(), repo: issue.repo.clone(), number: issue.number, title: issue.title.clone(), url: issue.url.clone() };
-        let mut launch = Launch::new(Flow::Work, format!("#{} {}", issue.number, issue.title), &org, &harness, branch.clone(), Some(subject));
+        let mut launch = self.new_launch(Flow::Work, format!("#{} {}", issue.number, issue.title), &org, &harness, branch.clone(), Some(subject));
+        if let Some(provider) = provider {
+            launch.provider = provider;
+        }
+        launch.model = model;
         launch.unattended = unattended;
-        let text = detail::load_text(&issue.id);
+        let text = detail::load_text(&org, &issue.id);
         let parent = issue.parent_id.as_deref().and_then(|id| self.issues.read(cx).issue(id));
         let mut brief = work_brief(&issue, text.as_ref(), parent.as_ref(), &launch);
         let prompt = launch::opening_prompt(&reference, &issue.title, &branch);
@@ -1339,48 +2361,214 @@ impl Workspace {
     }
 
     /// Review with Claude, attended or started by a review window
-    /// (`unattended`: the PR gap and the window's id): that one posts by
-    /// itself when it's done, approving only as the window's rules allow.
-    fn review_pr_with(&mut self, pr: PrItem, unattended: Option<(u32, String)>, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::launch::{self, Flow, Launch, Subject};
-        if unattended.is_none() && self.show_session(&pr.id, Flow::Review, window, cx) {
-            return;
+    /// (`unattended`): that one posts by itself when it's done.
+    fn review_pr_with(&mut self, pr: PrItem, unattended: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_subject(crate::launch::Subject { id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url }, unattended, None, window, cx);
+    }
+
+    /// How well this window suits reviewing a PR in `repo`, for Marra to
+    /// pick one: None when its org isn't the repo's or it has no harness;
+    /// else whether a harness lists the repo, and whether it runs on a
+    /// server (where sessions are meant to run).
+    pub fn review_fit(&self, repo: &str) -> Option<(bool, bool)> {
+        let owner = repo.split('/').next()?;
+        if !self.org.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(owner)) || self.projects.is_empty() {
+            return None;
+        }
+        let listed = self.projects.iter().any(|p| p.repos.iter().any(|r| r == repo));
+        let on_server = self.folder.as_ref().is_some_and(|f| f.location.server.is_some());
+        Some((listed, on_server))
+    }
+
+    /// Review with Claude, from Marra's Needs you: a review request.
+    pub fn review_for_marra(&mut self, subject: crate::launch::Subject, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_subject(subject, None, None, window, cx);
+    }
+
+    /// The window to review a PR in `repo` from: one whose harness lists
+    /// the repo, one on a server first (where sessions are meant to run),
+    /// as Marra and the review window choose. A window being updated can't
+    /// be read, so call it from outside any (deferred).
+    pub fn review_window_for(repo: &str, cx: &App) -> Option<gpui::WindowHandle<Workspace>> {
+        cx.windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Workspace>())
+            .filter_map(|w| w.read(cx).ok().and_then(|ws| ws.review_fit(repo)).map(|fit| (w, fit)))
+            .max_by_key(|(_, (listed, on_server))| (*listed, *on_server))
+            .map(|(w, _)| w)
+    }
+
+    /// From Marra: a session's issue in its drawer, when this window's org
+    /// has it. False when it hasn't (a PR, or another org's issue), so the
+    /// caller opens it on GitHub instead.
+    pub fn open_subject_for_marra(&mut self, subject: &crate::launch::Subject, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let found = self.issues.read(cx).issue(&subject.id).or_else(|| self.issues.read(cx).issue_by_number(&subject.repo, subject.number));
+        let Some(issue) = found else { return false };
+        self.navigate(Nav::Issues, false, window, cx);
+        self.push_drawer(issue, cx);
+        true
+    }
+
+    /// A note's or todo's link, in this window's drawer.
+    pub fn open_link(&mut self, link: &crate::links::Link, cx: &mut Context<Self>) {
+        let (repo, number, pull) = match link {
+            crate::links::Link::Pr { repo, number } => (repo, number, true),
+            crate::links::Link::Issue { repo, number } => (repo, number, false),
+            crate::links::Link::Note(_) => return,
+        };
+        self.open_item(ItemLink { id: None, repo: repo.clone(), number: *number as i64, title: String::new(), url: link.url().unwrap_or_default(), pull: Some(pull), open: None }, cx);
+    }
+
+    /// Starts (or shows) a review of `pr`, `context` added to its brief
+    /// (a stack's), and gives claude's session id for it: None when there's
+    /// no harness for the repo.
+    fn review_subject(&mut self, pr: crate::launch::Subject, unattended: Option<u32>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        self.review_subject_as(pr, None, unattended, context, window, cx)
+    }
+
+    fn review_subject_as(&mut self, pr: crate::launch::Subject, provider: Option<crate::agent::Provider>, unattended: Option<u32>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        self.review_subject_with(pr, provider, None, unattended, None, context, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn review_subject_with(&mut self, pr: crate::launch::Subject, provider: Option<crate::agent::Provider>, model: Option<String>, unattended: Option<u32>, from_window: Option<String>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        use crate::launch::{self, Flow, Subject};
+        let repo_name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
+        if unattended.is_none() {
+            let open = self.session_for(&pr.id, Flow::Review, cx).and_then(|i| match self.tabs[i].nav {
+                Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.claude_id())),
+                _ => None,
+            });
+            let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+            let existing = open.or_else(|| launch::saved().into_iter().find(|l| l.flow == Flow::Review && l.server == server && l.subject.as_ref().is_some_and(|s| s.id == pr.id)).map(|l| l.claude_id()));
+            if self.show_session(&pr.id, Flow::Review, window, cx) {
+                return existing;
+            }
         }
         let (Some(org), Some(harness)) = (self.org.clone(), self.harness_for(&pr.repo)) else {
             if unattended.is_none() {
                 Self::no_harness(window, cx);
             }
-            return;
+            return None;
         };
-        let branch = format!("review-{}-{}", pr.repo_name, pr.number);
+        let branch = format!("review-{}-{}", repo_name, pr.number);
         let subject = Subject { id: pr.id.clone(), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone() };
-        let mut launch = Launch::new(Flow::Review, format!("Review {}#{}", pr.repo_name, pr.number), &org, &harness, branch.clone(), Some(subject));
-        if let Some((gap, from)) = unattended {
-            launch.unattended = Some(gap);
-            launch.window = Some(from);
+        let mut launch = self.new_launch(Flow::Review, format!("Review {}#{}", repo_name, pr.number), &org, &harness, branch.clone(), Some(subject));
+        if let Some(provider) = provider {
+            launch.provider = provider;
+        }
+        launch.model = model;
+        launch.unattended = unattended;
+        launch.window = from_window;
+        if unattended.is_some() {
             // It posts by itself once its review is in.
             let _ = std::fs::create_dir_all(launch.dir());
             let _ = std::fs::write(launch.dir().join("auto-post"), "");
         }
-        let brief = format!("# Review of {}#{}: {}\n\n{}\n", pr.repo, pr.number, pr.title, pr.url);
-        let prompt = launch::review_prompt(&pr.repo, pr.number, &pr.title, &pr.url, &branch);
+        let brief = format!("# Review of {}#{}: {}\n\n{}\n{}", pr.repo, pr.number, pr.title, pr.url, context.as_deref().unwrap_or(""));
+        let sensitive = crate::risk::sensitive_paths(&launch.harness_path, &pr.repo);
+        let mut prompt = launch::review_prompt(&pr.repo, pr.number, &pr.title, &pr.url, &branch, &sensitive);
+        if context.is_some() {
+            prompt.push_str(&format!("\n\nThis PR is part of a stack reviewed in order. Read the Stack section of .worktrees/{branch}/.gannin/brief.md before reviewing: it lists the stack and what the reviews before this one raised."));
+        }
+        let id = launch.claude_id();
         self.start_launch(launch, &brief, &prompt, true, window, cx);
+        Some(id)
+    }
+
+    /// Review Stack: walk the stack around `pr`, have the person confirm
+    /// it, then review each in order.
+    fn review_stack(&mut self, pr: PrItem, provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.stack_run.as_ref() {
+            let detail = format!("{} of {} reviewed. Stop it to start another; the reviews already started keep their tabs.", run.done.len(), run.prs.len());
+            let answer = window.prompt(gpui::PromptLevel::Info, "A stack is already being reviewed", Some(&detail), &["Keep Going", "Stop It"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(1) {
+                    this.update(cx, |this, cx| {
+                        this.stack_run = None;
+                        this._stack_poll = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
+        }
+        let sheet = cx.new(|cx| crate::review_stack::ReviewStackSheet::new((pr.repo.clone(), pr.number), window, cx));
+        let subscription = cx.subscribe_in(&sheet, window, move |this, _, event: &crate::review_stack::StackEvent, window, cx| {
+            this.review_stack_sheet = None;
+            if let crate::review_stack::StackEvent::Start(prs) = event {
+                this.stack_run = Some(StackRun { prs: prs.clone(), provider, at: 0, current: None, done: Vec::new() });
+                this.stack_next(window, cx);
+            }
+            this.focus_current(window, cx);
+            cx.notify();
+        });
+        self.review_stack_sheet = Some((sheet, subscription));
+        cx.notify();
+    }
+
+    /// Starts the stack's next review, and watches for its result to move
+    /// on; ends the run after the last.
+    fn stack_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.stack_run.as_ref() else { return };
+        if run.at >= run.prs.len() {
+            let n = run.done.len();
+            self.stack_run = None;
+            self._stack_poll = None;
+            let answer = window.prompt(gpui::PromptLevel::Info, "Stack reviewed", Some(&format!("{n} review{} done, each in its tab. Nothing is posted until you post it from there.", if n == 1 { "" } else { "s" })), &["OK"], cx);
+            cx.spawn(async move |_, _| {
+                let _ = answer.await;
+            })
+            .detach();
+            return;
+        }
+        let context = crate::review_stack::context(&run.prs, run.at, &run.done);
+        let subject = run.prs[run.at].subject();
+        let provider = run.provider;
+        let Some(id) = self.review_subject_as(subject, Some(provider), None, Some(context), window, cx) else {
+            // No harness for its repo: the prompt's been shown; stop here.
+            self.stack_run = None;
+            self._stack_poll = None;
+            return;
+        };
+        if let Some(run) = self.stack_run.as_mut() {
+            run.current = Some(id.clone());
+        }
+        self._stack_poll = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+            let read = id.clone();
+            let result = cx.background_executor().spawn(async move { crate::review::read_result(&read) }).await;
+            let Some(result) = result else { continue };
+            this.update_in(cx, |this, window, cx| {
+                if let Some(run) = this.stack_run.as_mut().filter(|r| r.current.as_deref() == Some(id.as_str())) {
+                    let pr = run.prs[run.at].clone();
+                    run.done.push((pr, result));
+                    run.at += 1;
+                    run.current = None;
+                    this.stack_next(window, cx);
+                }
+            })
+            .ok();
+            return;
+        }));
     }
 
     /// Work on This for several issues picked together: each in a tab of
-    /// its own (or the session it has), after asking, since each runs claude.
-    fn work_on_many(&mut self, issues: Vec<IssueItem>, window: &mut Window, cx: &mut Context<Self>) {
+    /// its own (or the session it has), after asking.
+    fn work_on_many(&mut self, issues: Vec<IssueItem>, provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) {
         if issues.len() == 1 {
-            return self.work_on(issues[0].clone(), window, cx);
+            return self.work_on_as(issues[0].clone(), Some(provider), window, cx);
         }
         let list: Vec<String> = issues.iter().map(|i| format!("#{} {}", i.number, i.title)).collect();
-        let detail = format!("{}\n\nEach runs Claude Code in a tab of its own, in a worktree of its own. An issue with a session already shows that one.", list.join("\n"));
+        let detail = format!("{}\n\nEach runs {} in a tab of its own, in a worktree of its own. An issue with a session already shows that one.", list.join("\n"), provider.label());
         let answer = window.prompt(gpui::PromptLevel::Info, &format!("Start work on {} issues?", issues.len()), Some(&detail), &["Start Work", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |this, window, cx| {
                     for issue in issues {
-                        this.work_on(issue, window, cx);
+                        this.work_on_as(issue, Some(provider), window, cx);
                     }
                 })
                 .ok();
@@ -1389,42 +2577,214 @@ impl Workspace {
         .detach();
     }
 
-    /// Review with Claude for several PRs picked together: each in a tab of
-    /// its own (or the review it has), after asking, since each runs claude.
-    fn review_many(&mut self, prs: Vec<PrItem>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Review for several PRs picked together: each in a tab of
+    /// its own (or the review it has), after asking.
+    fn review_many(&mut self, prs: Vec<PrItem>, provider: crate::agent::Provider, window: &mut Window, cx: &mut Context<Self>) {
         if prs.len() == 1 {
-            return self.review_pr(prs[0].clone(), window, cx);
+            let pr = &prs[0];
+            self.review_subject_as(crate::launch::Subject { id: pr.id.clone(), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone() }, Some(provider), None, None, window, cx);
+            return;
         }
         let list: Vec<String> = prs.iter().map(|p| format!("{}#{} {}", p.repo_name, p.number, p.title)).collect();
-        let detail = format!("{}\n\nEach runs Claude Code in a tab of its own. A PR with a review already open shows that one.", list.join("\n"));
+        let detail = format!("{}\n\nEach runs {} in a tab of its own. A PR with a review already open shows that one.", list.join("\n"), provider.label());
         let answer = window.prompt(gpui::PromptLevel::Info, &format!("Start {} reviews?", prs.len()), Some(&detail), &["Start Reviews", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |this, window, cx| {
                     for pr in prs {
-                        this.review_pr(pr, window, cx);
+                        this.review_subject_as(crate::launch::Subject { id: pr.id.clone(), repo: pr.repo.clone(), number: pr.number, title: pr.title.clone(), url: pr.url.clone() }, Some(provider), None, None, window, cx);
                     }
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    // MARK: Updates
+
+    /// Checks for a newer GPUI release 15 seconds after launch and every 6 hours
+    /// thereafter, on signed release `.app` bundles only (never dev builds).
+    pub fn start_app_updater(cx: &mut gpui::App) {
+        if crate::updater::is_dev_build() {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
+            loop {
+                let found = cx.background_executor().spawn(async move { crate::updater::check() }).await;
+                if let Ok(Some(info)) = found {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info));
+                    let _ = cx.update(|cx| cx.refresh_windows());
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn update_pill(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        match crate::updater::state() {
+            crate::updater::UpdateState::Available(info) => {
+                let label = format!("Update {}", info.version);
+                let clicked = info.clone();
+                Some(
+                    div()
+                        .id("title-update-pill")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .bg(theme.good().opacity(0.18))
+                        .text_color(theme.good())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.good().opacity(0.28)))
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Install the latest Gannin GPUI update".into())).into())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.prompt_update(clicked.clone(), window, cx);
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                )
+            }
+            crate::updater::UpdateState::Installing(stage) => Some(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .bg(theme.blue().opacity(0.16))
+                    .text_color(theme.blue())
+                    .child(stage)
+                    .into_any_element(),
+            ),
+            crate::updater::UpdateState::Idle | crate::updater::UpdateState::Checking => None,
+        }
+    }
+
+    fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(crate::updater::state(), crate::updater::UpdateState::Checking | crate::updater::UpdateState::Installing(_)) {
+            return;
+        }
+        crate::updater::set_state(crate::updater::UpdateState::Checking);
+        cx.refresh_windows();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::updater::check() }).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(info)) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info.clone()));
+                    cx.refresh_windows();
+                    this.prompt_update(info, window, cx);
+                }
+                Ok(None) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Idle);
+                    cx.refresh_windows();
+                    let (ver, _) = crate::updater::current_version();
+                    let _ = window.prompt(gpui::PromptLevel::Info, "You're up to date", Some(&format!("Gannin {ver} is the latest GPUI release.")), &["OK"], cx);
+                }
+                Err(error) => {
+                    crate::updater::set_state(crate::updater::UpdateState::Idle);
+                    cx.refresh_windows();
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't check for updates", Some(&error), &["OK"], cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_update(&mut self, info: crate::updater::UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let heading = if info.title.is_empty() {
+            format!("Gannin {} is available", info.version)
+        } else {
+            format!("Gannin {} — {}", info.version, info.title)
+        };
+        let mut detail = String::new();
+        if !info.notes.trim().is_empty() {
+            let trimmed: String = info.notes.trim().chars().take(1200).collect();
+            detail.push_str(&trimmed);
+            if info.notes.trim().len() > 1200 {
+                detail.push_str("\n…");
+            }
+            detail.push_str("\n\n");
+        }
+        if cfg!(target_os = "macos") {
+            detail.push_str("Downloads Gannin-GPUI, verifies its SHA-256 checksum and Developer ID signature, replaces Gannin.app, and relaunches.");
+        } else {
+            detail.push_str("Opens the Linux release download for your architecture in your browser.");
+        }
+        let primary = if cfg!(target_os = "macos") { "Install & Relaunch" } else { "Download" };
+        let answer = window.prompt(gpui::PromptLevel::Info, &heading, Some(&detail), &[primary, "Later"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if cfg!(target_os = "macos") {
+                    this.install_update(info, window, cx);
+                } else {
+                    cx.open_url(&crate::updater::download_url_for_platform(&info));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, info: crate::updater::UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
+        crate::updater::set_state(crate::updater::UpdateState::Installing("Downloading…".into()));
+        cx.refresh_windows();
+        let info_run = info.clone();
+        let task = cx.background_executor().spawn(async move {
+            crate::updater::install_and_relaunch(&info_run, |stage| {
+                crate::updater::set_state(crate::updater::UpdateState::Installing(stage.to_string()));
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // Refresh the titlebar stage pill while the background install progresses.
+            let watcher = cx.spawn(async move |cx| {
+                let mut last = crate::updater::state();
+                while matches!(last, crate::updater::UpdateState::Installing(_)) {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    let cur = crate::updater::state();
+                    if cur != last {
+                        last = cur;
+                        let _ = cx.update(|_, cx| cx.refresh_windows());
+                    }
+                }
+            });
+            let result = task.await;
+            drop(watcher);
+            let _ = this.update_in(cx, |_, window, cx| {
+                if let Err(error) = result {
+                    crate::updater::set_state(crate::updater::UpdateState::Available(info));
+                    cx.refresh_windows();
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't install update", Some(&error), &["OK"], cx);
+                }
+            });
         })
         .detach();
     }
 
     // MARK: The schedule
 
-    /// The schedule's clock: every half minute while the app is open, in
-    /// the first window only.
-    fn start_scheduler(&mut self, cx: &mut Context<Self>) {
-        self._scheduler = Some(cx.spawn(async move |this, cx| loop {
+    /// Starts one app-level 30-second scheduler loop, independent of which
+    /// window slots happen to be open (e.g., when slot 0 was closed and only
+    /// `state-<n>.json` windows were restored).
+    pub fn start_app_scheduler(cx: &mut gpui::App) {
+        let mut sched = crate::schedule::Schedule::load();
+        let before = sched.readiness.len();
+        sched.readiness.retain(|_, r| r.state != "scouting");
+        if sched.readiness.len() != before {
+            sched.save();
+        }
+        cx.spawn(async move |cx| loop {
             cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
-            let Some(window) = this.update(cx, |this, _| this.window_handle).ok().flatten() else { return };
-            if window.update(cx, |_, window, cx| {
-                this.update(cx, |this, cx| this.schedule_tick(window, cx)).ok();
-            }).is_err() {
-                return;
+            let first = cx.update(|cx| cx.windows().into_iter().find_map(|w| w.downcast::<Workspace>()));
+            if let Some(handle) = first {
+                let _ = handle.update(cx, |ws, window, cx| ws.schedule_tick(window, cx));
             }
-        }));
+        })
+        .detach();
     }
 
     /// Starts what's due, marks what was missed, moves sequences on, lets
@@ -1463,7 +2823,8 @@ impl Workspace {
             // The first tick after launch: anything whose time passed while
             // the app was closed is missed, never caught up. After that, an
             // item held for its decisions starts late, once it's ready.
-            let first_tick = self.schedule_ticks == 0;
+            static FIRST_TICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            let first_tick = FIRST_TICK.swap(false, std::sync::atomic::Ordering::Relaxed);
             let ready = |sched: &Schedule, id: &str| sched.readiness.get(id).is_some_and(|r| r.is_ready());
             // Issue starts.
             for i in 0..sched.starts.len() {
@@ -1477,7 +2838,7 @@ impl Workspace {
                         sched.note(&start.id, &start.issue.label(), "missed", "The app wasn't open.");
                     }
                     Some(_) if ready(&sched, &start.issue.id) => {
-                        let run = self.start_scheduled(&start.issue, gap, window, cx, now, &sched);
+                        let run = self.start_scheduled(&start.issue, start.provider, start.model.clone(), gap, window, cx, now, &sched);
                         let outcome = if matches!(run, RunState::Started { .. }) { "started" } else { "failed" };
                         sched.note(&start.id, &start.issue.label(), outcome, "");
                         sched.starts[i].run = run;
@@ -1515,7 +2876,7 @@ impl Workspace {
                 }
                 let Some(next) = (0..seq.items.len()).find(|&n| seq.runs[n] == RunState::Waiting && ready(&sched, &seq.items[n].id)) else { continue };
                 let item = seq.items[next].clone();
-                seq.runs[next] = self.start_scheduled(&item, gap, window, cx, now, &sched);
+                seq.runs[next] = self.start_scheduled(&item, seq.provider, seq.model.clone(), gap, window, cx, now, &sched);
                 // A failed item pauses the sequence, so later ones don't pile up.
                 if matches!(seq.runs[next], RunState::Failed { .. }) {
                     seq.paused = true;
@@ -1535,7 +2896,7 @@ impl Workspace {
                 }
                 match due(crate::schedule::at(today, prompt.start), now) {
                     Some(true) => {
-                        let started = self.start_prompt(&prompt.name, &prompt.text, window, cx);
+                        let started = self.start_prompt(&prompt, window, cx);
                         sched.prompts[i].last = Some(today);
                         sched.note(&prompt.id, &prompt.name, if started { "started" } else { "failed" }, "");
                     }
@@ -1546,11 +2907,11 @@ impl Workspace {
                     None => {}
                 }
             }
-            // A review window: one more review of a PR asked of you, up to
-            // the number at once.
-            if let Some(open) = sched.window_now(chrono::Local::now()) {
-                let open = open.id.clone();
-                self.fill_review_window(&open, sched.settings.reviews_at_once, gap, window, cx);
+            // Review windows: one more review of a PR asked of you whose harness
+            // has an active review window now, up to the number at once.
+            let active_windows: Vec<crate::schedule::ReviewWindow> = sched.windows_now(chrono::Local::now()).into_iter().cloned().collect();
+            if !active_windows.is_empty() {
+                self.fill_review_window(sched.settings.reviews_at_once, gap, &active_windows, window, cx);
             }
         }
         if sched != before {
@@ -1566,14 +2927,39 @@ impl Workspace {
 
     /// Starts a scheduled issue unattended, with what scouting it found and
     /// the decisions made in its brief.
-    fn start_scheduled(&mut self, issue: &crate::schedule::IssueRef, gap: u32, window: &mut Window, cx: &mut Context<Self>, now: chrono::DateTime<chrono::Utc>, sched: &crate::schedule::Schedule) -> crate::schedule::RunState {
+    #[allow(clippy::too_many_arguments)]
+    fn start_scheduled(&mut self, issue: &crate::schedule::IssueRef, provider: Option<crate::agent::Provider>, model: Option<String>, gap: u32, window: &mut Window, cx: &mut Context<Self>, now: chrono::DateTime<chrono::Utc>, sched: &crate::schedule::Schedule) -> crate::schedule::RunState {
         use crate::schedule::RunState;
-        let Some(item) = self.issues.read(cx).issue(&issue.id) else {
-            return RunState::Failed { reason: "The issue isn't in this window's org.".into(), at: now };
+        let find_issue = |ws: &Workspace, cx: &App| ws.issues.read(cx).issue(&issue.id);
+        let item = find_issue(self, cx).or_else(|| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|w| w.downcast::<Workspace>())
+                .find_map(|w| w.read(cx).ok().and_then(|ws| find_issue(ws, cx)))
+        });
+        let Some(item) = item else {
+            return RunState::Failed { reason: "The issue isn't in any open window's org.".into(), at: now };
         };
-        self.prepared = sched.readiness.get(&issue.id).map(|r| r.brief());
-        let started = self.work_on_with(item, Some(gap), window, cx);
-        self.prepared = None;
+        let prepared = sched.readiness.get(&issue.id).map(|r| r.brief());
+        let repo = item.repo.clone();
+        let started = match self.better_window(|ws| ws.review_fit(&repo), cx) {
+            // Where its harness runs: another window's server.
+            Some(other) => other
+                .update(cx, |ws, window, cx| {
+                    ws.prepared = prepared;
+                    let started = ws.work_on_with_agent(item, provider, model, Some(gap), window, cx);
+                    ws.prepared = None;
+                    started
+                })
+                .ok()
+                .flatten(),
+            None => {
+                self.prepared = prepared;
+                let started = self.work_on_with_agent(item, provider, model, Some(gap), window, cx);
+                self.prepared = None;
+                started
+            }
+        };
         match started {
             Some(launch) => RunState::Started { launch, at: now },
             None => RunState::Failed { reason: "It already has a session, or no harness covers its repo.".into(), at: now },
@@ -1588,13 +2974,17 @@ impl Workspace {
             if self.scouting.len() >= 2 {
                 break;
             }
-            let Some(harness) = self.harness_for(&issue.repo) else { continue };
-            let path = crate::launch::harness_path(&org, &harness);
+            // Where the session it prepares would run: a server's harness
+            // open in another window first.
+            let elsewhere = self.better_window(|ws| ws.review_fit(&issue.repo), cx).and_then(|w| w.read(cx).ok().and_then(|ws| ws.place_for(&issue.repo)));
+            let Some((server, path)) = elsewhere.or_else(|| self.place_for(&issue.repo)) else { continue };
+            let _ = &org;
+            let (provider, model) = sched.scout_prefs(&issue.id);
             sched.readiness.insert(issue.id.clone(), crate::schedule::Readiness { state: "scouting".into(), ..Default::default() });
             self.scouting.insert(issue.id.clone());
             let id = issue.id.clone();
             cx.spawn(async move |this, cx| {
-                let found = cx.background_executor().spawn(async move { crate::schedule::scout(&path, &issue) }).await;
+                let found = cx.background_executor().spawn(async move { crate::schedule::scout(&path, &issue, server.as_ref(), provider, model.as_deref()) }).await;
                 let mut sched = crate::schedule::Schedule::load();
                 sched.readiness.insert(id.clone(), found);
                 sched.save();
@@ -1684,48 +3074,172 @@ impl Workspace {
         .detach();
     }
 
-    /// Starts one review of an open PR where you're a requested reviewer
-    /// and none has been started, while fewer than `at_once` are running.
-    fn fill_review_window(&mut self, from: &str, at_once: usize, gap: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(org) = self.org.clone() else { return };
-        let Some(me) = self.viewer.as_ref().map(|v| v.login.clone()) else { return };
-        let running = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                let s = s.read(cx);
-                s.state != State::Ended && s.launch.as_ref().is_some_and(|l| l.flow == crate::launch::Flow::Review && l.unattended.is_some())
-            })
-            .count();
+    /// Starts one review of an open PR where you're a requested reviewer,
+    /// none has been started, and its harness has an active review window,
+    /// while fewer than `at_once` are running.
+    fn fill_review_window(&mut self, at_once: usize, gap: u32, windows: &[crate::schedule::ReviewWindow], window: &mut Window, cx: &mut Context<Self>) {
+        // Check every org currently open across all windows (preferring server windows).
+        let mut orgs: Vec<(String, String)> = Vec::new();
+        let fallback_viewer = crate::auth::saved_viewer().map(|v| v.login);
+        let mut push_org = |org: Option<&str>, viewer: Option<&str>| {
+            let Some(org) = org else { return };
+            let Some(me) = viewer.or(fallback_viewer.as_deref()) else { return };
+            if !orgs.iter().any(|(o, _)| o.eq_ignore_ascii_case(org)) {
+                orgs.push((org.to_string(), me.to_string()));
+            }
+        };
+        for h in cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()) {
+            if let Ok(ws) = h.read(cx) {
+                if ws.on_server() {
+                    push_org(ws.org.as_deref(), ws.viewer.as_ref().map(|v| v.login.as_str()));
+                }
+            }
+        }
+        push_org(self.org.as_deref(), self.viewer.as_ref().map(|v| v.login.as_str()));
+        for h in cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()) {
+            if let Ok(ws) = h.read(cx) {
+                push_org(ws.org.as_deref(), ws.viewer.as_ref().map(|v| v.login.as_str()));
+            }
+        }
+        if orgs.is_empty() {
+            return;
+        }
+        // Running in any window: a review it starts may go to another.
+        let counts = |sessions: &[Entity<SessionPage>], cx: &App| sessions.iter().filter(|s| s.read(cx).is_active_unattended_review(cx)).count();
+        let own = window.window_handle();
+        let others: usize = cx
+            .windows()
+            .into_iter()
+            .filter(|h| *h != own)
+            .filter_map(|h| h.downcast::<Workspace>())
+            .filter_map(|h| h.read(cx).ok().map(|ws| counts(&ws.sessions, cx)))
+            .sum();
+        let running = counts(&self.sessions, cx) + others;
         if running >= at_once {
             return;
         }
         let reviewed: Vec<String> = crate::launch::saved().into_iter().filter(|l| l.flow == crate::launch::Flow::Review).filter_map(|l| l.subject.map(|s| s.id)).collect();
-        let Ok(prs) = crate::prs::load(&org) else { return };
-        let next = prs.into_iter().find(|p| {
-            p.state == PrState::Open && !p.draft && !reviewed.contains(&p.id) && p.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(&me))
+        let next = orgs.into_iter().find_map(|(org, me)| {
+            let prs = crate::prs::load(&org).ok()?;
+            prs.into_iter().find_map(|p| {
+                if p.state != PrState::Open || p.draft || reviewed.contains(&p.id) || !p.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(&me)) {
+                    return None;
+                }
+                let (target, harness) = self.review_target(&p.repo, cx)?;
+                let win = crate::schedule::ReviewWindow::pick(windows, &harness)?;
+                if !win.allows_pr(p.author_is_bot, p.author.as_deref()) {
+                    return None;
+                }
+                Some((p, target, win.provider, win.model.clone(), win.id.clone()))
+            })
         });
-        if let Some(pr) = next {
-            self.review_pr_with(pr, Some((gap, from.to_string())), window, cx);
+        // In the window that suits it (a server's, where its harness is
+        // there), not this one's folder, which may be on this Mac.
+        if let Some((pr, target, provider, model, win_id)) = next {
+            let subject = crate::launch::Subject { id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url };
+            let here = self.window_handle.and_then(|h| h.downcast::<Workspace>());
+            cx.defer(move |cx| {
+                let Some(target) = target.or(here) else { return };
+                let _ = target.update(cx, |workspace, window, cx| workspace.review_subject_with(subject, provider, model, Some(gap), Some(win_id), None, window, cx));
+            });
         }
     }
 
     /// A recurring prompt, as an Ask started by the schedule. Whether it
     /// started.
-    fn start_prompt(&mut self, name: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        use crate::launch::{self, Flow, Launch};
-        let (Some(org), Some(harness)) = (self.org.clone(), self.project.clone().or_else(|| self.projects.first().map(|p| p.id.clone()))) else { return false };
-        let mut launch = Launch::new(Flow::Ask, name.to_string(), &org, &harness, String::new(), None);
+    fn start_prompt(&mut self, prompt: &crate::schedule::Prompt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(org) = self.org.clone() else { return false };
+        let preferred = prompt.source_harness.as_deref().and_then(|sh| self.projects.iter().find(|p| p.id.eq_ignore_ascii_case(sh)).map(|p| p.id.clone()));
+        let Some(harness) = preferred.or_else(|| self.project.clone()).or_else(|| self.projects.first().map(|p| p.id.clone())) else { return false };
+        // In a window with the same harness on a server, when this one's
+        // folder is on this Mac.
+        let fit = |ws: &Workspace| (ws.org.as_deref() == Some(org.as_str()) && ws.projects.iter().any(|p| p.id.eq_ignore_ascii_case(&harness))).then(|| (true, ws.on_server()));
+        if let Some(other) = self.better_window(fit, cx) {
+            let prompt = prompt.clone();
+            return other.update(cx, |ws, window, cx| ws.start_prompt_in(&prompt, &org, &harness, window, cx)).unwrap_or(false);
+        }
+        self.start_prompt_in(prompt, &org, &harness, window, cx)
+    }
+
+    /// A recurring prompt, started in this window's harness.
+    fn start_prompt_in(&mut self, prompt: &crate::schedule::Prompt, org: &str, harness: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::launch::{self, Flow};
+        let (org, harness) = (org.to_string(), harness.to_string());
+        let mut launch = self.new_launch(Flow::Ask, prompt.name.clone(), &org, &harness, String::new(), None);
+        if let Some(provider) = prompt.provider {
+            launch.provider = provider;
+        }
+        launch.model = prompt.model.clone();
         launch.branch = format!("ask-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..8].to_lowercase());
         launch.unattended = Some(crate::schedule::Schedule::load().settings.gap_minutes);
-        let mut brief = launch::ask_brief(name, &harness, &launch.harness_path, &launch.branch);
+        let mut brief = launch::ask_brief(&prompt.name, &harness, &launch.harness_path, &launch.branch);
         brief.push_str(crate::schedule::UNATTENDED);
-        let prompt = launch::ask_prompt(text, &launch.branch);
+        let write_context = |launch: &launch::Launch, org: &str, name: &str| {
+            let context = launch.dir().join("context");
+            let _ = std::fs::create_dir_all(&context);
+            let _ = std::fs::write(context.join("README.md"), format!("# {org}\n\nStarted by the schedule: {name}.\n"));
+        };
+        let Some(source_path) = prompt.source_prompt.clone() else {
+            let ask = launch::ask_prompt(&prompt.text, &launch.branch);
+            write_context(&launch, &org, &prompt.name);
+            self.start_launch(launch, &brief, &ask, false, window, cx);
+            return true;
+        };
+        let source_repo = prompt.source_harness.clone().unwrap_or_else(|| harness.clone());
+        let local_harness = launch.server.is_none().then(|| launch.harness_path.clone());
+        let prompt_id = prompt.id.clone();
+        let prompt_name = prompt.name.clone();
+        let extra_text = prompt.text.clone();
+        let branch = launch.branch.clone();
+        let on_server = launch.server.is_some();
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn({
+                    let org = org.clone();
+                    let source_repo = source_repo.clone();
+                    let source_path = source_path.clone();
+                    async move { crate::schedule::resolve_harness_prompt(&org, &source_repo, &source_path, local_harness.as_deref()) }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let message = match resolved {
+                    Some(resolved) => crate::schedule::combine_prompt(&resolved.body, &resolved.skills, &extra_text, &prompt_name, &branch),
+                    None if on_server => {
+                        let fallback = format!("Read and follow the harness prompt at `{source_path}`.");
+                        crate::schedule::combine_prompt(&fallback, &[], &extra_text, &prompt_name, &branch)
+                    }
+                    None => {
+                        let mut fresh = crate::schedule::Schedule::load();
+                        fresh.note(&prompt_id, &prompt_name, "failed", &format!("Couldn't read `{source_path}` from {source_repo}."));
+                        fresh.save();
+                        return;
+                    }
+                };
+                let ask = launch::ask_prompt(&message, &branch);
+                write_context(&launch, &org, &prompt_name);
+                this.start_launch(launch, &brief, &ask, false, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// Map the System: claude writes the harness's architecture documents
+    /// from the code, in this window's harness, and asks before opening a
+    /// pull request with them.
+    fn map_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::launch::{self, Flow};
+        let (Some(org), Some(harness)) = (self.org.clone(), self.project.clone().or_else(|| self.projects.first().map(|p| p.id.clone()))) else { return };
+        let mut launch = self.new_launch(Flow::Ask, "Map the System".to_string(), &org, &harness, String::new(), None);
+        launch.branch = format!("map-system-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..4].to_lowercase());
+        let brief = launch::map_brief(&org, &harness, &launch.harness_path, &launch.branch);
+        let prompt = launch::map_prompt(&launch.branch);
         let context = launch.dir().join("context");
         let _ = std::fs::create_dir_all(&context);
-        let _ = std::fs::write(context.join("README.md"), format!("# {org}\n\nStarted by the schedule: {name}.\n"));
+        let _ = std::fs::write(context.join("README.md"), format!("# {org}\n\nMapping the system: the code is in the harness's projects/ clones.\n"));
         self.start_launch(launch, &brief, &prompt, false, window, cx);
-        true
     }
 
     /// Add to Schedule: the issues as a sequence from the next half hour,
@@ -1760,7 +3274,8 @@ impl Workspace {
                 }
                 // Then when: the sheet shows what's on, and where these land.
                 let name = epic_name.clone().unwrap_or_else(|| if items.len() == 1 { items[0].label() } else { format!("{} issues", items.len()) });
-                let sheet = cx.new(|cx| crate::schedule_sheet::ScheduleSheet::new(name, items, window, cx));
+                let harness = this.harness_for(&items[0].repo);
+                let sheet = cx.new(|cx| crate::schedule_sheet::ScheduleSheet::new(name, items, harness, window, cx));
                 let subscription = cx.subscribe_in(&sheet, window, |this, _, _: &crate::schedule_sheet::SheetEvent, window, cx| {
                     this.schedule_sheet = None;
                     // Scouting starts as soon as it's scheduled.
@@ -1785,10 +3300,9 @@ impl Workspace {
         let now = chrono::Utc::now();
         if let Some(i) = sched.starts.iter().position(|s| s.id == id) {
             let start = sched.starts[i].clone();
-            sched.starts[i].run = match self.issues.read(cx).issue(&start.issue.id).and_then(|issue| self.work_on_with(issue, Some(gap), window, cx)) {
-                Some(launch) => RunState::Started { launch, at: now },
-                None => RunState::Failed { reason: "It already has a session, or isn't in this window's org.".into(), at: now },
-            };
+            // As the schedule starts it: where its harness runs.
+            let run = self.start_scheduled(&start.issue, start.provider, start.model.clone(), gap, window, cx, now, &sched);
+            sched.starts[i].run = run;
             sched.note(id, &start.issue.label(), "started", "Run Now");
         } else if let Some(i) = sched.sequences.iter().position(|q| q.id == id) {
             let mut seq = sched.sequences[i].clone();
@@ -1796,16 +3310,13 @@ impl Workspace {
             // Missed or failed items go again; else the next waiting one.
             if let Some(next) = seq.runs.iter().position(|r| matches!(r, RunState::Waiting | RunState::Missed { .. } | RunState::Failed { .. })) {
                 let item = seq.items[next].clone();
-                seq.runs[next] = match self.issues.read(cx).issue(&item.id).and_then(|issue| self.work_on_with(issue, Some(gap), window, cx)) {
-                    Some(launch) => RunState::Started { launch, at: now },
-                    None => RunState::Failed { reason: "It already has a session, or isn't in this window's org.".into(), at: now },
-                };
+                seq.runs[next] = self.start_scheduled(&item, seq.provider, seq.model.clone(), gap, window, cx, now, &sched);
                 seq.paused = false;
                 sched.note(id, &item.label(), "started", "Run Now");
             }
             sched.sequences[i] = seq;
         } else if let Some(p) = sched.prompts.iter().find(|p| p.id == id).cloned() {
-            let started = self.start_prompt(&p.name, &p.text, window, cx);
+            let started = self.start_prompt(&p, window, cx);
             sched.note(id, &p.name, if started { "started" } else { "failed" }, "Run Now");
         }
         sched.save();
@@ -1820,12 +3331,22 @@ impl Workspace {
 
     /// New Plan, New Ask or New Quick Change; a plan can be for an issue.
     fn open_form(&mut self, flow: crate::launch::Flow, issue: Option<IssueItem>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_form_with_provider(flow, issue, None, window, cx);
+    }
+
+    fn open_form_with_provider(&mut self, flow: crate::launch::Flow, issue: Option<IssueItem>, provider: Option<crate::agent::Provider>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::launch_form::{FormEvent, LaunchForm};
         if self.projects.is_empty() {
             return Self::no_harness(window, cx);
         }
         let projects = self.projects.clone();
-        let form = cx.new(|cx| LaunchForm::new(flow, projects, issue, window, cx));
+        let form = cx.new(|cx| {
+            let mut form = LaunchForm::new(flow, projects, issue, window, cx);
+            if let Some(provider) = provider {
+                form.set_provider(provider);
+            }
+            form
+        });
         let subscription = cx.subscribe_in(&form, window, |this, _, event: &FormEvent, window, cx| {
             this.launch_form = None;
             if let FormEvent::Start(started) = event {
@@ -1950,7 +3471,7 @@ impl Workspace {
     }
 
     fn start_from_form(&mut self, started: &crate::launch_form::Started, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::launch::{self, Flow, Launch, Subject};
+        use crate::launch::{self, Flow, Subject};
         let Some(org) = self.org.clone() else { return };
         let harness = started.harness.clone();
         match started.flow {
@@ -1959,13 +3480,29 @@ impl Workspace {
                 let slug = launch::slug(&topic, 40);
                 let branch = format!("plan-{}", if slug.is_empty() { "plan" } else { slug.as_str() });
                 let subject = started.issue.as_ref().map(|i| Subject { id: i.id.clone(), repo: i.repo.clone(), number: i.number, title: i.title.clone(), url: i.url.clone() });
-                let launch = Launch::new(Flow::Plan, format!("Plan: {}", launch::short_title(&topic)), &org, &harness, branch.clone(), subject);
+                let mut launch = self.new_launch(Flow::Plan, format!("Plan: {}", launch::short_title(&topic)), &org, &harness, branch.clone(), subject);
+                launch.provider = started.provider;
                 let mut brief = format!("# Planning: {topic}\n\n");
                 let reference = started.issue.as_ref().map(|i| (format!("{}#{}", i.repo, i.number), i.number, i.repo.clone()));
                 if let Some(issue) = &started.issue {
                     brief.push_str(&format!("Planning {}#{}: {}\n", issue.repo, issue.number, issue.title));
                 }
-                let mut prompt = launch::planning_prompt(&topic, &branch, reference.as_ref().map(|(r, n, repo)| (r.as_str(), *n, repo.as_str())));
+                // The documents shared: copied beside the session, and into
+                // its docs/ folder by the start script.
+                let mut docs: Vec<crate::planning::Doc> = Vec::new();
+                if !started.docs.is_empty() {
+                    let folder = launch.dir().join("docs");
+                    let _ = std::fs::create_dir_all(&folder);
+                    for (path, commit) in &started.docs {
+                        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                        if std::fs::copy(path, folder.join(&name)).is_ok() {
+                            docs.push(crate::planning::Doc { name, commit: *commit });
+                        }
+                    }
+                    crate::planning::save_docs(&launch.dir(), &docs);
+                    brief.push_str(&format!("\nShared with the room: {}\n", docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
+                }
+                let mut prompt = launch::planning_prompt(&topic, &branch, reference.as_ref().map(|(r, n, repo)| (r.as_str(), *n, repo.as_str())), started.size, &docs);
                 if !started.extra.is_empty() {
                     prompt.push_str("\n\n");
                     prompt.push_str(&started.extra);
@@ -1974,7 +3511,8 @@ impl Workspace {
             }
             Flow::Ask => {
                 let title = launch::short_title(&started.text);
-                let mut launch = Launch::new(Flow::Ask, format!("Ask: {title}"), &org, &harness, String::new(), None);
+                let mut launch = self.new_launch(Flow::Ask, format!("Ask: {title}"), &org, &harness, String::new(), None);
+                launch.provider = started.provider;
                 launch.branch = format!("ask-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..8].to_lowercase());
                 let brief = launch::ask_brief(&title, &harness, &launch.harness_path, &launch.branch);
                 let prompt = launch::ask_prompt(&started.text, &launch.branch);
@@ -1990,7 +3528,8 @@ impl Workspace {
             Flow::QuickChange => {
                 let Some(repo) = started.repo.clone() else { return };
                 let title = if started.extra.is_empty() { launch::short_title(&started.text) } else { started.extra.clone() };
-                let mut launch = Launch::new(Flow::QuickChange, format!("Quick change: {title}"), &org, &harness, String::new(), None);
+                let mut launch = self.new_launch(Flow::QuickChange, format!("Quick change: {title}"), &org, &harness, String::new(), None);
+                launch.provider = started.provider;
                 let hex = launch.id[..4].to_lowercase();
                 let slug = launch::slug(&title, 32);
                 launch.branch = if slug.is_empty() { format!("quick-{hex}") } else { format!("quick-{slug}-{hex}") };
@@ -2007,11 +3546,11 @@ impl Workspace {
     }
 
     /// Plan This: the New Plan form for the issue; or its planning session.
-    fn plan_issue(&mut self, issue: IssueItem, window: &mut Window, cx: &mut Context<Self>) {
+    fn plan_issue_as(&mut self, issue: IssueItem, provider: Option<crate::agent::Provider>, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_session(&issue.id, crate::launch::Flow::Plan, window, cx) {
             return;
         }
-        self.open_form(crate::launch::Flow::Plan, Some(issue), window, cx);
+        self.open_form_with_provider(crate::launch::Flow::Plan, Some(issue), provider, window, cx);
     }
 
     /// Explain: Claude explains the PR in plain terms, as an Ask session
@@ -2044,7 +3583,7 @@ impl Workspace {
             let work = cx
                 .background_executor()
                 .spawn(async move {
-                    let live = login.is_some().then(auth::token).flatten().and_then(|token| work::load_live(&token, login.clone()).ok());
+                    let live = login.is_some().then(auth::token).flatten().and_then(|token| work::load_live(&token).ok());
                     live.unwrap_or_else(|| work::load(&loaded, login))
                 })
                 .await;
@@ -2105,7 +3644,7 @@ impl Workspace {
         self.sync.progress = Default::default();
         let progress = self.sync.progress.clone();
         let options = crate::sync::Options {
-            lookback_days: self.sync.prefs.lookback_days.unwrap_or_else(crate::sync::gannin_lookback_days),
+            lookback_days: self.sync.prefs.lookback_days.unwrap_or_else(crate::sync::default_lookback_days),
             full_every: chrono::Duration::hours(self.sync.prefs.full_hours.max(1) as i64),
         };
         cx.notify();
@@ -2166,6 +3705,11 @@ impl Workspace {
                 Page::Scorecard(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Activity(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Harness(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::HarnessFiles(page) => page.update(cx, |page, cx| page.reload(false, cx)),
+                Page::AgentMetrics(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Releases(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.reload(cx)),
                 _ => {}
             }
         }
@@ -2174,8 +3718,8 @@ impl Workspace {
         }
     }
 
-    /// "Synced 3m ago", "Syncing", or why it isn't; a click opens the sync
-    /// popover.
+    /// "Synced 3m ago", "Syncing", or why it isn't, in the status bar; a
+    /// click shows or hides the Sync panel (Sync Now is in it).
     fn sync_button(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let last = self.org.as_deref().and_then(crate::sync::last_synced);
         let label: String = if self.sync.running {
@@ -2201,22 +3745,17 @@ impl Workspace {
                     .id("sync")
                     .px_2()
                     .py_0p5()
-                    .mr_2()
                     .rounded_md()
                     .text_xs()
                     .cursor_pointer()
                     .text_color(if self.sync.error.is_some() { theme.critical() } else { theme.secondary })
                     .when(open, |d| d.bg(theme.row_selected))
                     .hover(|s| s.bg(theme.row_selected))
+                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Sync  ⌘4, ⌘R syncs now".into())).into())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        // A second click closes the panel it opened.
-                        if this.sync.open {
-                            this.sync.open = false;
-                            cx.notify();
-                        } else {
-                            this.refresh(cx);
-                        }
+                        this.sync.open = !this.sync.open;
+                        cx.notify();
                     }))
                     .child(label)
                     .when_some(fraction.filter(|_| self.sync.running), |d, f| {
@@ -2231,11 +3770,29 @@ impl Workspace {
         (!steps.is_empty()).then(|| steps.iter().map(|s| s.fraction()).sum::<f32>() / steps.len() as f32)
     }
 
-    /// A refresh by hand (the sync button, Command-R): syncs now and shows
-    /// the Sync panel. The background syncs leave it as it is.
+    /// The sync button: syncs now and shows the Sync panel. The background
+    /// syncs and Command-R leave it as it is.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.sync.open = true;
         self.sync_now(None, false, cx);
+        self.refresh_runs(cx);
+        cx.notify();
+    }
+
+    /// Fetches the workflow runs for every CI tab now, whatever their age.
+    fn refresh_runs(&mut self, cx: &mut Context<Self>) {
+        for page in self.pages() {
+            if let Page::Ci(page) = page {
+                page.update(cx, |page, cx| page.sync_runs(true, cx));
+            }
+        }
+    }
+
+    /// Command-R (View › Refresh): syncs now in the background, the panel
+    /// left as it is; the sync button's bar shows it going, and red if it fails.
+    fn refresh_quietly(&mut self, cx: &mut Context<Self>) {
+        self.sync_now(None, false, cx);
+        self.refresh_runs(cx);
         cx.notify();
     }
 
@@ -2264,6 +3821,22 @@ impl Workspace {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().flex_1().text_color(theme.secondary).child("Sync"))
+                    .child(
+                        div()
+                            .id("sync-now")
+                            .mr_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(self.sync.running, |d| d.opacity(0.5))
+                            .hover(|s| s.bg(theme.row_selected))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx)))
+                            .child(if self.sync.running { "Syncing" } else { "Sync Now" }),
+                    )
                     .child(
                         div()
                             .id("close-sync")
@@ -2352,10 +3925,10 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
-        let lookback = prefs.lookback_days.unwrap_or_else(crate::sync::gannin_lookback_days);
+        let lookback = prefs.lookback_days.unwrap_or_else(crate::sync::default_lookback_days);
         let step = |id: &'static str, label: &'static str, by: i64| {
             chip(id.into(), label.into(), false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let now = this.sync.prefs.lookback_days.unwrap_or_else(crate::sync::gannin_lookback_days);
+                let now = this.sync.prefs.lookback_days.unwrap_or_else(crate::sync::default_lookback_days);
                 this.sync.prefs.lookback_days = Some((now + by).clamp(1, 90));
                 this.persist(cx);
                 cx.notify();
@@ -2565,8 +4138,10 @@ impl Workspace {
             self.viewer = viewer;
             let me = self.viewer.as_ref().map(|v| v.login.clone());
             for page in self.pages() {
-                if let Page::Prs(page) = page {
-                    page.update(cx, |page, cx| page.set_me(me.clone(), cx));
+                match page {
+                    Page::Prs(page) => page.update(cx, |page, cx| page.set_me(me.clone(), cx)),
+                    Page::Scans(page) => page.update(cx, |page, _| page.set_me(me.clone())),
+                    _ => {}
                 }
             }
             // Your Work is read as whoever is signed in.
@@ -2864,11 +4439,11 @@ impl Workspace {
                 format!("{} ({}) in {}", page.title(cx), page.state.label(), page.folder(cx).display())
             })
             .collect();
-        let claude = pages.iter().any(|p| p.read(cx).kind == Kind::Claude);
+        let agent = pages.iter().any(|p| p.read(cx).kind.is_agent());
         lines.push(String::new());
         lines.push("Its process ends. Files it changed and commits it made stay where they are.".into());
-        if claude {
-            lines.push("To pick a Claude Code session up again, run claude --continue in its folder.".into());
+        if agent {
+            lines.push("To pick a session up again, run claude --continue (or agy --continue) in its folder.".into());
         }
         lines.join("\n")
     }
@@ -2876,9 +4451,39 @@ impl Workspace {
     /// Closing the last tab leaves an empty pane, as Zed's does; the window
     /// stays open. A session still running asks first, as ending the tab
     /// ends its process.
+    /// What a pin is kept by: a session's saved key, so it's pinned again
+    /// when it reopens; else the page.
+    fn tab_key(&self, tab: &Tab, cx: &App) -> Option<String> {
+        match tab.nav {
+            Nav::Session(id) => self.session(id, cx).and_then(|p| p.read(cx).saved_key()),
+            nav => serde_json::to_string(&nav).ok(),
+        }
+    }
+
+    fn is_pinned(&self, tab: &Tab, cx: &App) -> bool {
+        self.tab_key(tab, cx).is_some_and(|key| self.pinned.contains(&key))
+    }
+
+    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.tabs.get(index).and_then(|tab| self.tab_key(tab, cx)) else { return };
+        if !self.pinned.remove(&key) {
+            self.pinned.insert(key);
+        }
+        cx.notify();
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A pinned tab stays: unpin it first.
+        if self.tabs.get(index).is_some_and(|tab| self.is_pinned(tab, cx)) {
+            return;
+        }
         let Some(nav) = self.tabs.get(index).map(|tab| tab.nav) else { return };
         if let Nav::Session(id) = nav {
+            // Not while it's moving to a server: the move needs its folder
+            // and the tab is replaced when it's done.
+            if self.session(id, cx).is_some_and(|p| p.read(cx).moving.is_some()) {
+                return;
+            }
             if let Some(review) = self.session(id, cx).and_then(|p| p.read(cx).review()) {
                 return self.close_review(id, review, window, cx);
             }
@@ -2921,12 +4526,13 @@ impl Workspace {
     fn close_review(&mut self, id: u32, review: Entity<crate::review_panel::ReviewPanel>, window: &mut Window, cx: &mut Context<Self>) {
         let (has_result, posted, kept) = review.read(cx).closing();
         let title = self.session(id, cx).map(|p| p.read(cx).title(cx)).unwrap_or_default();
-        let after = "Claude stops. The review, your dismissals and edits stay, and opening the review from the pull request again picks it up where it was.";
+        let agent = self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.provider)).unwrap_or_default().name();
+        let after = format!("{agent} stops. The review, your dismissals and edits stay, and opening the review from the pull request again picks it up where it was.");
         let (message, detail, buttons): (String, String, &[&str]) = if has_result && !posted {
             (
                 format!("Close \u{201c}{title}\u{201d} without posting it?"),
                 format!(
-                    "Claude's review, with {}, hasn't been posted to GitHub.\n\n{after}",
+                    "{agent}'s review, with {}, hasn't been posted to GitHub.\n\n{after}",
                     match kept {
                         0 => "no findings kept".to_string(),
                         1 => "1 finding".to_string(),
@@ -2936,7 +4542,7 @@ impl Workspace {
                 &["Post Review", "Close Review", "Cancel"],
             )
         } else {
-            (format!("Close \u{201c}{title}\u{201d}?"), after.to_string(), &["Close Review", "Cancel"])
+            (format!("Close \u{201c}{title}\u{201d}?"), after, &["Close Review", "Cancel"])
         };
         let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(&detail), buttons, cx);
         let offers_post = buttons.len() == 3;
@@ -2968,12 +4574,13 @@ impl Workspace {
     fn close_work(&mut self, id: u32, work: Entity<crate::work_panel::WorkPanel>, window: &mut Window, cx: &mut Context<Self>) {
         let (notes, merged) = work.read(cx).closing();
         let title = self.session(id, cx).map(|p| p.read(cx).title(cx)).unwrap_or_default();
+        let agent = self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.provider)).unwrap_or_default().name();
         let mut detail = String::new();
         if !notes.is_empty() {
             detail.push_str(&notes.join("\n"));
             detail.push_str("\n\n");
         }
-        detail.push_str("Claude stops. The worktree and its changes stay, and Work on This on the issue picks the session up again.");
+        detail.push_str(&format!("{agent} stops. The worktree and its changes stay, and Work on This on the issue picks the session up again."));
         let buttons: &[&str] = if merged { &["Finish and Remove Worktrees", "Close", "Cancel"] } else { &["Close", "Cancel"] };
         let answer = window.prompt(gpui::PromptLevel::Warning, &format!("Close \u{201c}{title}\u{201d}?"), Some(&detail), buttons, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -2993,16 +4600,17 @@ impl Workspace {
         .detach();
     }
 
-    /// New Window: another window, on this one's org, to pick its own
-    /// project; it opens again after a relaunch until it's closed.
+    /// New Window: another window, which opens a folder of its own (Open
+    /// Recent); it opens again after a relaunch until it's closed.
     fn new_window(&mut self, cx: &mut Context<Self>) {
         let open: Vec<usize> = cx.windows().into_iter().filter_map(|h| h.downcast::<Workspace>()).filter_map(|h| h.read(cx).ok().map(|w| w.slot)).chain(std::iter::once(self.slot)).collect();
         let slot = open.iter().chain(crate::state::extra_slots().iter()).max().copied().unwrap_or(0) + 1;
         let saved = SavedState { org: self.org.clone(), ..SavedState::default() };
         let options = window_options(cx);
         let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Workspace::new(saved, slot, window, cx)));
+        // A new window opens a folder of its own, as Zed's does.
         if let Ok(handle) = opened {
-            handle.update(cx, |workspace, window, cx| workspace.open_switcher(Pick::Project, window, cx)).ok();
+            handle.update(cx, |workspace, window, cx| workspace.open_switcher(Pick::Folder, window, cx)).ok();
         }
     }
 
@@ -3010,12 +4618,58 @@ impl Workspace {
     pub fn reopen_windows(cx: &mut App) {
         for slot in crate::state::extra_slots() {
             let saved = SavedState::load_slot(slot);
-            let options = window_options(cx);
+            let options = window_options_for(saved.window.clone(), cx);
             let _ = cx.open_window(options, move |window, cx| cx.new(|cx| Workspace::new(saved, slot, window, cx)));
         }
     }
 
     /// Quitting with sessions running asks first, as Gannin's quit guard does.
+    /// Whether the window can close now: at once when nothing's running in
+    /// it, else after asking, closing it if the person says so.
+    /// `this` is marked closed before its state goes, when it closes after
+    /// asking; when it can close at once the caller marks it.
+    fn confirm_close(running: Vec<Entity<SessionPage>>, slot: usize, this: gpui::WeakEntity<Self>, window: &mut Window, cx: &mut App) -> bool {
+        // The last window's state stays: closing it quits, and it should
+        // come back at the next launch, as quitting brings every window back.
+        let own = window.window_handle();
+        let others = cx.windows().into_iter().any(|h| h != own && h.downcast::<Workspace>().is_some());
+        let forget = move || {
+            // A test copy's windows have no state of their own to forget.
+            if others && !crate::state::beside() {
+                remove_slot(slot);
+            }
+        };
+        if running.is_empty() {
+            forget();
+            return true;
+        }
+        let message = match running.len() {
+            1 => "Close this window and end the session that's running in it?".to_string(),
+            n => format!("Close this window and end the {n} sessions running in it?"),
+        };
+        let detail = Self::ending_detail(&running, cx);
+        let answer = window.prompt(gpui::PromptLevel::Warning, &message, Some(&detail), &["Close Window", "Cancel"], cx);
+        window
+            .spawn(cx, async move |cx| {
+                if answer.await == Ok(0) {
+                    this.update(cx, |workspace, _| workspace.closed = true).ok();
+                    forget();
+                    cx.update(|window, _| window.remove_window()).ok();
+                }
+            })
+            .detach();
+        false
+    }
+
+    /// Close Window: as the window's close button, asking first while
+    /// sessions run in it.
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::confirm_close(self.running(cx), self.slot, cx.entity().downgrade(), window, cx) {
+            self.closed = true;
+            window.remove_window();
+        }
+    }
+
     pub fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Every window's sessions end with the app.
         let mut running = self.running(cx);
@@ -3053,7 +4707,12 @@ impl Workspace {
         }
         // Dropping a session's terminal ends its process (a hangup).
         if let Nav::Session(id) = self.tabs.remove(index).nav {
+            // Its mirror stops with it, if it ran on a server.
+            if let Some(launch) = self.sessions.iter().find(|s| s.read(cx).id == id).and_then(|s| s.read(cx).launch.clone()) {
+                crate::servers::unwatch(&launch.id);
+            }
             self.sessions.retain(|s| s.read(cx).id != id);
+            self.sync_reviewing(cx);
         }
         if self.active >= self.tabs.len() || self.active > index {
             self.active = self.active.saturating_sub(1);
@@ -3073,6 +4732,62 @@ impl Workspace {
         self.open_drawer(DrawerItem::Issue(IssueDrawer { issue, parent, sub_issues }), id, cx);
     }
 
+    /// Opens an issue or PR from a link in its drawer, never on GitHub when
+    /// it can be helped: the stored issue or PR when there is one, else a
+    /// stub the drawer fills from GitHub. With no node ID, or not knowing
+    /// which it is, GitHub is asked first; only if that fails does it open
+    /// in the browser.
+    fn open_item(&mut self, link: ItemLink, cx: &mut Context<Self>) {
+        if link.pull != Some(true) {
+            let store = self.issues.read(cx);
+            let found = link.id.as_deref().and_then(|id| store.issue(id)).or_else(|| store.issue_by_number(&link.repo, link.number));
+            if let Some(issue) = found {
+                self.push_drawer(issue, cx);
+                return;
+            }
+        }
+        let org = self.org.clone();
+        cx.spawn(async move |this, cx| {
+            let (link, pr) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut link = link;
+                    if link.id.is_none() || link.pull.is_none() {
+                        if let Some((id, pull, title)) = auth::token().and_then(|token| lookup_item(&token, &link.repo, link.number)) {
+                            link.id = Some(id);
+                            link.pull = Some(pull);
+                            if link.title.is_empty() {
+                                link.title = title;
+                            }
+                        }
+                    }
+                    // A PR from the cache, so its drawer has its state and checks.
+                    let pr = match (&org, link.pull) {
+                        (Some(org), Some(true)) => crate::prs::load(org)
+                            .ok()
+                            .and_then(|prs| prs.into_iter().find(|p| link.id.as_deref() == Some(p.id.as_str()) || (p.number == link.number && p.repo.eq_ignore_ascii_case(&link.repo)))),
+                        _ => None,
+                    };
+                    (link, pr)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(id) = link.id.clone() else {
+                    cx.open_url(&link.url);
+                    return;
+                };
+                if link.pull == Some(true) {
+                    this.push_pr_drawer(pr.unwrap_or_else(|| PrItem::stub(&id, &link.repo, link.number, &link.title, &link.url)), cx);
+                } else {
+                    let found = this.issues.read(cx).issue(&id);
+                    this.push_drawer(found.unwrap_or_else(|| IssueItem::stub(&id, &link.repo, link.number, &link.title, &link.url, link.open)), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn push_pr_drawer(&mut self, pr: PrItem, cx: &mut Context<Self>) {
         let id = pr.id.clone();
         self.open_drawer(DrawerItem::Pull(pr), id, cx);
@@ -3083,7 +4798,29 @@ impl Workspace {
         let seq = self.drawer_seq;
         let is_issue = matches!(item, DrawerItem::Issue(_));
         let on_github = !matches!(item, DrawerItem::Doc(_));
-        self.drawers.push(Drawer { seq, item, text: None });
+        let related = match &item {
+            DrawerItem::Pull(pr) => self.org.clone().map(|org| {
+                let (repo, number, url) = (pr.repo.clone(), pr.number, pr.url.clone());
+                let key = crate::issues::related_key(&repo, number);
+                let page = cx.new(|cx| crate::pull_page::PullPage::related_only(pr.clone(), org, cx));
+                let sessions = self.related_sessions(cx).remove(&key).unwrap_or_default();
+                let local = self.issues.read(cx).about_pull(&repo, number, &url);
+                page.update(cx, |p, cx| {
+                    p.set_related(sessions, cx);
+                    p.set_local(local, cx);
+                });
+                // Each opens on top, as the PR page's Related does.
+                self._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::pull_page::OpenLinked, cx| this.open_item(ItemLink::linked(event), cx)));
+                self._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::pull_page::OpenPull, cx| this.open_item(ItemLink::pull(&event.0), cx)));
+                self._subscriptions.push(cx.subscribe(&page, |this, _, event: &crate::harness::OpenDoc, cx| {
+                    let id = event.0.path.clone();
+                    this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
+                }));
+                page
+            }),
+            _ => None,
+        };
+        self.drawers.push(Drawer { seq, item, work_menu_open: false, text: None, related });
         // What's cached shows at once, off the main thread; then, signed in,
         // the item is fetched from GitHub and the drawer (and for an issue,
         // the list) shows it as it is now.
@@ -3091,7 +4828,8 @@ impl Workspace {
         let live = on_github && self.viewer.is_some() && !crate::github::should_hold_off();
         cx.spawn(async move |this, cx| {
             let cached_id = id.clone();
-            let text = cx.background_executor().spawn(async move { detail::load_text(&cached_id).map(Arc::new) }).await;
+            let cached_org = org.clone().unwrap_or_default();
+            let text = cx.background_executor().spawn(async move { detail::load_text(&cached_org, &cached_id).map(Arc::new) }).await;
             let shown = this
                 .update(cx, |this, cx| {
                     let Some(drawer) = this.drawers.iter_mut().find(|d| d.seq == seq) else { return false };
@@ -3260,92 +4998,198 @@ impl Workspace {
     fn drawer_actions(&self, drawer: &Drawer, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use crate::launch::Flow;
         let seq = drawer.seq;
-        let action = |id: &'static str, label: String, tip: String| {
+        // A button with its icon on the left; `lead` is the drawer's main
+        // one, filled blue.
+        let button = |id: &'static str, icon: &'static str, label: String, tip: String, lead: bool| {
             div()
                 .id((id, seq))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
                 .px_2()
                 .py_0p5()
                 .rounded_md()
                 .cursor_pointer()
-                .border_1()
-                .border_color(theme.border)
-                .hover(|s| s.bg(theme.row_selected))
+                .map(|d| if lead { d.bg(theme.selected).text_color(theme.on_selected).hover(|s| s.opacity(0.85)) } else { d.border_1().border_color(theme.border).hover(|s| s.bg(theme.row_selected)) })
                 .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                .child(gpui::svg().path(icon).size(px(14.)).flex_none().text_color(if lead { theme.on_selected } else { theme.fg }))
                 .child(label)
         };
+        let action = |id: &'static str, icon: &'static str, label: String, tip: String| button(id, icon, label, tip, false);
+        let github = |id: &'static str, tip: String| button(id, "icons/github.svg", "Open on GitHub".into(), tip, false);
         let mut actions: Vec<AnyElement> = Vec::new();
         match &drawer.item {
             DrawerItem::Issue(item) => {
                 let issue = item.issue.clone();
                 let url = issue.url.clone();
                 actions.push(
-                    action("issue-github", "Open on GitHub".into(), "Open this issue on GitHub".into())
+                    github("issue-github", "Open this issue on GitHub".into())
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
                         .into_any_element(),
                 );
                 let has_session = self.session_for(&issue.id, Flow::Work, cx).is_some() || Self::saved_launch(&issue.id, Flow::Work).is_some();
+                let has_plan = self.session_for(&issue.id, Flow::Plan, cx).is_some() || Self::saved_launch(&issue.id, Flow::Plan).is_some();
                 let harness = self.harness_for(&issue.repo).unwrap_or_default();
-                let (label, tip) = if has_session {
-                    ("Open Session", format!("Show this issue's Claude Code session, in {harness}"))
-                } else {
-                    ("Work on This", format!("Work on this issue with Claude Code, in {harness}"))
-                };
+                let default = crate::agent::default_provider();
+                let other = default.other();
+                let menu_open = drawer.work_menu_open;
                 let parent = issue.clone();
                 actions.push(
-                    action("new-sub-issue", "New Sub-issue".into(), "Create an issue under this one, drafted with Claude".into())
+                    action("new-sub-issue", "icons/square_plus.svg", "New Sub-issue".into(), "Create an issue under this one, drafted with the default agent".into())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_new_issue(Some(parent.clone()), window, cx)))
                         .into_any_element(),
                 );
-                let has_plan = self.session_for(&issue.id, Flow::Plan, cx).is_some() || Self::saved_launch(&issue.id, Flow::Plan).is_some();
                 let planned = issue.clone();
                 actions.push(
                     if has_plan {
-                        action("plan-this", "Open Planning".into(), "Show this issue's planning session".into())
+                        action("plan-this", "icons/list_todo.svg", "Open Planning".into(), "Show this issue's planning session".into())
                     } else {
-                        action("plan-this", "Plan This".into(), "Plan this issue with the team: requirements, design and tasks, then its sub-issues".into())
+                        action("plan-this", "icons/list_todo.svg", "Plan This".into(), "Plan this issue with the team: requirements, design and tasks, then its sub-issues".into())
                     }
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.plan_issue(planned.clone(), window, cx)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.plan_issue_as(planned.clone(), None, window, cx)))
                     .into_any_element(),
                 );
-                actions.push(
-                    action("work-on-this", label.into(), tip)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.work_on(issue.clone(), window, cx)))
-                        .into_any_element(),
-                );
+                if has_session {
+                    actions.push(
+                        action("work-on-this", "icons/sparkle.svg", "Open Session".into(), format!("Show this issue's session, in {harness}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.work_on_as(issue.clone(), None, window, cx)))
+                            .into_any_element(),
+                    );
+                } else {
+                    let issue_other = issue.clone();
+                    let tip = format!("Work on this issue with {}, in {harness}", default.label());
+                    actions.push(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .id(("work-on-this", seq))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.row_selected))
+                                    .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                            d.work_menu_open = false;
+                                        }
+                                        this.work_on_as(issue.clone(), Some(default), window, cx);
+                                    }))
+                                    .child(gpui::svg().path("icons/sparkle.svg").size(px(14.)).flex_none().text_color(theme.fg))
+                                    .child("Work on This"),
+                            )
+                            .child(
+                                div()
+                                    .id(("work-on-this-more", seq))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.row_selected))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                            d.work_menu_open = !d.work_menu_open;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("▾"),
+                            )
+                            .when(menu_open, |d| {
+                                d.child(
+                                    deferred(
+                                        anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(
+                                            div()
+                                                .id(("work-on-this-menu", seq))
+                                                .occlude()
+                                                .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                    if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                                        d.work_menu_open = false;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .mt(px(28.))
+                                                .py_1()
+                                                .min_w(px(195.))
+                                                .bg(theme.popover)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .rounded_lg()
+                                                .shadow_lg()
+                                                .text_sm()
+                                                .text_color(theme.fg)
+                                                .child(
+                                                    div()
+                                                        .id(("work-on-this-other", seq))
+                                                        .mx_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.row_selected))
+                                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                            if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                                                d.work_menu_open = false;
+                                                            }
+                                                            this.work_on_as(issue_other.clone(), Some(other), window, cx);
+                                                        }))
+                                                        .child(format!("Work with {}", other.label())),
+                                                ),
+                                        ),
+                                    )
+                                    .with_priority(2),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
             }
             DrawerItem::Doc(doc) => {
                 let url = doc.url();
                 actions.push(
-                    action("doc-github", "Open on GitHub".into(), "Open this document in the harness on GitHub".into())
+                    github("doc-github", "Open this document in the harness on GitHub".into())
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
                         .into_any_element(),
                 );
             }
             DrawerItem::Pull(pr) => {
+                // One way in: the PR's page, which is its review's when it has
+                // one. Review with Claude and Explain are on that page.
                 let url = pr.url.clone();
+                let paged = pr.clone();
                 actions.push(
-                    action("pr-github", "Open on GitHub".into(), "Open this pull request on GitHub".into())
+                    button("pr-page", "icons/pull_request.svg", "Open PR".into(), "Open this pull request's page: its review, checks, timeline and files".into(), true)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_pull_page(paged.clone(), window, cx)))
+                        .into_any_element(),
+                );
+                actions.push(
+                    github("pr-github", "Open this pull request on GitHub".into())
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
                         .into_any_element(),
                 );
-                // Reviews are for open PRs, as Gannin's drawer offers them.
-                if pr.state == PrState::Open {
-                    let has_review = self.session_for(&pr.id, Flow::Review, cx).is_some() || Self::saved_launch(&pr.id, Flow::Review).is_some();
-                    let (label, tip) = if has_review {
-                        ("Open Review", "Show Claude's review of this PR".to_string())
+                // The work session that opened it: its tab, or picked up again.
+                if let Some(launch) = self.work_session_for_pr(pr, cx) {
+                    let open = self.sessions.iter().any(|s| s.read(cx).launch.as_ref().is_some_and(|l| l.id == launch.id));
+                    let (label, tip) = if open {
+                        ("Open Session", format!("Show the {} session that opened this PR: {}", launch.provider.label(), launch.title))
                     } else {
-                        ("Review with Claude", "Have Claude review this PR, then go through its findings and post the review to GitHub".to_string())
+                        ("Resume Session", format!("Pick up the {} session that opened this PR, {} carrying on: {}", launch.provider.label(), launch.provider.binary(), launch.title))
                     };
-                    let reviewed = pr.clone();
                     actions.push(
-                        action("review-with-claude", label.into(), tip)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.review_pr(reviewed.clone(), window, cx)))
-                            .into_any_element(),
-                    );
-                    let explained = pr.clone();
-                    actions.push(
-                        action("explain", "Explain".into(), "Have Claude explain what this PR changes and why, in plain terms".into())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.explain_pr(explained.clone(), window, cx)))
+                        action("pr-resume", "icons/sparkle.svg", label.into(), tip)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.resume_launch(launch.clone(), window, cx)))
                             .into_any_element(),
                     );
                 }
@@ -3410,6 +5254,162 @@ impl Workspace {
         section
     }
 
+    /// The window's projects: those of the harness in its folder, never
+    /// another's, so a window on gannin can't switch to orchard. Before the
+    /// folder's been read again at launch, its harnesses as it had them when
+    /// last opened; with no folder, none.
+    fn folder_projects(&self, known: Vec<Project>) -> Vec<Project> {
+        let Some(org) = &self.org else { return Vec::new() };
+        let ours = |h: &crate::folders::Found| h.owner().is_none_or(|o| o.eq_ignore_ascii_case(org));
+        let harnesses: Vec<crate::folders::Found> = match (&self.folder, &self.saved_folder) {
+            (Some(folder), _) => folder.harnesses_of(org).into_iter().cloned().collect(),
+            (None, Some(location)) => crate::folders::recent()
+                .into_iter()
+                .find(|r| r.location.key() == location.key())
+                .map(|r| r.harnesses.into_iter().filter(|h| ours(h)).collect())
+                .unwrap_or_default(),
+            (None, None) => Vec::new(),
+        };
+        harnesses
+            .into_iter()
+            .map(|h| {
+                let id = h.repo_id(org);
+                known.iter().find(|p| p.id.eq_ignore_ascii_case(&id)).cloned().unwrap_or_else(|| Project {
+                    name: h.name.clone().unwrap_or_else(|| h.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.clone())),
+                    repos: h.repos.clone(),
+                    id,
+                })
+            })
+            .collect()
+    }
+
+    /// A new session, where the window's folder is: its harness's checkout
+    /// there, and its server.
+    fn new_launch(&self, flow: crate::launch::Flow, title: String, org: &str, harness: &str, branch: String, subject: Option<crate::launch::Subject>) -> crate::launch::Launch {
+        let mut launch = crate::launch::Launch::new(flow, title, org, harness, branch, subject);
+        if let Some(folder) = &self.folder {
+            if let Some(found) = folder.harnesses.iter().find(|h| h.repo_id(org).eq_ignore_ascii_case(harness)) {
+                launch.harness_path = found.path.clone();
+            }
+            launch.server = folder.location.server.clone();
+        }
+        launch
+    }
+
+    /// Opens a folder in this window, as Zed opens a project: reads what's
+    /// in it (off the main thread, over ssh for a server's), takes its org
+    /// and its harnesses as the projects, and offers to set up a harness
+    /// when there's none. `asked`: the person picked it, so a failure says so.
+    fn open_folder(&mut self, location: crate::folders::Location, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.switcher = None;
+        self.opening = Some(location.place());
+        cx.notify();
+        let reading = location.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx.background_executor().spawn(async move { crate::folders::inspect(&reading) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.opening = None;
+                match opened {
+                    Ok(opened) => this.opened(opened, window, cx),
+                    Err(error) => {
+                        if asked {
+                            let _ = window.prompt(gpui::PromptLevel::Warning, &format!("Couldn't open {}", location.name()), Some(&error), &["OK"], cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn opened(&mut self, opened: crate::folders::Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let org = opened.org(&self.orgs);
+        crate::folders::remember(&opened, org.as_deref());
+        if let Some(server) = opened.location.server.clone().filter(|s| crate::servers::last_check(s).is_none()) {
+            self.check_server(server, cx);
+        }
+        self.saved_folder = Some(opened.location.clone());
+        let none = opened.harnesses.is_empty();
+        self.folder = Some(opened.clone());
+        let files_target = self.active_harness_target();
+        for page in self.pages() {
+            if let Page::HarnessFiles(page) = page {
+                page.update(cx, |page, cx| page.set_target(files_target.clone(), cx));
+            }
+        }
+        match org.clone() {
+            Some(org) if self.org.as_deref() != Some(org.as_str()) => self.choose_org(org, window, cx),
+            _ => self.load_settings(cx),
+        }
+        if none {
+            self.offer_harness(opened, org, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A folder with no harness: asks whose it is when that's not clear,
+    /// then offers Gannin's starter harness, set up as a local git repo.
+    fn offer_harness(&mut self, opened: crate::folders::Opened, org: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let orgs = self.orgs.clone();
+        let target = crate::folders::new_harness_path(&opened);
+        let place = crate::folders::Location { path: target.clone(), server: opened.location.server.clone() }.place();
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "harness".into());
+        cx.spawn_in(window, async move |this, cx| {
+            let org = match org {
+                Some(org) => org,
+                None if orgs.len() == 1 => orgs[0].clone(),
+                None => {
+                    let mut buttons: Vec<&str> = orgs.iter().take(6).map(String::as_str).collect();
+                    buttons.push("Cancel");
+                    let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                        window.prompt(gpui::PromptLevel::Info, "Which org is this folder's harness for?", Some("There's no harness here yet, and nothing in the folder says whose it is."), &buttons, cx)
+                    }) else {
+                        return;
+                    };
+                    match answer.await {
+                        Ok(i) if i < orgs.len().min(6) => orgs[i].clone(),
+                        _ => return,
+                    }
+                }
+            };
+            let detail = format!(
+                "There's no harness in {}. Set one up at {place}: the starter files Gannin's Set Up Harness makes (CLAUDE.md, plans, requirements, decisions, findings, skills, prompts and Gannin's settings), committed to a new git repo.\n\nNothing goes to GitHub. Create {org}/{name} there and push when you're ready.",
+                opened.location.place()
+            );
+            let Ok(answer) = this.update_in(cx, |_, window, cx| window.prompt(gpui::PromptLevel::Info, "Set up a harness here?", Some(&detail), &["Set Up Harness", "Not Now"], cx)) else {
+                return;
+            };
+            if answer.await != Ok(0) {
+                return;
+            }
+            let (folder, wanted) = (opened.clone(), org.clone());
+            let made = cx.background_executor().spawn(async move { crate::folders::set_up_harness(&folder, &wanted) }).await;
+            this.update_in(cx, |this, window, cx| match made {
+                Ok(_) => this.open_folder(opened.location.clone(), true, window, cx),
+                Err(error) => {
+                    let _ = window.prompt(gpui::PromptLevel::Warning, "Couldn't set up the harness", Some(&error), &["OK"], cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open Folder: the system's folder picker, for a folder on this Mac.
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switcher = None;
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| this.open_folder(crate::folders::Location::here(path), true, window, cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn choose_org(&mut self, org: String, window: &mut Window, cx: &mut Context<Self>) {
         self.org = Some(org.clone());
         self.inspector = None;
@@ -3423,6 +5423,7 @@ impl Workspace {
         if self.harness_open {
             self.load_harness_counts(cx);
         }
+        let harnesses = crate::projects::harness_repos(&org);
         for page in self.pages() {
             match page {
                 Page::Issues(page) => page.update(cx, |page, cx| {
@@ -3440,7 +5441,12 @@ impl Workspace {
                 Page::Scorecard(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
                 Page::Activity(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
                 Page::Harness(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
-                Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
+                Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), harnesses.clone(), cx)),
+                Page::AgentMetrics(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
+                Page::Releases(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), cx)),
+                Page::Settings(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), window, cx)),
+                Page::Scans(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
+                Page::Sbom(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
                 _ => {}
             }
         }
@@ -3451,11 +5457,11 @@ impl Workspace {
 
     fn open_switcher(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         let current = match pick {
-            Pick::Org => self.org.clone(),
+            Pick::Folder => self.folder.as_ref().map(|f| f.location.key()),
             Pick::Project => self.project.clone(),
         };
         let highlighted = self.switcher_items(pick, "").iter().position(|(_, key)| Some(key) == current.as_ref()).unwrap_or(0);
-        self.switcher = Some(Switcher { pick, query: String::new(), highlighted });
+        self.switcher = Some(Switcher { pick, query: String::new(), highlighted, server: None });
         window.focus(&self.switcher_focus, cx);
         cx.notify();
     }
@@ -3470,7 +5476,7 @@ impl Workspace {
     fn switcher_items(&self, pick: Pick, query: &str) -> Vec<(String, String)> {
         let query = query.to_lowercase();
         let all: Vec<(String, String)> = match pick {
-            Pick::Org => self.orgs.iter().map(|o| (o.clone(), o.clone())).collect(),
+            Pick::Folder => crate::folders::recent().into_iter().map(|r| (r.location.name(), r.location.key())).collect(),
             Pick::Project => self.projects.iter().map(|p| (p.name.clone(), p.id.clone())).collect(),
         };
         all.into_iter().filter(|(label, _)| label.to_lowercase().contains(&query)).collect()
@@ -3478,7 +5484,11 @@ impl Workspace {
 
     fn choose(&mut self, pick: Pick, key: String, window: &mut Window, cx: &mut Context<Self>) {
         match pick {
-            Pick::Org => self.choose_org(key, window, cx),
+            Pick::Folder => {
+                if let Some(recent) = crate::folders::recent().into_iter().find(|r| r.location.key() == key) {
+                    self.open_folder(recent.location, true, window, cx);
+                }
+            }
             Pick::Project => self.choose_project(key, window, cx),
         }
     }
@@ -3491,6 +5501,25 @@ impl Workspace {
         let matches = self.switcher_items(pick, &switcher.query);
         let keystroke = &event.keystroke;
         match keystroke.key.as_str() {
+            // Typing a path on a server: Escape goes back to the list.
+            "escape" if switcher.server.is_some() => {
+                cx.stop_propagation();
+                if let Some(switcher) = self.switcher.as_mut() {
+                    switcher.server = None;
+                    switcher.query.clear();
+                    switcher.highlighted = 0;
+                }
+                cx.notify();
+                return;
+            }
+            "enter" if switcher.server.is_some() => {
+                cx.stop_propagation();
+                let path = switcher.query.trim().to_string();
+                if let (Some(server), false) = (switcher.server.clone(), path.is_empty()) {
+                    self.open_folder(crate::folders::Location { path: PathBuf::from(path), server: Some(server) }, true, window, cx);
+                }
+                return;
+            }
             "escape" => {
                 cx.stop_propagation();
                 return self.close_switcher(window, cx);
@@ -3568,7 +5597,17 @@ impl Workspace {
     // MARK: Title bar
 
     fn title_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let org = self.org.clone().unwrap_or_else(|| "No org".into());
+        // The folder open, as Zed names a window's project; its org beside
+        // it when the name doesn't say. A window from before folders shows
+        // its org until its folder's read.
+        let label = match (&self.opening, &self.folder, &self.org) {
+            (Some(place), _, _) => format!("Opening {place}"),
+            (None, Some(folder), _) => folder.location.name(),
+            (None, None, Some(org)) => org.clone(),
+            (None, None, None) => "Open a Folder".into(),
+        };
+        let org_beside = self.folder.as_ref().zip(self.org.as_ref()).filter(|(f, org)| !f.location.name().eq_ignore_ascii_case(org)).map(|(_, org)| org.clone());
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
         div()
             .id("title-bar")
             .h(px(TITLE_BAR))
@@ -3588,7 +5627,12 @@ impl Workspace {
                     window.titlebar_double_click();
                 }
             })
-            .child(self.switcher_button(Pick::Org, org, theme, cx))
+            // A window on a server has its host first, as Zed's.
+            .when_some(server, |d, server| d.child(self.host_button(&server, theme, cx)))
+            .child(self.switcher_button(Pick::Folder, label, theme, cx))
+            .when_some(org_beside, |d, org| d.child(div().text_sm().text_color(theme.tertiary).child(org)))
+            // Open Remote Folder from a window on this Mac shows the popover here.
+            .when(self.folder.as_ref().is_none_or(|f| f.location.server.is_none()), |d| d.when_some(self.remotes_popover(), |d, popover| d.child(popover)))
             .when(!self.projects.is_empty(), |d| {
                 let name = self
                     .projects
@@ -3597,9 +5641,133 @@ impl Workspace {
                     .map_or_else(|| "No project".to_string(), |p| p.name.clone());
                 d.child(div().text_color(theme.tertiary).child("/")).child(self.switcher_button(Pick::Project, name, theme, cx))
             })
+            .when(self.active_harness_target().is_some(), |d| {
+                let active = self.current() == Some(Nav::HarnessFiles);
+                d.child(
+                    div()
+                        .id("title-harness-files")
+                        .ml_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if active { theme.fg } else { theme.secondary })
+                        .when(active, |d| d.bg(theme.row_selected))
+                        .hover(|s| s.bg(theme.row_selected))
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Browse and upload files in the connected harness".into())).into())
+                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate(Nav::HarnessFiles, event.modifiers().platform, window, cx);
+                        }))
+                        .child(gpui::svg().path("icons/folder.svg").size(px(13.)).text_color(if active { theme.fg } else { theme.secondary }))
+                        .child("Files"),
+                )
+            })
             .child(div().flex_1())
-            .when(self.viewer.is_some(), |d| d.child(self.sync_button(theme, cx)))
+            .when(crate::state::beside(), |d| {
+                d.child(div().px_2().py_0p5().rounded_md().text_xs().bg(theme.orange().opacity(0.18)).text_color(theme.orange()).child("Test Copy"))
+            })
+            .children(self.update_pill(theme, cx))
             .child(self.account(theme, cx))
+    }
+
+    /// The server a window's folder is on, as Zed's remote project button:
+    /// its icon with the last check's dot, and its name. It opens Remotes.
+    fn host_button(&self, server: &crate::servers::Server, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, tint) = crate::remotes::status(crate::servers::last_check(server).as_ref(), self.checking_servers.contains(&server.key()), theme);
+        let open = self.remotes.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("host-button")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(open, |d| d.bg(theme.row_selected))
+                    .hover(|s| s.bg(theme.row_selected))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_remotes(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(gpui::svg().path("icons/server.svg").size(px(14.)).text_color(theme.fg))
+                            .child(div().absolute().right(px(-2.)).bottom(px(-1.)).size(px(6.)).rounded_full().border_1().border_color(theme.sidebar).bg(tint)),
+                    )
+                    .child(div().max_w(px(140.)).truncate().child(server.name())),
+            )
+            .when_some(self.remotes_popover(), |d, popover| d.child(popover))
+    }
+
+    fn remotes_popover(&self) -> Option<impl IntoElement> {
+        let remotes = self.remotes.clone()?;
+        Some(deferred(anchored().snap_to_window_with_margin(px(8.)).child(remotes)).with_priority(2))
+    }
+
+    fn toggle_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remotes.is_some() {
+            return self.close_remotes(window, cx);
+        }
+        self.switcher = None;
+        let remotes = cx.new(|cx| crate::remotes::Remotes::new(window, cx));
+        self._remotes_subscription = Some(cx.subscribe_in(&remotes, window, |this, _, event: &crate::remotes::RemotesEvent, window, cx| match event {
+            crate::remotes::RemotesEvent::Dismiss => this.close_remotes(window, cx),
+            crate::remotes::RemotesEvent::Open(location) => {
+                this.close_remotes(window, cx);
+                this.open_folder(location.clone(), true, window, cx);
+            }
+            crate::remotes::RemotesEvent::OpenOn(server) => {
+                this.close_remotes(window, cx);
+                this.open_switcher(Pick::Folder, window, cx);
+                if let Some(switcher) = this.switcher.as_mut() {
+                    switcher.server = Some(server.clone());
+                    switcher.query = "~/".into();
+                    switcher.highlighted = 0;
+                }
+            }
+        }));
+        window.focus(&remotes.read(cx).focus_handle(), cx);
+        self.remotes = Some(remotes);
+        cx.notify();
+    }
+
+    fn close_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remotes = None;
+        self._remotes_subscription = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Checks a server off the main thread, for the host button's dot.
+    fn check_server(&mut self, server: crate::servers::Server, cx: &mut Context<Self>) {
+        if !self.checking_servers.insert(server.key()) {
+            return;
+        }
+        let key = server.key();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async move { crate::servers::check(&server) }).await;
+            this.update(cx, |this, cx| {
+                this.checking_servers.remove(&key);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A title bar button opening its switcher, drawn beneath it, as Zed's
@@ -3613,7 +5781,7 @@ impl Workspace {
             .child(
                 div()
                     .id(match pick {
-                        Pick::Org => "org-button",
+                        Pick::Folder => "folder-button",
                         Pick::Project => "project-button",
                     })
                     .px_2()
@@ -3622,7 +5790,7 @@ impl Workspace {
                     .cursor_pointer()
                     .map(|d| {
                         if chip {
-                            d.text_color(theme.selected).bg(theme.selected.opacity(if open { 0.28 } else { 0.16 }))
+                            d.text_color(theme.selected).when(open, |d| d.bg(theme.row_selected))
                         } else {
                             d.text_color(theme.fg).when(open, |d| d.bg(theme.row_selected))
                         }
@@ -3697,27 +5865,71 @@ impl Workspace {
             .bg(theme.sidebar)
             .border_t_1()
             .border_color(theme.border)
-            .child(toggle("toggle-sidebar", "icons/list_tree.svg", "Navigation  ⌃⌘S", self.sidebar_open, cx, |this, _| {
+            .child(toggle("toggle-sidebar", "icons/list_tree.svg", "Navigation  ⌘1", self.sidebar_open, cx, |this, _| {
                 this.sidebar_open = !this.sidebar_open
             }))
-            .child(toggle("toggle-harness", "icons/book.svg", "Harness", self.harness_open, cx, |this, cx| this.toggle_harness(cx)))
+            .child(toggle("toggle-harness", "icons/book.svg", "Harness  ⌘2", self.harness_open, cx, |this, cx| this.toggle_harness(cx)))
+            // Where the tabs go: down a column on the left, or across the top.
+            .child(self.tabs_layout(theme, cx))
             .child(div().flex_1())
-            .child(toggle(
-                "toggle-sync",
-                "icons/arrow_circle.svg",
-                "Sync  ⌘R refreshes",
-                self.sync.open,
-                cx,
-                |this, _| this.sync.open = !this.sync.open,
-            ))
-            .child(toggle(
-                "toggle-inspector",
-                "icons/user_check.svg",
-                "Your Work  ⌥⌘I",
-                self.inspector_open,
-                cx,
-                |this, _| this.inspector_open = !this.inspector_open,
-            ))
+            .children(self.due_button(theme, cx))
+            .when(self.viewer.is_some(), |d| d.child(self.sync_button(theme, cx)))
+
+    }
+
+    /// How many todos are due today or overdue, opening Marra's Todos; none
+    /// when nothing's due.
+    fn due_button(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let store = crate::notes::NotesStore::get(cx);
+        let today = chrono::Local::now().date_naive();
+        let (count, overdue, first) = {
+            let s = store.read(cx);
+            let due = crate::todos::due_now(&s.todos, today);
+            let now = chrono::Local::now().naive_local();
+            (due.len(), due.iter().any(|t| t.overdue(now) || t.when().is_some_and(|(d, time)| crate::todos::due_label(d, time, now).1 == crate::todos::Urgency::Imminent)), due.first().map(|t| t.text.clone()))
+        };
+        let first = first?;
+        let colour = crate::note_editor::due_colour(if overdue { crate::todos::Urgency::Overdue } else { crate::todos::Urgency::Today }, theme);
+        let tip = if count == 1 { format!("Due: {first}") } else { format!("{count} todos due, first: {first}") };
+        Some(
+            div()
+                .id("todos-due")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .mr_2()
+                .rounded_md()
+                .text_xs()
+                .text_color(colour)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.row_selected))
+                .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                .on_click(|_, _, cx| cx.defer(|cx| crate::marra_view::show_thread(Some("todos".into()), cx)))
+                .child(div().size(px(6.)).rounded_full().bg(colour))
+                .child(if count == 1 { "1 todo due".to_string() } else { format!("{count} todos due") })
+                .into_any_element(),
+        )
+    }
+
+    /// The tab layout as one button: its icon is the layout in use, and a
+    /// click switches to the other.
+    fn tabs_layout(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, tip) = if self.tabs_on_left { (crate::icons::TABS_LEFT, "Tabs down the left; click for across the top  ⌘3") } else { (crate::icons::TABS_TOP, "Tabs across the top; click for down the left  ⌘3") };
+        div()
+            .id("tabs-layout")
+            .p_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.row_selected))
+            .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.to_string())).into())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.tabs_on_left = !this.tabs_on_left;
+                cx.notify();
+            }))
+            .child(gpui::svg().path(icon).size(px(16.)).text_color(theme.secondary))
     }
 
     // MARK: Sidebar
@@ -3794,15 +6006,8 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.border)
             .child(div().id("nav").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().children(rows))
-            // Settings isn't ported yet.
-            // .child(
-            //     div()
-            //         .flex_none()
-            //         .p_2()
-            //         .border_t_1()
-            //         .border_color(theme.border)
-            //         .child(self.nav_row(Nav::Settings, 0, None, current, theme, cx)),
-            // )
+            // Settings at the very foot, below the sections, as it scrolls.
+            .child(div().flex_none().px_2().py_1().border_t_1().border_color(theme.border).child(self.nav_row(Nav::Settings, 0, None, current, theme, cx)))
             .child(self.resize_handle("resize-sidebar", Edge::Sidebar, cx))
     }
 
@@ -3829,6 +6034,7 @@ impl Workspace {
                     .px_2()
                     .pb_3()
                     .child(div().mt_3().mb_0p5().px_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.tertiary).child("Harness"))
+                    .child(self.nav_row(Nav::HarnessFiles, 0, None, current, theme, cx))
                     .children(crate::harness::HarnessKind::ALL.into_iter().map(|kind| self.nav_row(Nav::Harness(kind), 0, None, current, theme, cx))),
             )
             .child(self.resize_handle("resize-harness", Edge::Harness, cx))
@@ -3861,8 +6067,8 @@ impl Workspace {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.navigate(nav, event.modifiers().platform, window, cx)
             }))
-            // SF Symbols aren't reachable from GPUI; icons need an SVG set.
-            .child(div().w(px(16.)).flex().justify_center().child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme.tertiary)))
+            // Each page's icon, the one its tab shows.
+            .child(div().w(px(16.)).flex().justify_center().child(gpui::svg().path(nav_icon(nav)).size(px(14.)).text_color(if selected { theme.fg } else { theme.secondary })))
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(nav.title()))
             .when_some(
                 match nav {
@@ -3901,6 +6107,9 @@ impl Workspace {
         }
         if let Some(name) = &tab.name {
             return name.clone();
+        }
+        if let Page::Pull(page) = &tab.page {
+            return page.read(cx).tab_title();
         }
         Self::page_name(self, tab.nav, cx)
     }
@@ -3984,9 +6193,329 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(self.tab_filter_menu(theme, cx))
-            .child(self.tab_search_box(theme, cx))
-            .child(self.tabs(theme, cx))
+            .child(self.tab_search_box(false, theme, cx))
+            .child(self.tabs(false, theme, cx))
+            .child(self.pause_controls(false, theme, cx))
             .child(self.new_menu(theme, cx))
+    }
+
+    /// Pause All stops every session that's working, as Esc in each would;
+    /// Resume All tells just those to carry on. Ended ones, and ones you've
+    /// since spoken to (working again), are left alone.
+    fn pause_all(&mut self, cx: &mut Context<Self>) {
+        for session in self.sessions.clone() {
+            if session.read(cx).state == State::Working {
+                let id = session.read(cx).id;
+                session.update(cx, |s, cx| s.interrupt(cx));
+                self.paused_sessions.insert(id);
+            }
+        }
+        cx.notify();
+    }
+
+    fn resume_all(&mut self, cx: &mut Context<Self>) {
+        let paused = std::mem::take(&mut self.paused_sessions);
+        for session in self.sessions.clone() {
+            let page = session.read(cx);
+            if paused.contains(&page.id) && !matches!(page.state, State::Ended | State::Working) {
+                session.update(cx, |s, cx| s.tell(RESUME, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether a session can be sent a message: an agent one (not a
+    /// plain terminal, where it'd run as a command) that hasn't ended.
+    fn messageable(&self, id: u32, cx: &App) -> bool {
+        self.session(id, cx).is_some_and(|p| {
+            let p = p.read(cx);
+            p.kind.is_agent() && p.state != State::Ended
+        })
+    }
+
+    /// Opens Message with every session the tab bar shows picked, so a
+    /// filter or search narrows who gets it; closes it when open.
+    fn toggle_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.broadcast.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let picked = self
+            .tabs
+            .iter()
+            .filter(|t| self.tab_shows(t, cx))
+            .filter_map(|t| match t.nav {
+                Nav::Session(id) if self.messageable(id, cx) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let field = cx.new(|cx| {
+            let mut field = editor::Editor::auto_height(1, 6, window, cx);
+            field.set_placeholder_text("Message the sessions ticked", window, cx);
+            field
+        });
+        window.focus(&field.focus_handle(cx), cx);
+        let org = self.org.clone();
+        let shortcuts = cx.new(|cx| {
+            let mut bar = crate::shortcuts::ShortcutBar::new();
+            if let Some(org) = &org {
+                if let Some(harness) = crate::projects::harness_repos(org).first() {
+                    bar.set_place(org, harness, cx);
+                }
+            }
+            bar
+        });
+        let sent = cx.subscribe_in(&shortcuts, window, |this, _, event: &crate::shortcuts::SendShortcut, window, cx| this.send_to_picked(event.0.clone(), window, cx));
+        self.broadcast = Some(Broadcast { field, picked, shortcuts, _shortcut_sent: sent });
+        cx.notify();
+    }
+
+    /// Types the message into each session ticked, as if typed there; a
+    /// working one queues it for after its turn, as Claude Code does.
+    fn send_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(broadcast) = &self.broadcast else { return };
+        let text = broadcast.field.read(cx).text(cx).trim().to_string();
+        self.send_to_picked(text, window, cx);
+    }
+
+    /// Sends `text` to each session ticked, then closes Message.
+    fn send_to_picked(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(broadcast) = &self.broadcast else { return };
+        let picked: Vec<u32> = broadcast.picked.iter().copied().filter(|id| self.messageable(*id, cx)).collect();
+        if text.is_empty() || picked.is_empty() {
+            return;
+        }
+        for id in picked {
+            if let Some(session) = self.session(id, cx).cloned() {
+                session.update(cx, |s, cx| s.tell(&text, cx));
+            }
+        }
+        self.broadcast = None;
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    /// Message's composer, along the bottom: who it goes to, the text, and
+    /// Send. Enter sends, Shift-Enter starts a new line, Escape closes.
+    fn broadcast_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let broadcast = self.broadcast.as_ref()?;
+        let all: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t.nav {
+                Nav::Session(id) if self.messageable(id, cx) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let count = broadcast.picked.iter().filter(|id| all.contains(id)).count();
+        let ready = count > 0 && !broadcast.field.read(cx).text(cx).trim().is_empty();
+        broadcast.shortcuts.update(cx, |bar, cx| bar.set_enabled(count > 0, cx));
+        let link = |id: &'static str, label: &'static str| {
+            div().id(id).flex_none().px_1p5().rounded_sm().text_sm().cursor_pointer().text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg)).child(label)
+        };
+        let button = |id: &'static str, label: String, prominent: bool, enabled: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_sm()
+                .map(|d| if prominent { d.bg(theme.selected).text_color(theme.on_selected) } else { d.border_1().border_color(theme.border) })
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+                .when(!enabled, |d| d.opacity(0.4))
+                .child(label)
+        };
+        let every = all.clone();
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .min_h(px(FOOT_HEIGHT))
+                .py_1()
+                .bg(theme.selected.opacity(0.16))
+                .border_t_1()
+                .border_color(theme.selected.opacity(0.6))
+                .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).child(format!("Message {count} of {}", all.len())))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg)
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                            "enter" if !event.keystroke.modifiers.shift => {
+                                cx.stop_propagation();
+                                this.send_broadcast(window, cx);
+                            }
+                            "escape" => {
+                                cx.stop_propagation();
+                                this.broadcast = None;
+                                this.focus_current(window, cx);
+                                cx.notify();
+                            }
+                            _ => cx.notify(),
+                        }))
+                        .child(broadcast.field.clone()),
+                )
+                // A shortcut goes to every session ticked, as Send would.
+                .child(broadcast.shortcuts.clone())
+                .child(link("broadcast-all", "All").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(b) = this.broadcast.as_mut() {
+                        b.picked = every.iter().copied().collect();
+                    }
+                    cx.notify();
+                })))
+                .child(link("broadcast-none", "None").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(b) = this.broadcast.as_mut() {
+                        b.picked.clear();
+                    }
+                    cx.notify();
+                })))
+                .child(button("broadcast-send", if count == 1 { "Send to 1".into() } else { format!("Send to {count}") }, true, ready).when(ready, |d| {
+                    d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_broadcast(window, cx)))
+                })),
+        )
+    }
+
+    /// Pause All and Resume All (as icons with a count) and Message: beside
+    /// the "+" in the tab bar, along the foot of the tab column. Pause and
+    /// Resume show only when they'd do something, Message while a Claude
+    /// Code session can take one.
+    fn pause_controls(&self, vertical: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let working = self.sessions.iter().filter(|s| s.read(cx).state == State::Working).count();
+        let can_message = self.sessions.iter().any(|s| self.messageable(s.read(cx).id, cx));
+        let messaging = self.broadcast.is_some();
+        let paused = self.paused_sessions.iter().filter(|id| self.session(**id, cx).is_some_and(|s| s.read(cx).state != State::Ended)).count();
+        let button = |id: &'static str, label: String, tip: String| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .text_color(theme.secondary)
+                .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                .child(label)
+        };
+        let icon_button = |id: &'static str, icon: &'static str, count: usize, tip: String| {
+            div()
+                .id(id)
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .text_color(theme.secondary)
+                .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                .child(gpui::svg().path(icon).size(px(13.)).text_color(theme.secondary))
+                .child(count.to_string())
+        };
+        div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            // Along the column's foot it takes the width, Pause and Resume
+            // at the right.
+            .map(|d| if vertical { d.flex_1().min_w_0() } else { d.flex_none() })
+            .when(!vertical && (working > 0 || paused > 0 || can_message), |d| d.px_1().border_l_1().border_color(theme.border))
+            // Message, or while a message is being written, Cancel in its
+            // place (the strip along the foot is the composer's).
+            .when(can_message || messaging, |d| {
+                d.child(
+                    button(
+                        "message-sessions",
+                        if messaging { "Cancel".into() } else { "Message agents".into() },
+                        if messaging { "Close the message without sending it".into() } else { "Send one message to several agent sessions: tick them in the tabs".into() },
+                    )
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(messaging, |b| b.bg(theme.bg).text_color(theme.fg))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_broadcast(window, cx);
+                    })),
+                )
+            })
+            .when(vertical, |d| d.child(div().flex_1()))
+            .when(working > 0, |d| {
+                d.child(icon_button("pause-all", "icons/debug_pause.svg", working, format!("Pause All: stop the {working} working {}, as Esc in each", if working == 1 { "session" } else { "sessions" })).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.pause_all(cx);
+                })))
+            })
+            .when(paused > 0, |d| {
+                d.child(icon_button("resume-all", "icons/play_filled.svg", paused, format!("Resume All: tell the {paused} {} Pause All stopped to carry on", if paused == 1 { "session" } else { "sessions" })).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.resume_all(cx);
+                })))
+            })
+    }
+
+    /// The tabs in a column on the left (View › Toggle Tabs on Left): the
+    /// bar's filter, search and "+" across its top, the tabs listed below,
+    /// each group's heading a row of its own.
+    fn tab_column(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(240.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(self.tab_filter_menu(theme, cx))
+                    .child(div().flex_1().min_w_0().h_full().child(self.tab_search_box(true, theme, cx)))
+                    .child(self.new_menu(theme, cx)),
+            )
+            .child(self.tabs(true, theme, cx))
+            // Pause, Resume and Message along the foot of the column, when
+            // any of them would show.
+            .when(self.sessions.iter().any(|p| p.read(cx).state == State::Working || self.messageable(p.read(cx).id, cx)) || !self.paused_sessions.is_empty(), |d| {
+                // As tall as the composer beside it, and its tint while a
+                // message is written, so the two read as one strip.
+                let messaging = self.broadcast.is_some();
+                d.child(
+                    div()
+                        .flex_none()
+                        .h(px(FOOT_HEIGHT))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px_2()
+                        .border_t_1()
+                        .map(|d| if messaging { d.bg(theme.selected.opacity(0.16)).border_color(theme.selected.opacity(0.6)) } else { d.border_color(theme.border) })
+                        .child(self.pause_controls(true, theme, cx)),
+                )
+            })
     }
 
     /// The "+" at the right of the tab bar, as the Claude Code window's in
@@ -4059,15 +6588,17 @@ impl Workspace {
                                 .border_color(theme.border)
                                 .rounded_lg()
                                 .shadow_lg()
-                                .child(item("new-menu-claude", "New Claude Code", Some("⌘T"), |this, window, cx| this.new_session(Kind::Claude, window, cx)))
+                                .child(item("new-menu-claude", "New Claude Code", None, |this, window, cx| this.new_session(Kind::Claude, window, cx)))
+                                .child(item("new-menu-agy", "New Antigravity", None, |this, window, cx| this.new_session(Kind::Agy, window, cx)))
                                 .child(item("new-menu-terminal", "New Terminal", Some("⌃`"), |this, window, cx| this.new_session(Kind::Shell, window, cx)))
                                 .child(div().my_1().h(px(1.)).bg(theme.border))
                                 .child(item("new-menu-ask", "New Ask", None, |this, window, cx| this.open_form(crate::launch::Flow::Ask, None, window, cx)))
                                 .child(item("new-menu-quick", "Quick Change", None, |this, window, cx| {
                                     this.open_form(crate::launch::Flow::QuickChange, None, window, cx)
                                 }))
-                                .child(item("new-menu-plan", "New Plan", None, |this, window, cx| this.open_form(crate::launch::Flow::Plan, None, window, cx)))
+                                .child(item("new-menu-plan", "New Initiative, Epic or Issue", None, |this, window, cx| this.open_form(crate::launch::Flow::Plan, None, window, cx)))
                                 .child(item("new-menu-issue", "New Issue", None, |this, window, cx| this.open_new_issue(None, window, cx)))
+                                .child(item("new-menu-map", "Map the System", None, |this, window, cx| this.map_system(window, cx)))
                                 .child(div().my_1().h(px(1.)).bg(theme.border))
                                 .child(item("new-menu-review", "Review a Pull Request", None, |this, window, cx| this.open_pr_picker(window, cx)))
                                 .child(div().my_1().h(px(1.)).bg(theme.border))
@@ -4079,7 +6610,8 @@ impl Workspace {
             })
     }
 
-    fn tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tabs showing, across the bar or (`vertical`) down the column.
+    fn tabs(&self, vertical: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         // The tabs showing, in order: those of the kind picked, grouped by
         // kind with its icon between groups when asked.
         let mut order: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tab_shows(&self.tabs[i], cx)).collect();
@@ -4100,13 +6632,12 @@ impl Workspace {
                     div()
                         .id(SharedString::from(format!("tab-group-{}", kind.title())))
                         .flex_none()
-                        .h_full()
+                        .map(|d| if vertical { d.w_full().h(px(26.)).border_b_1() } else { d.h_full().border_r_1() })
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_1()
                         .px_2()
-                        .border_r_1()
                         .border_color(theme.border)
                         .bg(theme.tile)
                         .text_xs()
@@ -4130,10 +6661,14 @@ impl Workspace {
             last = Some(kind);
             // A folded group still shows the tab that's open.
             if !collapsed || index == self.active {
-                elements.push(self.tab_element(index, theme, cx).into_any_element());
+                elements.push(self.tab_element(index, vertical, theme, cx).into_any_element());
             }
         }
-        div().id("tabs").flex_1().min_w_0().h_full().flex().flex_row().overflow_x_scroll().children(elements)
+        if vertical {
+            div().id("tabs").flex_1().min_h_0().w_full().flex().flex_col().overflow_y_scroll().children(elements)
+        } else {
+            div().id("tabs").flex_1().min_w_0().h_full().flex().flex_row().overflow_x_scroll().children(elements)
+        }
     }
 
     /// Next or previous among the tabs showing, in the order they show.
@@ -4154,9 +6689,14 @@ impl Workspace {
         self.activate(order[next], window, cx);
     }
 
-    fn tab_element(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_element(&self, index: usize, vertical: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
                 let tab = &self.tabs[index];
                 let (icon, tint) = (self.tab_icon(tab, cx), self.tab_tint(tab, theme, cx));
+                let working = self.tab_signal(tab, cx) == TabSignal::Working;
+                // A review whose PR is merged: GitHub's merge mark, in its
+                // purple, in place of the eye (a working one still glows).
+                let merged = matches!(tab.nav, Nav::Session(session) if self.session(session, cx).is_some_and(|p| p.read(cx).merged));
+                let (icon, icon_tint) = if merged { (crate::icons::MERGE, theme.slot(6)) } else { (icon, tint) };
                 // Filtered to one kind, the tabs need no icon to tell them
                 // apart; a session's state still colours its name.
                 let filtered = self.tab_filter.is_some();
@@ -4164,17 +6704,29 @@ impl Workspace {
                 let session_tint = matches!(tab.nav, Nav::Session(_)).then_some(tint);
                 let active = index == self.active;
                 let label = self.tab_name(tab, cx);
+                let elsewhere = self.runs_elsewhere(tab, cx);
+                let outcome = match tab.nav {
+                    Nav::Session(session) => self.session(session, cx).and_then(|p| p.read(cx).outcome),
+                    _ => None,
+                };
+                let new_commits = match tab.nav {
+                    Nav::Session(session) => self.session(session, cx).map(|p| p.read(cx).new_commits).unwrap_or(0),
+                    _ => 0,
+                };
                 let landing = theme.row_selected;
+                let pinned = self.is_pinned(tab, cx);
                 div()
                     .id(("tab", index))
+                    .group(SharedString::from(format!("tab-{id}")))
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
                     .pl_3()
                     .pr_2()
-                    .h_full()
-                    .border_r_1()
+                    // A row of the column, or a tab across the bar.
+                    .map(|d| if vertical { d.flex_none().w_full().h(px(30.)).border_b_1() } else { d.h_full().border_r_1() })
                     .border_color(theme.border)
                     .cursor_pointer()
                     .text_color(match session_tint.filter(|_| filtered) {
@@ -4202,7 +6754,56 @@ impl Workspace {
                     .on_drag(DraggedTab(index, label.clone()), |dragged, _, _, cx| cx.new(|_| ColumnDrag(dragged.1.clone())))
                     .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(landing))
                     .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| this.move_tab(dragged.0, index, cx)))
-                    .when(!filtered, |d| d.child(gpui::svg().path(icon).size(px(14.)).flex_none().text_color(tint)))
+                    // While Message is open, a Claude Code session's tab
+                    // has a checkbox for whether it gets the message.
+                    .when_some(
+                        self.broadcast.as_ref().and_then(|b| match tab.nav {
+                            Nav::Session(session) if self.messageable(session, cx) => Some((session, b.picked.contains(&session))),
+                            _ => None,
+                        }),
+                        |d, (session, on)| {
+                            d.child(
+                                div()
+                                    .id(("broadcast-pick", index))
+                                    .flex_none()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if on { theme.selected } else { theme.secondary })
+                                    .when(on, |d| d.bg(theme.selected))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(theme.on_selected)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(b) = this.broadcast.as_mut() {
+                                            if !b.picked.remove(&session) {
+                                                b.picked.insert(session);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if on { "✓" } else { "" }),
+                            )
+                        },
+                    )
+                    .when(!filtered, |d| {
+                        let svg = gpui::svg().path(icon).size(px(14.)).flex_none().text_color(icon_tint);
+                        if working {
+                            // Working: glows slowly from grey to white and back.
+                            use gpui::{Animation, AnimationExt};
+                            d.child(svg.with_animation(SharedString::from(format!("tab-working-{id}")), Animation::new(std::time::Duration::from_millis(1800)).repeat(), move |svg, delta| {
+                                let glow = (1. - (delta * std::f32::consts::TAU).cos()) / 2.;
+                                svg.text_color(icon_tint.opacity(0.35 + 0.65 * glow))
+                            }))
+                        } else {
+                            d.child(svg)
+                        }
+                    })
                     .map(|d| match &self.renaming {
                         Some((renamed, field)) if *renamed == id => d.child(
                             div()
@@ -4212,7 +6813,7 @@ impl Workspace {
                                 // switch or drag the tab.
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(|_, _, cx| cx.stop_propagation())
-                                .w(px(180.))
+                                .map(|d| if vertical { d.flex_1().min_w_0() } else { d.w(px(180.)) })
                                 .px_1()
                                 .rounded_sm()
                                 .border_1()
@@ -4220,7 +6821,22 @@ impl Workspace {
                                 .bg(theme.bg)
                                 .child(field.clone()),
                         ),
-                        _ => d.child(div().max_w(px(220.)).truncate().child(label.clone())),
+                        // Down the column the name takes the width, the close at the end.
+                        _ => d.child(div().map(|d| if vertical { d.flex_1().min_w_0() } else { d.max_w(px(220.)) }).truncate().child(label.clone())),
+                    })
+                    // A session that runs somewhere other than the window's
+                    // folder (one started before it, or in another window)
+                    // says where.
+                    // The icon alone; its place's name on hover.
+                    .when_some(elsewhere, |d, (icon, place)| {
+                        let tip = format!("Runs on {place}");
+                        d.child(
+                            div()
+                                .id(("tab-place", index))
+                                .flex_none()
+                                .child(gpui::svg().path(icon).size(px(11.)).text_color(theme.tertiary))
+                                .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into()),
+                        )
                     })
                     .when_some(match &page {
                         _ if self.renaming.as_ref().is_some_and(|(r, _)| *r == id) => None,
@@ -4231,19 +6847,70 @@ impl Workspace {
                     }, |d, count| {
                         d.child(div().text_xs().text_color(theme.secondary).child(count))
                     })
-                    .child(
+                    // A review's PR has new commits since it: the count,
+                    // before the review's own badge.
+                    .when(new_commits > 0 && self.renaming.as_ref().is_none_or(|(r, _)| *r != id), |d| {
+                        let tip = format!("{new_commits} new commit{} since the review", if new_commits == 1 { "" } else { "s" });
+                        d.child(
+                            div()
+                                .id(("tab-commits", index))
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .text_xs()
+                                .text_color(theme.orange())
+                                .child(gpui::svg().path(crate::icons::COMMIT).size(px(12.)).text_color(theme.orange()))
+                                .child(new_commits.to_string())
+                                .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into()),
+                        )
+                    })
+                    // Approved (a review you posted, or every PR of the
+                    // work), every PR merged, or changes requested.
+                    .when_some(outcome, |d, outcome| {
+                        d.child(match outcome {
+                            crate::session::Outcome::Approved => crate::prs::tick_badge_sized(theme.good(), 11.).into_any_element(),
+                            crate::session::Outcome::Merged => gpui::svg().path(crate::icons::MERGE).size(px(13.)).flex_none().text_color(theme.slot(6)).into_any_element(),
+                            crate::session::Outcome::ChangesRequested => crate::prs::icon_badge("icons/close.svg", theme.critical(), 11.).into_any_element(),
+                        })
+                    })
+                    // Pinned, a pin in place of the close button, which
+                    // unpins; otherwise a pin shows on hover beside it,
+                    // laid over the count or badge so it takes no room
+                    // while hidden.
+                    .child({
+                        let group = SharedString::from(format!("tab-{id}"));
+                        let under = if active { theme.bg } else { theme.sidebar };
                         div()
-                            .id(("close-tab", index))
-                            .px_1()
+                            .id(("pin-tab", index))
+                            .flex_none()
+                            .px_0p5()
                             .rounded_sm()
-                            .text_color(theme.tertiary)
+                            .when(!pinned, |d| d.absolute().right(px(26.)).py_0p5().bg(under).invisible().group_hover(group, |s| s.visible()))
                             .hover(|s| s.bg(theme.row_selected))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            .child(gpui::svg().path("icons/pin.svg").size(px(11.)).text_color(if pinned { theme.secondary } else { theme.tertiary }))
+                            .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(if pinned { "Unpin".into() } else { "Pin, so it can't be closed".into() })).into())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(index, window, cx);
+                                this.toggle_pin(index, cx);
                             }))
-                            .child("×"),
-                    )
+                    })
+                    .when(!pinned, |d| {
+                        d.child(
+                            div()
+                                .id(("close-tab", index))
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(theme.tertiary)
+                                .hover(|s| s.bg(theme.row_selected))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(index, window, cx);
+                                }))
+                                .child("×"),
+                        )
+                    })
     }
 
     fn tab_status_of(&self, tab: &Tab, cx: &App) -> TabStatus {
@@ -4281,7 +6948,7 @@ impl Workspace {
     /// it; words match a tab's name and a session's subject.
     fn tab_matches_search(&self, tab: &Tab, cx: &App) -> bool {
         let query = self.tab_query(cx);
-        if query.is_empty() {
+        if query.is_empty() || Self::takes_filter(tab) {
             return true;
         }
         let launch = match tab.nav {
@@ -4302,12 +6969,13 @@ impl Workspace {
         self.tab_filter.is_none_or(|k| self.tab_kind(tab, cx) == k) && self.tab_status.is_none_or(|s| self.tab_status_of(tab, cx) == s) && self.tab_matches_search(tab, cx)
     }
 
-    /// The tab bar's search, after its filter menu.
-    fn tab_search_box(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab bar's search, after its filter menu; `fill` (the tab column)
+    /// takes the rest of the row.
+    fn tab_search_box(&self, fill: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let searching = !self.tab_query(cx).is_empty();
         let found = searching.then(|| self.tabs.iter().filter(|t| self.tab_shows(t, cx)).count());
         div()
-            .flex_none()
+            .map(|d| if fill { d.w_full() } else { d.flex_none() })
             .h_full()
             .flex()
             .flex_row()
@@ -4318,7 +6986,7 @@ impl Workspace {
             .border_color(theme.border)
             .child(
                 div()
-                    .w(px(if searching { 120. } else { 84. }))
+                    .map(|d| if fill { d.flex_1().min_w_0() } else { d.w(px(if searching { 240. } else { 168. })) })
                     .px_1p5()
                     .py_0p5()
                     .rounded_md()
@@ -4365,16 +7033,32 @@ impl Workspace {
             })
     }
 
+    /// Where a session tab's session runs, when that isn't where the
+    /// window's folder is: its icon and the place's name.
+    fn runs_elsewhere(&self, tab: &Tab, cx: &App) -> Option<(&'static str, String)> {
+        let Nav::Session(id) = tab.nav else { return None };
+        let launch = self.session(id, cx)?.read(cx).launch.as_ref()?;
+        let window_server = self.folder.as_ref().and_then(|f| f.location.server.as_ref()).map(|s| s.key());
+        if launch.server.as_ref().map(|s| s.key()) == window_server {
+            return None;
+        }
+        Some(match &launch.server {
+            Some(server) => ("icons/server.svg", server.name()),
+            None => ("icons/screen.svg", "this Mac".into()),
+        })
+    }
+
     /// What kind of tab it is, for its icon and the tab bar's filter.
     fn tab_kind(&self, tab: &Tab, cx: &App) -> TabKind {
         use crate::launch::Flow;
         match tab.nav {
             Nav::Session(id) => match self.session(id, cx).and_then(|p| p.read(cx).launch.as_ref().map(|l| l.flow)) {
-                Some(Flow::Review) => TabKind::Reviews,
+                Some(Flow::Review) => TabKind::Prs,
                 Some(Flow::Work) | Some(Flow::QuickChange) => TabKind::Work,
                 Some(Flow::Plan) => TabKind::Plans,
                 _ => TabKind::Asks,
             },
+            Nav::Pull(_) => TabKind::Prs,
             _ => TabKind::Pages,
         }
     }
@@ -4382,41 +7066,47 @@ impl Workspace {
     /// A tab's own icon: its page's, or its session's kind.
     fn tab_icon(&self, tab: &Tab, cx: &App) -> &'static str {
         match tab.nav {
-            Nav::PullRequests => "icons/pull_request.svg",
-            Nav::Issues => "icons/circle.svg",
-            Nav::Scorecards => "icons/table.svg",
-            Nav::Ci => "icons/play_outlined.svg",
-            Nav::Activity => "icons/git_graph.svg",
-            Nav::Harness(_) => "icons/book.svg",
-            Nav::ReviewPreview => "icons/eye.svg",
-            Nav::SchedulePreview => "icons/clock.svg",
-            Nav::WorkflowsPreview => "icons/git_graph.svg",
             Nav::Session(id) => match self.session(id, cx).map(|p| p.read(cx)) {
+                // A review shows as its PR does, with the eye for claude reading it.
+                Some(page) if page.launch.as_ref().is_some_and(|l| l.flow == crate::launch::Flow::Review) => "icons/eye.svg",
                 Some(page) if page.launch.is_some() => self.tab_kind(tab, cx).icon(),
                 Some(page) if page.kind == Kind::Shell => "icons/terminal.svg",
                 _ => "icons/sparkle.svg",
             },
-            _ => "icons/file.svg",
+            nav => nav_icon(nav),
         }
     }
 
     /// The icon's colour, in place of a dot: a session's state (working,
     /// needs you, your turn, ended), a review's verdict once it's in and
     /// claude's waiting; a page's is plain.
-    fn tab_tint(&self, tab: &Tab, theme: &Theme, cx: &App) -> gpui::Hsla {
-        let Nav::Session(id) = tab.nav else { return theme.secondary };
-        let Some(page) = self.session(id, cx) else { return theme.secondary };
-        let state = page.read(cx).state;
-        if matches!(state, State::YourTurn | State::Ended) {
-            if let Some(verdict) = page.read(cx).review().and_then(|r| r.read(cx).verdict()) {
-                return match verdict.as_str() {
-                    "approve" => theme.good(),
-                    "request_changes" => theme.critical(),
-                    _ => theme.selected,
-                };
-            }
+    /// What a tab's icon says, and only this: whether claude is working,
+    /// and whether it wants you. Outcomes (a verdict, a PR's state) are on
+    /// the page, not the icon.
+    fn tab_signal(&self, tab: &Tab, cx: &App) -> TabSignal {
+        let Nav::Session(id) = tab.nav else { return TabSignal::Quiet };
+        let Some(page) = self.session(id, cx).map(|p| p.read(cx)) else { return TabSignal::Quiet };
+        let unseen = self.seen.get(&id).is_none_or(|at| *at < page.since);
+        match page.state {
+            State::Working => TabSignal::Working,
+            // It can't go on without you, looked at or not.
+            State::NeedsYou => TabSignal::Asking,
+            State::YourTurn if unseen => TabSignal::Done,
+            State::YourTurn => TabSignal::Quiet,
+            State::Ended => TabSignal::Ended,
         }
-        state_tint(state, theme)
+    }
+
+    /// The icon's colour for its signal (working is drawn glowing, from
+    /// white).
+    fn tab_tint(&self, tab: &Tab, theme: &Theme, cx: &App) -> gpui::Hsla {
+        match self.tab_signal(tab, cx) {
+            TabSignal::Working => theme.fg,
+            TabSignal::Asking => theme.orange(),
+            TabSignal::Done => theme.selected,
+            TabSignal::Quiet => theme.secondary,
+            TabSignal::Ended => theme.tertiary,
+        }
     }
 
     /// Whether a tab's session is waiting on the person.
@@ -4582,9 +7272,17 @@ impl Workspace {
                 Page::Scorecard(page) => page.into_any_element(),
                 Page::Activity(page) => page.into_any_element(),
                 Page::Harness(page) => page.into_any_element(),
+                Page::HarnessFiles(page) => page.into_any_element(),
                 Page::ReviewPreview(page) => page.into_any_element(),
                 Page::SchedulePreview(page) => page.into_any_element(),
                 Page::WorkflowsPreview(page) => page.into_any_element(),
+                Page::Planning(page) => page.into_any_element(),
+                Page::AgentMetrics(page) => page.into_any_element(),
+                Page::Releases(page) => page.into_any_element(),
+                Page::Settings(page) => page.into_any_element(),
+                Page::Scans(page) => page.into_any_element(),
+                Page::Sbom(page) => page.into_any_element(),
+                Page::Pull(page) => page.into_any_element(),
                 Page::None => div().into_any_element(),
             },
             Some(nav) => div()
@@ -4616,216 +7314,6 @@ impl Workspace {
                 .child("No page open. Pick one in the sidebar.")
                 .into_any_element(),
         }
-    }
-
-    // MARK: Your work
-
-    /// The menu bar's list in the window: sessions wanting you first, then
-    /// reviews asked of you, your PRs needing you, the rest of your PRs,
-    /// the sessions still working, and issues assigned to you. A session or
-    /// an issue switches to its tab; a PR opens on GitHub (no PR page yet).
-    fn your_work(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut waiting: Vec<&Entity<SessionPage>> =
-            self.sessions.iter().filter(|s| matches!(s.read(cx).state, State::NeedsYou | State::YourTurn)).collect();
-        waiting.sort_by_key(|s| (s.read(cx).state.rank(), s.read(cx).since));
-        let working: Vec<&Entity<SessionPage>> = self.sessions.iter().filter(|s| s.read(cx).state == State::Working).collect();
-        let ended: Vec<&Entity<SessionPage>> = self.sessions.iter().filter(|s| s.read(cx).state == State::Ended).collect();
-        let needing: Vec<&Pr> = self.work.mine.iter().filter(|p| p.needs().is_some_and(|n| n != "Ready to merge")).collect();
-        let others: Vec<&Pr> = self.work.mine.iter().filter(|p| !p.needs().is_some_and(|n| n != "Ready to merge")).collect();
-        let assigned = match &self.work.login {
-            Some(login) => self.issues.read(cx).assigned_to(login),
-            None => Vec::new(),
-        };
-        let count = waiting.len() + self.work.reviews.len() + needing.len();
-        let orange: gpui::Hsla = gpui::rgb(0xFF9F0A).into();
-        let red: gpui::Hsla = gpui::rgb(0xFF453A).into();
-        let green: gpui::Hsla = gpui::rgb(0x30D158).into();
-
-        let section = |title: &'static str, count: usize, tint: gpui::Hsla| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_1()
-                .pt_3()
-                .pb_1()
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title))
-                .child(
-                    div()
-                        .px_1p5()
-                        .rounded_full()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(tint.opacity(0.18))
-                        .text_color(tint)
-                        .child(count.to_string()),
-                )
-        };
-        let row = |id: (&'static str, usize), tint: gpui::Hsla, title: String, detail: String| {
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_2()
-                .px_1()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.row_selected))
-                .child(div().mt(px(5.)).size(px(8.)).flex_none().rounded_full().bg(tint))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().truncate().child(title))
-                        .child(div().text_xs().text_color(theme.secondary).truncate().child(detail)),
-                )
-        };
-        let session_row = |index: usize, page: &Entity<SessionPage>, cx: &mut Context<Self>| {
-            let p = page.read(cx);
-            let id = p.id;
-            let detail = format!("{} · {}", p.state.label(), relative_date(p.since.with_timezone(&Utc), Utc::now()));
-            row(("work-session", index), state_tint(p.state, theme), p.title(cx), detail).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if let Some(index) = this.tabs.iter().position(|t| t.nav == Nav::Session(id)) {
-                    this.activate(index, window, cx);
-                }
-            }))
-        };
-        let pr_row = |index: usize, pr: &Pr, tint: gpui::Hsla, detail: String, cx: &mut Context<Self>| {
-            let url = pr.url.clone();
-            row(("work-pr", index), tint, pr.title.clone(), detail).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
-        };
-        let mine_tint = |pr: &Pr| match pr.needs() {
-            Some("Checks failing") => red,
-            Some("Changes requested" | "Conflicts") => orange,
-            Some("Ready to merge") => green,
-            _ => theme.tertiary,
-        };
-
-        let mut list = div().flex().flex_col();
-        let mut index = 0;
-        if count == 0 {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .py_4()
-                    .child(div().text_color(green).text_lg().child("✓"))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("All clear"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.secondary)
-                            .text_center()
-                            .child("No reviews waiting, nothing failing, no session waiting on you."),
-                    ),
-            );
-        }
-        if !waiting.is_empty() {
-            list = list.child(section("Sessions waiting on you", waiting.len(), orange));
-            for page in &waiting {
-                list = list.child(session_row(index, page, cx));
-                index += 1;
-            }
-        }
-        if !self.work.reviews.is_empty() {
-            list = list.child(section("Reviews asked of you", self.work.reviews.len(), theme.selected));
-            for pr in &self.work.reviews {
-                let detail = format!(
-                    "{}#{}{} · {}",
-                    pr.short_repo(),
-                    pr.number,
-                    pr.author.as_ref().map(|a| format!(" · {a}")).unwrap_or_default(),
-                    relative_date(pr.updated, Utc::now())
-                );
-                list = list.child(pr_row(index, pr, theme.selected, detail, cx));
-                index += 1;
-            }
-        }
-        if !needing.is_empty() {
-            list = list.child(section("Your PRs needing you", needing.len(), red));
-            for pr in &needing {
-                let detail = format!("{}#{} · {}", pr.short_repo(), pr.number, pr.standing());
-                list = list.child(pr_row(index, pr, mine_tint(pr), detail, cx));
-                index += 1;
-            }
-        }
-        if !working.is_empty() {
-            list = list.child(section("Sessions working", working.len(), green));
-            for page in &working {
-                list = list.child(session_row(index, page, cx));
-                index += 1;
-            }
-        }
-        if !others.is_empty() {
-            list = list.child(section("Your other PRs", others.len(), theme.secondary));
-            for pr in &others {
-                let detail = format!("{}#{} · {}", pr.short_repo(), pr.number, pr.standing());
-                list = list.child(pr_row(index, pr, mine_tint(pr), detail, cx));
-                index += 1;
-            }
-        }
-        if let Some(live) = self.work.issues.clone().filter(|i| !i.is_empty()) {
-            list = list.child(section("Assigned to you", live.len(), green));
-            for issue in live.into_iter().take(8) {
-                let detail = format!("{}#{} · updated {}", issue.repo.rsplit('/').next().unwrap_or(&issue.repo), issue.number, relative_date(issue.updated, Utc::now()));
-                let (id, url) = (issue.id.clone(), issue.url.clone());
-                list = list.child(row(("work-issue", index), green, issue.title.clone(), detail).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    // In a drawer when it's this org's, else on GitHub.
-                    match this.issues.read(cx).issue(&id) {
-                        Some(found) => {
-                            this.navigate(Nav::Issues, false, window, cx);
-                            this.push_drawer(found, cx);
-                        }
-                        None => cx.open_url(&url),
-                    }
-                })));
-                index += 1;
-            }
-        } else if !assigned.is_empty() {
-            list = list.child(section("Assigned to you", assigned.len(), green));
-            for issue in assigned.into_iter().take(8) {
-                let detail = format!("{}#{} · updated {}", issue.repo_name, issue.number, relative_date(issue.updated_at.unwrap_or(issue.created_at), Utc::now()));
-                let title = issue.title.clone();
-                list = list.child(row(("work-issue", index), green, title, detail).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(Nav::Issues, false, window, cx);
-                    this.push_drawer(issue.clone(), cx);
-                })));
-                index += 1;
-            }
-        }
-        if !ended.is_empty() {
-            list = list.child(section("Ended", ended.len(), theme.tertiary));
-            for page in &ended {
-                list = list.child(session_row(index, page, cx));
-                index += 1;
-            }
-        }
-
-        let summary = match &self.work.login {
-            Some(login) => format!(
-                "{} · {} · {}",
-                login,
-                match count {
-                    0 => "nothing waiting".to_string(),
-                    1 => "1 thing waiting".to_string(),
-                    n => format!("{n} things waiting"),
-                },
-                if self.work.live { "live from GitHub" } else { "from the cache" }
-            ),
-            None => "Not signed in: only sessions show".to_string(),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(div().text_xs().text_color(theme.secondary).child(summary))
-            .child(list)
     }
 
     // MARK: Inspector
@@ -4884,7 +7372,7 @@ impl Workspace {
                     )
                     .into_any_element()
             }
-            None => self.your_work(theme, cx).into_any_element(),
+            None => div().into_any_element(),
         };
         div()
             .relative()
@@ -4907,7 +7395,7 @@ impl Workspace {
                     .bg(theme.sidebar)
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().flex_1().text_color(theme.secondary).child(if self.inspector.is_some() { "Repository" } else { "Your Work" }))
+                    .child(div().flex_1().text_color(theme.secondary).child("Repository"))
                     .child(
                         div()
                             .id("close-inspector")
@@ -4923,22 +7411,6 @@ impl Workspace {
                             .child("×"),
                     ),
             )
-            .when(self.inspector.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("back-to-work")
-                        .px_3()
-                        .pt_2()
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(theme.selected)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.inspector = None;
-                            cx.notify();
-                        }))
-                        .child("‹ Your Work"),
-                )
-            })
             .child(div().id("inspector-body").flex_1().min_h_0().overflow_y_scroll().p_3().child(body))
             .child(self.resize_handle("resize-inspector", Edge::Inspector, cx))
     }
@@ -5134,7 +7606,11 @@ impl Workspace {
                                 .id(SharedString::from(format!("{key}-{seq}-{}", pr.url)))
                                 .text_color(theme.selected)
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
+                                // Its drawer on top, from the PR cache or GitHub.
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match ItemLink::from_url(&url, None, "") {
+                                    Some(link) => this.open_item(link, cx),
+                                    None => cx.open_url(&url),
+                                }))
                                 .child(pr.repo.as_ref().map_or(format!("#{}", pr.number), |r| format!("{r}#{}", pr.number))),
                         )
                         .child(pill(label, color))
@@ -5150,7 +7626,7 @@ impl Workspace {
             None => quiet("Loading".into()).into_any_element(),
             Some(None) => quiet("Not in Gannin's caches yet: open it in Gannin once, or on GitHub.".into()).into_any_element(),
             Some(Some(t)) if t.body.trim().is_empty() => div().text_color(theme.tertiary).child("No description").into_any_element(),
-            Some(Some(t)) => markdown(&format!("description-{seq}"), &t.body, theme),
+            Some(Some(t)) => self.text_card(&format!("description-{seq}"), None, None, None, &t.body, theme, cx),
         });
 
         let comments = text.map(|t| {
@@ -5173,33 +7649,7 @@ impl Workspace {
                     )
                 })
                 .children(t.comments.iter().enumerate().map(|(i, comment)| {
-                    let link = comment.url.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(div().font_weight(FontWeight::MEDIUM).child(comment.author.clone()))
-                                .when_some(comment.at, |d, at| d.child(quiet(relative_date(at, now))))
-                                .child(div().flex_1())
-                                .when_some(link, |d, url| {
-                                    d.child(
-                                        div()
-                                            .id(("comment-link", seq * 1000 + i))
-                                            .text_xs()
-                                            .text_color(theme.selected)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
-                                            .child("Open"),
-                                    )
-                                }),
-                        )
-                        .child(markdown(&format!("comment-{seq}-{i}"), &comment.body, theme))
+                    self.text_card(&format!("comment-{seq}-{i}"), Some(&comment.author), comment.at, comment.url.clone(), &comment.body, theme, cx)
                 }))
         });
 
@@ -5239,6 +7689,7 @@ impl Workspace {
             .flex_col()
             .gap_5()
             .p_4()
+            .child(crate::note_editor::linked_section(&crate::links::Link::Issue { repo: issue.repo.clone(), number: issue.number as u64 }, Some(&self.linked_todo), theme, cx))
             .border_l_1()
             .border_color(theme.border)
             .child(div().flex().flex_col().child(group("Assignees".into())).map(|d| {
@@ -5406,8 +7857,8 @@ impl Workspace {
         // Linked issues open on top, from the issue store when it has them.
         let linked = (!pr.linked.is_empty()).then(|| {
             div().flex().flex_col().gap_1().child(heading("Linked issues", Some(pr.linked.len()))).children(pr.linked.iter().enumerate().map(|(i, issue)| {
-                let (id, url) = (issue.id.clone(), issue.url.clone());
                 let closed = issue.state.as_deref() == Some("CLOSED");
+                let link = ItemLink { id: Some(issue.id.clone()).filter(|i| !i.is_empty()), repo: issue.repo.clone().unwrap_or_else(|| pr.repo.clone()), number: issue.number, title: issue.title.clone(), url: issue.url.clone(), pull: Some(false), open: Some(!closed) };
                 div()
                     .id(SharedString::from(format!("pr-linked-{seq}-{i}")))
                     .flex()
@@ -5419,10 +7870,7 @@ impl Workspace {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.tile))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match this.issues.read(cx).issue(&id) {
-                        Some(found) => this.push_drawer(found, cx),
-                        None => cx.open_url(&url),
-                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_item(link.clone(), cx)))
                     .child(if closed { pill("Closed", theme.slot(6)) } else { pill("Open", theme.good()) })
                     .child(div().flex_1().truncate().child(issue.title.clone()))
                     .child(div().text_color(theme.secondary).child(match issue.repo.as_deref().filter(|r| *r != pr.repo) {
@@ -5437,25 +7885,12 @@ impl Workspace {
             None => quiet("Loading".into()).into_any_element(),
             Some(None) => quiet("Not in Gannin's caches yet: open it in Gannin once, or on GitHub.".into()).into_any_element(),
             Some(Some(t)) if t.body.trim().is_empty() => div().text_color(theme.tertiary).child("No description").into_any_element(),
-            Some(Some(t)) => markdown(&format!("pr-description-{seq}"), &t.body, theme),
+            Some(Some(t)) => self.text_card(&format!("pr-description-{seq}"), None, None, None, &t.body, theme, cx),
         });
         let comments = text.filter(|t| !t.comments.is_empty()).map(|t| {
             let count = t.comment_count.unwrap_or(t.comments.len());
             div().flex().flex_col().gap_3().child(heading("Comments", Some(count))).children(t.comments.iter().enumerate().map(|(i, comment)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(comment.author.clone()))
-                            .when_some(comment.at, |d, at| d.child(quiet(relative_date(at, now)))),
-                    )
-                    .child(markdown(&format!("pr-comment-{seq}-{i}"), &comment.body, theme))
+                self.text_card(&format!("pr-comment-{seq}-{i}"), Some(&comment.author), comment.at, comment.url.clone(), &comment.body, theme, cx)
             }))
         });
 
@@ -5485,6 +7920,11 @@ impl Workspace {
                 .when_some(note, |d, note| d.child(div().text_xs().text_color(theme.secondary).child(note)))
         };
         let mut right = div().w(px(280.)).flex_none().flex().flex_col().gap_5().p_4().border_l_1().border_color(theme.border);
+        // Your notes and todos first, then what it relates to, as on the PR's page.
+        right = right.child(crate::note_editor::linked_section(&crate::links::Link::Pr { repo: pr.repo.clone(), number: pr.number as u64 }, Some(&self.linked_todo), theme, cx));
+        if let Some(related) = drawer.related.clone() {
+            right = right.child(related);
+        }
         if let Some(login) = &pr.author {
             right = right.child(
                 div().flex().flex_col().child(group("Author")).child(person(login, pr.author_avatar.as_deref(), pr.author_name.clone(), pr.author_is_bot.then(|| "bot".into()), cx)),
@@ -5507,6 +7947,56 @@ impl Workspace {
         right = right.child(assignees).child(reviewers);
 
         div().flex().flex_col().child(header).child(div().flex().flex_row().items_start().child(left).child(right))
+    }
+
+    /// A description or comment in a box, as GitHub draws them: who and
+    /// when along the top (a link to it on GitHub when there is one), then
+    /// the text as GitHub shows it, callouts boxed and <details> folded.
+    #[allow(clippy::too_many_arguments)]
+    fn text_card(&self, id: &str, author: Option<&str>, at: Option<chrono::DateTime<chrono::Utc>>, url: Option<String>, body: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let text = crate::markdown::github(id, body, theme, &self.open_details, |this: &mut Self, key| {
+            if !this.open_details.remove(&key) {
+                this.open_details.insert(key);
+            }
+        }, cx);
+        div()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .when(author.is_some() || at.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme.tile)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .when_some(author, |d, who| d.child(div().font_weight(FontWeight::MEDIUM).child(who.to_string())))
+                        .when_some(at, |d, at| d.child(div().text_color(theme.secondary).child(relative_date(at, chrono::Utc::now()))))
+                        .child(div().flex_1())
+                        .when_some(url, |d, url| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("{id}-link")))
+                                    .text_xs()
+                                    .text_color(theme.selected)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
+                                    .child("Open on GitHub"),
+                            )
+                        }),
+                )
+            })
+            .child(div().p_3().child(text))
+            .into_any_element()
     }
 
     /// A harness document: its title, status, date and path; what it's
@@ -5567,6 +8057,7 @@ impl Workspace {
                 let found = self.issues.read(cx).issue_by_number(&repo, number);
                 let title = found.as_ref().map(|f| f.title.clone()).unwrap_or_default();
                 let url = format!("https://github.com/{repo}/issues/{number}");
+                let repo_for_link = repo.clone();
                 div()
                     .id(SharedString::from(format!("doc-issue-{seq}-{i}")))
                     .flex()
@@ -5580,7 +8071,8 @@ impl Workspace {
                     .hover(|s| s.bg(theme.tile))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match &found {
                         Some(issue) => this.push_drawer(issue.clone(), cx),
-                        None => cx.open_url(&url),
+                        // Not synced: looked up on GitHub, then its drawer.
+                        None => this.open_item(ItemLink { id: None, repo: repo_for_link.clone(), number, title: String::new(), url: url.clone(), pull: None, open: None }, cx),
                     }))
                     .child(div().text_color(theme.selected).child(format!("{}#{number}", repo.rsplit('/').next().unwrap_or(&repo))))
                     .child(div().flex_1().truncate().child(title))
@@ -5610,6 +8102,9 @@ impl Workspace {
                     .flex_col()
                     .gap_6()
                     .p_5()
+                    .children(crate::harness::open_tasks(&format!("drawer-{seq}"), doc, theme, cx).map(|tasks| {
+                        div().flex().flex_col().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Open Tasks · {}", doc.tasks - doc.tasks_done))).child(tasks)
+                    }))
                     .children(issues)
                     .child(markdown(&format!("doc-{seq}"), doc.body(), theme)),
             )
@@ -5627,34 +8122,99 @@ impl Workspace {
             .right_0()
             .bottom_0()
             .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_switcher(window, cx)))
-    }
-
-    /// The second line under an org: which of its caches the pilot found.
-    fn org_detail(&self, org: &str) -> String {
-        let support = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Application Support");
-        let has = |folder: &str| support.join(folder).join(format!("{org}.json")).exists();
-        let mut found = Vec::new();
-        if has("StoredIssues") {
-            found.push("Issues");
-        }
-        if has("Actions") {
-            found.push("CI");
-        }
-        if found.is_empty() { "Nothing cached yet".into() } else { found.join(" • ") }
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if this.remotes.is_some() {
+                        this.close_remotes(window, cx);
+                    } else {
+                        this.close_switcher(window, cx);
+                    }
+                }),
+            )
     }
 
     fn switcher_panel(&self, switcher: &Switcher, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let pick = switcher.pick;
         let matches = self.switcher_items(pick, &switcher.query);
         let current = match pick {
-            Pick::Org => self.org.clone(),
+            Pick::Folder => self.folder.as_ref().map(|f| f.location.key()),
             Pick::Project => self.project.clone(),
         };
-        let (prompt, none, action) = match pick {
-            Pick::Org => ("Find an org", "No org matches", "Org settings"),
-            Pick::Project => ("Find a project", "No project matches", "Project settings"),
+        let typing_path = switcher.server.as_ref().map(|s| s.name());
+        let (prompt, none) = match (pick, &typing_path) {
+            (_, Some(server)) => (format!("A folder's path on {server}, such as ~/Code/acme"), String::new()),
+            (Pick::Folder, None) => ("Find a harness".to_string(), "No harness matches".to_string()),
+            (Pick::Project, None) => ("Find a project".to_string(), "No project matches".to_string()),
         };
+        let matches = if typing_path.is_some() { Vec::new() } else { matches };
+        let recents = if pick == Pick::Folder { crate::folders::recent() } else { Vec::new() };
+        // Typing a path on a server: what Return does, in place of the list.
+        let typing_note = typing_path.as_ref().map(|server| {
+            div()
+                .mx_1()
+                .px_2()
+                .py_1p5()
+                .text_sm()
+                .text_color(theme.secondary)
+                .child(format!("Return opens it on {server}; Escape goes back. It's read there, and its sessions run there."))
+        });
+        // Open Recent's footer, as Zed's: open a folder here or on a server.
+        let footer_button = |id: &'static str, label: &'static str, keys: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.row_selected))
+                .child(label)
+                .when(!keys.is_empty(), |d| d.child(div().text_xs().text_color(theme.tertiary).child(keys)))
+        };
+        // The project picker's: its projects are managed in Settings.
+        let project_footer = (pick == Pick::Project).then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(footer_button("switcher-add-project", "Add Project", "").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.switcher = None;
+                    this.navigate(Nav::Settings, false, window, cx);
+                    if let Page::Settings(page) = this.current_page() {
+                        page.update(cx, |page, cx| page.start_adding_project(window, cx));
+                    }
+                })))
+                .child(footer_button("switcher-manage-projects", "Manage Projects", "⌘,").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.switcher = None;
+                    this.navigate(Nav::Settings, false, window, cx);
+                })))
+        });
+        let footer = (pick == Pick::Folder && typing_path.is_none()).then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(footer_button("switcher-open-folder", "Open Local Folder", "⌘O").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_folder(window, cx))))
+                .child(footer_button("switcher-open-remote", "Open Remote Folder", "").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.switcher = None;
+                    this.toggle_remotes(window, cx);
+                })))
+        });
         div()
             .id("switcher")
             .track_focus(&self.switcher_focus)
@@ -5691,29 +8251,7 @@ impl Workspace {
                         }
                     }),
             )
-            // Actions first, then the list.
-            .child(
-                div().flex().flex_col().py_1().border_b_1().border_color(theme.border).child(
-                    div()
-                        .id("switcher-settings")
-                        .mx_1()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.row_selected))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.close_switcher(window, cx);
-                            this.navigate(Nav::Settings, false, window, cx);
-                        }))
-                        .child(div().w(px(16.)).text_color(theme.secondary).child("⚙"))
-                        .child(action),
-                ),
-            )
+            .children(typing_note)
             .child(
                 div()
                     .id("switcher-list")
@@ -5725,44 +8263,78 @@ impl Workspace {
                         let highlighted = index == switcher.highlighted;
                         let is_current = current.as_ref() == Some(key);
                         let chosen = key.clone();
-                        let detail = match pick {
-                            Pick::Org => self.org_detail(key),
-                            Pick::Project => self.projects.iter().find(|p| &p.id == key).map_or_else(String::new, |p| {
-                                let repos = match p.repos.len() {
-                                    0 => "every repo".to_string(),
-                                    1 => "1 repo".to_string(),
-                                    n => format!("{n} repos"),
-                                };
-                                format!("{repos} • {}", p.id)
-                            }),
-                        };
-                        div()
+                        let row = div()
                             .id(("switcher-item", index))
                             .mx_1()
                             .px_2()
-                            .py_1p5()
                             .rounded_md()
                             .flex()
                             .flex_row()
-                            .items_start()
-                            .gap_3()
                             .cursor_pointer()
                             .when(highlighted, |d| d.bg(theme.row_selected))
                             .hover(|s| s.bg(theme.row_selected))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.choose(pick, chosen.clone(), window, cx)))
-                            .child(div().w(px(16.)).pt_0p5().text_color(theme.selected).child(if is_current { "✓" } else { "" }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_base().truncate().child(label.clone()))
-                                    .child(div().text_sm().text_color(theme.secondary).truncate().child(detail)),
-                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.choose(pick, chosen.clone(), window, cx)));
+                        match pick {
+                            // One line, as Zed's Open Recent: this Mac or a
+                            // server by its icon, the name, then where it is,
+                            // muted; the window's own folder ticked at the end.
+                            Pick::Folder => {
+                                let recent = recents.iter().find(|r| &r.location.key() == key);
+                                let remote = recent.is_some_and(|r| r.location.server.is_some());
+                                let place = recent.map_or_else(String::new, |r| {
+                                    let path = home_relative(&r.location.path);
+                                    match &r.location.server {
+                                        Some(server) => format!("{} · {path}", server.name()),
+                                        None => path,
+                                    }
+                                });
+                                row.py_1()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(gpui::svg().path(if remote { "icons/server.svg" } else { "icons/screen.svg" }).size(px(14.)).flex_none().text_color(theme.secondary))
+                                    .child(div().flex_none().max_w(px(160.)).truncate().child(label.clone()))
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(theme.tertiary).child(place))
+                                    .child(div().flex_none().w(px(14.)).text_color(theme.selected).child(if is_current { "✓" } else { "" }))
+                            }
+                            Pick::Project => {
+                                let detail = self.projects.iter().find(|p| &p.id == key).map_or_else(String::new, |p| {
+                                    let repos = match p.repos.len() {
+                                        0 => "every repo".to_string(),
+                                        1 => "1 repo".to_string(),
+                                        n => format!("{n} repos"),
+                                    };
+                                    format!("{repos} • {}", p.id)
+                                });
+                                row.py_1p5()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(div().w(px(16.)).pt_0p5().text_color(theme.selected).child(if is_current { "✓" } else { "" }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().text_base().truncate().child(label.clone()))
+                                            .child(div().text_sm().text_color(theme.secondary).truncate().child(detail)),
+                                    )
+                            }
+                        }
                     }))
-                    .when(matches.is_empty(), |d| d.child(div().px_3().py_2().text_color(theme.secondary).child(none))),
+                    .when(matches.is_empty() && typing_path.is_none(), |d| d.child(div().px_3().py_2().text_color(theme.secondary).child(none))),
             )
+            .children(footer)
+            .children(project_footer)
+    }
+}
+
+/// A path with the home folder as ~, as Zed shows one. A server's path is
+/// already as it was typed there.
+fn home_relative(path: &std::path::Path) -> String {
+    let shown = path.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && shown.starts_with(&home) => format!("~{}", &shown[home.len()..]),
+        _ => shown,
     }
 }
 
@@ -5828,20 +8400,69 @@ fn work_brief(issue: &IssueItem, text: Option<&IssueText>, parent: Option<&Issue
     out
 }
 
-/// A session's state as a colour, as `SessionState.color`.
-fn state_tint(state: State, theme: &Theme) -> gpui::Hsla {
-    match state {
-        State::NeedsYou => gpui::rgb(0xFF9F0A).into(),
-        State::YourTurn => theme.selected,
-        State::Working => gpui::rgb(0x30D158).into(),
-        State::Ended => theme.tertiary,
+/// The tab column's foot and the Message composer beside it: one height,
+/// so they line up as a strip.
+const FOOT_HEIGHT: f32 = 40.;
+
+/// What a tab's icon tells: claude working, claude asking you something,
+/// finished and not looked at since, or nothing to say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabSignal {
+    Working,
+    Asking,
+    Done,
+    Quiet,
+    Ended,
+}
+
+/// A page's icon, on its tab and its row in the navigation.
+fn nav_icon(nav: Nav) -> &'static str {
+    match nav {
+        Nav::PullRequests | Nav::Pull(_) => "icons/pull_request.svg",
+        Nav::Issues => crate::icons::ISSUE,
+        Nav::Scorecards => "icons/table.svg",
+        Nav::Ci => "icons/play_outlined.svg",
+        Nav::Activity => "icons/git_graph.svg",
+        Nav::Harness(kind) => kind.icon(),
+        Nav::HarnessFiles => "icons/folder.svg",
+        Nav::ReviewPreview => "icons/eye.svg",
+        Nav::SchedulePreview => "icons/clock.svg",
+        Nav::WorkflowsPreview => "icons/git_graph.svg",
+        Nav::Planning => "icons/list_todo.svg",
+        Nav::Settings => "icons/settings.svg",
+        Nav::AgentMetrics => "icons/sparkle.svg",
+        Nav::Releases => "icons/box.svg",
+        Nav::Scans => crate::icons::SHIELD,
+        Nav::Sbom => "icons/box.svg",
+        Nav::Session(_) => "icons/sparkle.svg",
+        _ => "icons/file.svg",
     }
 }
 
 
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let display = || window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
+        self.window_place = match window.window_bounds() {
+            gpui::WindowBounds::Windowed(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: false, display: display() }),
+            gpui::WindowBounds::Maximized(b) => Some(crate::state::SavedBounds { x: b.origin.x.into(), y: b.origin.y.into(), width: b.size.width.into(), height: b.size.height.into(), maximized: true, display: display() }),
+            // Full screen comes back as the window it was.
+            gpui::WindowBounds::Fullscreen(_) => self.window_place.clone(),
+        };
         self.persist(cx);
+        // A closed tab takes its focus with it, and with nothing focused the
+        // window's shortcuts (another ⌘W) go nowhere: the tab now showing
+        // takes it.
+        if window.focused(cx).is_none() && self.switcher.is_none() {
+            self.focus_current(window, cx);
+        }
+        // The session on screen is seen as it is now.
+        if window.is_window_active() {
+            if let Some(Nav::Session(id)) = self.current() {
+                self.seen.insert(id, chrono::Local::now());
+            }
+        }
         // A promised file or picture dropped on the window goes to New
         // Issue while it shows.
         crate::promise_drop::set_accepting(self.new_issue_showing().is_some());
@@ -5858,7 +8479,7 @@ impl Render for Workspace {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.tab_bar(&theme, cx))
+            .when(!self.tabs_on_left, |d| d.child(self.tab_bar(&theme, cx)))
             .child(
                 div()
                     .flex_1()
@@ -5870,6 +8491,8 @@ impl Render for Workspace {
                     // as they were for Back.
                     .when_some(self.new_issue_showing(), |d, form| d.child(div().absolute().top_0().left_0().right_0().bottom_0().occlude().child(form))),
             )
+            // Message's composer along the bottom, where messages are typed.
+            .when_some(self.broadcast_bar(&theme, cx), |d, bar| d.child(bar))
 ;
         div()
             .id("workspace")
@@ -5879,13 +8502,33 @@ impl Render for Workspace {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
-                this.inspector_open = !this.inspector_open;
+            .on_action(cx.listener(|this, _: &ToggleHarness, _, cx| {
+                this.toggle_harness(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &NewAgentSession, window, cx| {
+                if this.agent_picker.is_some() {
+                    this.close_agent_picker(window, cx);
+                } else {
+                    this.open_agent_picker(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewClaudeSession, window, cx| this.new_session(Kind::Claude, window, cx)))
+            .on_action(cx.listener(|this, _: &NewAgySession, window, cx| this.new_session(Kind::Agy, window, cx)))
+            .on_action(cx.listener(|_this, _: &UseClaudeDefault, _, cx| {
+                crate::agent::set_default_provider(crate::agent::Provider::Claude);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &UseAgyDefault, _, cx| {
+                crate::agent::set_default_provider(crate::agent::Provider::Agy);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_session(Kind::Shell, window, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh_quietly(cx)))
+            .on_action(cx.listener(|this, _: &ToggleTabsOnLeft, _, cx| {
+                this.tabs_on_left = !this.tabs_on_left;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| {
                 this.sync.open = !this.sync.open;
                 cx.notify();
@@ -5897,11 +8540,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewWindow, _, cx| this.new_window(cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step_tab(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.step_tab(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(Pick::Org, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(Pick::Folder, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(window, cx)))
             // Escape closes the top drawer; the switcher takes it first when open.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.sign_in.is_some() {
                     this.cancel_sign_in(cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.agent_picker.is_some() {
+                    this.close_agent_picker(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.account_open || this.new_menu_open) {
                     this.account_open = false;
@@ -5939,12 +8588,14 @@ impl Render for Workspace {
                     .flex_row()
                     .when(self.sidebar_open, |d| d.child(self.sidebar(&theme, cx)))
                     .when(self.harness_open, |d| d.child(self.harness_panel(&theme, cx)))
+                    .when(self.tabs_on_left, |d| d.child(self.tab_column(&theme, cx)))
                     .child(center)
-                    .when(self.inspector_open, |d| d.child(self.inspector(&theme, cx)))
-                    .when(self.sync.open, |d| d.child(self.sync_panel(&theme, cx))),
+                    .when(self.inspector_open && self.inspector.is_some(), |d| d.child(self.inspector(&theme, cx)))
+                    .when(self.sync.open, |d| d.child(self.sync_panel(&theme, cx)))
+                    .when_some(self.marra_dock.clone(), |d, marra| d.child(div().flex_none().w(px(400.)).h_full().border_l_1().border_color(theme.border).child(marra))),
             )
             .child(self.status_bar(&theme, cx))
-            .when(self.switcher.is_some(), |d| d.child(self.switcher_backdrop(cx)))
+            .when(self.switcher.is_some() || self.remotes.is_some(), |d| d.child(self.switcher_backdrop(cx)))
             .when(self.account_open, |d| {
                 d.child(
                     div()
@@ -5966,6 +8617,9 @@ impl Render for Workspace {
             .when_some(self.sign_in.as_ref(), |d, step| d.child(self.sign_in_sheet(step, &theme, cx)))
             .when_some(self.schedule_sheet.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
                 d.child(div().id("schedule-sheet-scrim").absolute().top_0().left_0().right_0().bottom_0().occlude().bg(gpui::black().opacity(0.35)).flex().justify_center().pt(px(50.)).child(sheet))
+            })
+            .when_some(self.review_stack_sheet.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
+                d.child(div().id("review-stack-scrim").absolute().top_0().left_0().right_0().bottom_0().occlude().bg(gpui::black().opacity(0.35)).flex().justify_center().pt(px(50.)).child(sheet))
             })
             .when_some(self.explain.as_ref().map(|(sheet, _)| sheet.clone()), |d, sheet| {
                 d.child(
@@ -6026,5 +8680,47 @@ impl Render for Workspace {
                         .child(form),
                 )
             })
+            .when_some(self.agent_picker, |d, selected| {
+                d.child(
+                    div()
+                        .id("agent-picker-scrim")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .bg(gpui::black().opacity(0.35))
+                        .flex()
+                        .justify_center()
+                        .pt(px(110.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.close_agent_picker(window, cx);
+                            }),
+                        )
+                        .child(self.agent_picker_sheet(selected, &theme, cx)),
+                )
+            })
+    }
+}
+
+/// A note's or todo's PR or issue, in the front Gannin window's drawer;
+/// on GitHub when no window is open.
+pub fn open_link(link: &crate::links::Link, cx: &mut App) {
+    let target = cx.active_window().and_then(|w| w.downcast::<Workspace>()).or_else(|| cx.windows().into_iter().find_map(|w| w.downcast::<Workspace>()));
+    let shown = target.is_some_and(|window| {
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.open_link(link, cx);
+                window.activate_window();
+            })
+            .is_ok()
+    });
+    if !shown {
+        if let Some(url) = link.url() {
+            cx.open_url(&url);
+        }
     }
 }

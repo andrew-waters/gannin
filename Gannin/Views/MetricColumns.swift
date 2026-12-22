@@ -243,21 +243,21 @@ struct MetricColumn: View {
 
     /// Merged PRs, sorted by `value` (slowest first) when given, else newest first.
     private func mergedSection(
-        _ prs: [MetricPullRequest],
+        _ prs: some Collection<MetricPullRequest>,
         value: ((MetricPullRequest) -> TimeInterval)?,
         title: String = "Merged pull requests"
     ) -> some View {
         let sorted = value.map { value in prs.sorted { value($0) > value($1) } } ?? prs.sorted { $0.mergedAt > $1.mergedAt }
         return Section(header: SectionHeader(title: title, count: prs.count)) {
             ForEach(sorted) { pr in
-                MetricPullRequestRow(pr: pr, value: value?(pr)).tag(DetailSelection.pullRequest(pr.id))
+                MetricPullRequestRow(pr: pr.summary, value: value?(pr)).tag(DetailSelection.pullRequest(pr.id))
             }
         }
     }
 }
 
 struct MetricPullRequestRow: View {
-    let pr: MetricPullRequest
+    let pr: MetricPullRequestSummary
     let value: TimeInterval?
 
     var body: some View {
@@ -295,6 +295,7 @@ struct MetricPullRequestRow: View {
 /// A merged PR that's only in the metrics history (older than the snapshot).
 struct MetricPullRequestColumn: View {
     let pr: MetricPullRequest
+    let org: String
     @Binding var selection: DetailSelection?
 
     var body: some View {
@@ -332,7 +333,7 @@ struct MetricPullRequestColumn: View {
             TimelineSection(pr: pr)
             DescriptionSections(id: pr.id, url: pr.url)
         }
-        .task(id: pr.id) { await details.load(pr.id) }
+        .task(id: pr.id) { await details.load(pr.id, org: org) }
     }
 
     @Environment(DetailStore.self) private var details

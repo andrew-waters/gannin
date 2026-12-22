@@ -5,7 +5,7 @@
 
 use crate::charts::Theme;
 use crate::review::{self, Snapshot};
-use crate::review_panel::{Post, ReviewPanel};
+use crate::review_panel::{Post, PullParts, ReviewPanel};
 use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, SharedString, Window};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,9 +32,23 @@ const FINDINGS: &str = r#"I read the diff and the surrounding code.
   "findings": [
     {"path": "src/api/payments.rs", "line": 88, "severity": "blocker", "category": "correctness", "comment": "The lookup at line 88 and the insert at line 131 run in separate transactions, so two concurrent retries can both miss the key and both charge. Take the lock (or insert first with ON CONFLICT DO NOTHING) inside one transaction.", "suggestion": "let mut tx = store.begin().await?;"},
     {"path": "src/store/keys.rs", "line": 24, "severity": "major", "category": "stability", "comment": "Keys are never deleted. Add an expiry (24 hours is common) and a sweep, or the table grows forever."},
+    {"path": "src/api/payments.rs", "line": 95, "severity": "minor", "category": "stability", "comment": "A 409 here is logged nowhere, so a client stuck retrying with a reused key goes unseen. Count 409s from this handler, or log them with the key's account."},
     {"path": "src/api/errors.rs", "line": 57, "severity": "minor", "category": "maintainability", "comment": "The 409 body is just \"conflict\". Say that the key was used for a different request, so a client can tell this from other conflicts."},
     {"path": "src/api/payments.rs", "line": 140, "severity": "nit", "category": "maintainability", "comment": "Leftover debug log.", "suggestion": ""},
     {"path": "README.md", "line": 12, "severity": "minor", "category": "maintainability", "comment": "The README's API section doesn't mention the new header."}
+  ],
+  "risk": {
+    "alignment": {"verdict": "good", "reason": "Does what the issue asks, and nothing else."},
+    "impact": {"verdict": "medium", "reason": "Every payment request goes through the new check."},
+    "verification": {"verdict": "decent", "reason": "Retries are tested; concurrent retries aren't."},
+    "rollback": {"verdict": "medium", "reason": "Reverting leaves the new table behind, which is harmless."},
+    "detection": {"verdict": "poor", "reason": "A double charge would only show up when a customer reports it."},
+    "gaps": ["A note in the PR of how often clients retried on staging"]
+  },
+  "criteria": [
+    {"criterion": "A retried request with the same key never charges twice", "issue": "acme/api#311", "status": "partial", "evidence": "Sequential retries are tested; concurrent ones can still both charge."},
+    {"criterion": "A reused key with a different body returns 409", "issue": "acme/api#311", "status": "met", "evidence": "tests/payments_idempotency.rs: conflicting_body_is_409"},
+    {"criterion": "Keys expire after 24 hours", "issue": "acme/api#311", "status": "missing", "evidence": "No expiry or sweep in src/store/keys.rs."}
   ],
   "resolved": [],
   "applied": [],
@@ -66,6 +80,7 @@ const AGAIN: &str = r#"```json
   ],
   "flow": [],
   "findings": [
+    {"path": "src/api/payments.rs", "line": 95, "severity": "minor", "category": "stability", "comment": "A 409 here is logged nowhere, so a client stuck retrying with a reused key goes unseen. Count 409s from this handler, or log them with the key's account."},
     {"path": "src/api/errors.rs", "line": 57, "severity": "minor", "category": "maintainability", "comment": "The 409 body is still just \"conflict\"; say the key was used for a different request."}
   ],
   "resolved": ["PRRT_kwDOAbc123", "PRRT_kwDOAbc124"],
@@ -124,6 +139,10 @@ fn snapshot(own: bool) -> Snapshot {
     Snapshot::sample(own, &[("src/api/payments.rs", 80..=145), ("src/store/keys.rs", 1..=60), ("src/api/errors.rs", 50..=62)])
 }
 
+impl gpui::EventEmitter<crate::pull_page::OpenLinked> for ReviewPreview {}
+impl gpui::EventEmitter<crate::pull_page::OpenPull> for ReviewPreview {}
+impl gpui::EventEmitter<crate::harness::OpenDoc> for ReviewPreview {}
+
 pub struct ReviewPreview {
     state: State,
     panel: Entity<ReviewPanel>,
@@ -141,18 +160,35 @@ impl ReviewPreview {
             State::Approve => review::parse(APPROVE),
             State::ReviewAgain => review::parse(AGAIN),
             _ => review::parse(FINDINGS),
-        };
+        }
+        // When claude gave it, as a real transcript says.
+        .map(|mut r| {
+            r.at = Some(chrono::Utc::now() - chrono::Duration::minutes(40));
+            r
+        });
         let idle = !matches!(state, State::Reviewing | State::Ended);
         let working = state == State::Reviewing;
         let own = state == State::PostOwn;
         let post = match state {
-            State::PostReady | State::PostOwn => result.as_ref().map(|r| ReviewPanel::ready(r, &HashSet::new(), Arc::new(snapshot(own)), window, cx)),
+            State::PostReady | State::PostOwn => result.as_ref().map(|r| ReviewPanel::ready(r, &HashSet::new(), Arc::new(snapshot(own)), r.risk.as_ref(), window, cx)),
             State::Posting => Some(Post::Posting),
             State::Posted => Some(Post::Posted(format!("https://github.com/{REPO}/pull/{NUMBER}#pullrequestreview-0"))),
             State::PostFailed => Some(Post::Failed("GitHub refused the review (422): the commit it's for is no longer the head of the pull request.".into())),
             _ => None,
         };
-        cx.new(|cx| ReviewPanel::preview(REPO, NUMBER, result, idle, working, snapshot(own), post, window, cx))
+        let panel = cx.new(|cx| {
+            // As a review session's: the PR's page merged in.
+            let mut panel = ReviewPanel::preview(REPO, NUMBER, result, idle, working, snapshot(own), post, window, cx);
+            let parts = PullParts::preview(REPO, NUMBER, "Add idempotency keys to the payments API", cx);
+            panel.set_pull(parts, cx);
+            panel
+        });
+        // What the merged sidebar opens goes on to the window's drawers.
+        use crate::pull_page::{OpenLinked, OpenPull};
+        cx.subscribe(&panel, |_, _, e: &OpenLinked, cx| cx.emit(e.clone())).detach();
+        cx.subscribe(&panel, |_, _, e: &OpenPull, cx| cx.emit(OpenPull(e.0.clone()))).detach();
+        cx.subscribe(&panel, |_, _, e: &crate::harness::OpenDoc, cx| cx.emit(crate::harness::OpenDoc(e.0.clone()))).detach();
+        panel
     }
 
     fn pick(&mut self, state: State, window: &mut Window, cx: &mut Context<Self>) {

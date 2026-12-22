@@ -160,7 +160,7 @@ struct SyncFooter: View {
     private func refreshHelp(failure: String?) -> String {
         var lines: [String] = []
         if let failure { lines.append("Last sync failed: \(failure)") }
-        if let fetchedAt = orgs.snapshot(for: org)?.fetchedAt {
+        if let fetchedAt = orgs.fetchedAt(for: org) {
             lines.append("Updated \(Self.age(of: fetchedAt)).")
         } else {
             lines.append("Not synced yet.")

@@ -34,6 +34,19 @@ struct ReviewRunStoreTests {
         return step
     }
 
+    @Test func aReviewRunLeavesCommandStepsOutAndAddsGanninsOwnWhenTheFirstStageHasNoAgent() throws {
+        defer { clean() }
+        let workflow = AgentWorkflow(id: "w", name: "W", stages: [
+            AgentStage(steps: [AgentStep(id: "t", command: "npm test")]),
+            AgentStage(steps: [AgentStep(id: "r", specialist: "sec")]),
+        ])
+        let run = try #require(store().reviewRun(for: workflow, org: "acme", setup: HarnessConfig(repo: "acme/harness")))
+        #expect(run.steps.map(\.id) == [AgentWorkflow.builtInID, "r"])
+        #expect(run.steps.map(\.stage) == [0, 1])
+        // The run makes the passes the editor counts.
+        #expect(run.steps.reduce(0) { $0 + $1.rounds } == PassCount.of(workflow, specialists: [:], defaultModel: nil, activity: .review).reduce(0) { $0 + $1.passes })
+    }
+
     @Test func aOneShotStepStartsRatherThanBeingSkipped() throws {
         defer { clean() }
         let sessions = store()
@@ -91,6 +104,141 @@ struct ReviewRunStoreTests {
         #expect(sessions.automaticRuns.contains(made.id))
         // Capped, so its next step waits for a slot.
         #expect(sessions.sessions[made.id]?.reviewRun?.steps[1].state == .waiting)
+    }
+
+    private func result(_ summary: String, verdict: String = "comment", finding: String? = nil, line: Int = 3) -> SessionTranscript.ReviewResult {
+        SessionTranscript.ReviewResult(
+            summary: summary, verdict: verdict,
+            findings: finding.map { [SessionTranscript.Finding(path: "a.swift", line: line, comment: $0)] } ?? []
+        )
+    }
+
+    @Test func theLeadsOwnRoundReadAgainDoesNotReplaceAFinishedRunsResult() throws {
+        defer { clean() }
+        let sessions = store()
+        let round = result("Lead.", finding: "From the lead.")
+        let made = lead { id in
+            var first = step("lead", session: id, state: .done)
+            first.results = [round]
+            var second = step("other", session: UUID(), state: .done)
+            second.results = [result("Other.", finding: "From the other.", line: 9)]
+            return [first, second]
+        }
+        sessions.add(made)
+        sessions.advanceRun(made.id)
+        let merged = try #require(sessions.sessions[made.id]?.reviewResult)
+        #expect(merged.findings.count == 2)
+
+        // The lead's transcript is read again: its own round isn't the review.
+        sessions.keepReview(round, for: made.id)
+        #expect(sessions.sessions[made.id]?.reviewResult == merged)
+
+        // Look Again gives a different review, which does replace the run's.
+        let again = result("Again.", verdict: "approve")
+        sessions.keepReview(again, for: made.id)
+        #expect(sessions.sessions[made.id]?.reviewResult == again)
+    }
+
+    @Test func theReviewShownForAFinishedRunIsTheMergedOneUntilLookAgain() throws {
+        defer { clean() }
+        let sessions = store()
+        let round = result("Lead.", finding: "From the lead.")
+        let made = lead { id in
+            var first = step("lead", session: id, state: .done)
+            first.results = [round]
+            var second = step("other", session: UUID(), state: .done)
+            second.results = [result("Other.", finding: "From the other.", line: 9)]
+            return [first, second]
+        }
+        sessions.add(made)
+        sessions.advanceRun(made.id)
+        let merged = try #require(sessions.sessions[made.id]?.reviewResult)
+
+        func transcript(replying review: SessionTranscript.ReviewResult) throws -> SessionTranscript {
+            var transcript = SessionTranscript()
+            transcript.lastReply = "```json\n" + String(decoding: try JSONEncoder().encode(review), as: UTF8.self) + "\n```"
+            return transcript
+        }
+
+        // The lead's transcript still ends with its own round.
+        sessions.transcripts[made.id] = try transcript(replying: round)
+        #expect(sessions.transcripts[made.id]?.review == round)
+        #expect(sessions.currentReview(of: made.id) == merged)
+        #expect(sessions.currentReview(of: made.id)?.findings.count == 2)
+
+        // A review from Look Again isn't a round of the run.
+        let again = result("Again.", verdict: "approve")
+        sessions.transcripts[made.id] = try transcript(replying: again)
+        #expect(sessions.currentReview(of: made.id) == again)
+    }
+
+    @Test func aLeadsSecondRoundAddsToTheFirstAndNeitherReplacesTheMergedResult() throws {
+        defer { clean() }
+        let sessions = store()
+        let first = result("Round 1.", finding: "First round.", line: 3)
+        let second = result("Round 2.", finding: "Second round.", line: 5)
+        let made = lead { id in
+            var lead = step("lead", session: id, state: .done)
+            lead.rounds = 2
+            lead.results = [first, second]
+            return [lead]
+        }
+        sessions.add(made)
+        sessions.advanceRun(made.id)
+        let merged = try #require(sessions.sessions[made.id]?.reviewResult)
+        #expect(Set(merged.findings.map(\.comment)) == ["First round.", "Second round."])
+
+        // The transcript reports the latest round when it's read again.
+        sessions.keepReview(second, for: made.id)
+        #expect(sessions.sessions[made.id]?.reviewResult == merged)
+    }
+
+    @Test func aRoundPromptAsksForTheEarlierFindingsToBeKeptExactly() throws {
+        let pr = PullRequestReference(org: "o", id: "1", number: 7, title: "T", repo: "o/r", url: try #require(URL(string: "https://github.com/o/r/pull/7")))
+        let major = SessionTranscript.Finding(path: "a.swift", line: 3, comment: "Bad.", severity: "major", reviewer: "Security")
+        let prompt = SessionStore.roundPrompt(pr, round: 2, of: 3, found: [major])
+        #expect(prompt.contains(#"{"comment":"Bad.","line":3,"path":"a.swift","severity":"major"}"#))
+        #expect(prompt.contains("copied exactly"))
+        #expect(!prompt.contains("Security"))
+        #expect(!prompt.contains("Don't repeat"))
+    }
+
+    @Test func aRoundThatRepeatsEarlierFindingsOnlyAddsTheNewOne() {
+        let first = result("Round 1.", finding: "First round.", line: 3)
+        let repeated = SessionTranscript.ReviewResult(
+            summary: "Round 2.", verdict: "comment",
+            findings: first.findings + [SessionTranscript.Finding(path: "a.swift", line: 5, comment: "Second round.")]
+        )
+        #expect(ReviewRunMerge.added(repeated, after: [first]).map(\.comment) == ["Second round."])
+
+        var step = step("lead", state: .running)
+        step.rounds = 3
+        step.results = [first, repeated]
+        #expect(ReviewRunMerge.wantsAnotherRound(step))
+
+        // A reply that only copies the earlier findings found nothing new.
+        step.results.append(SessionTranscript.ReviewResult(summary: "Round 3.", verdict: "comment", findings: repeated.findings))
+        #expect(!ReviewRunMerge.wantsAnotherRound(step))
+        #expect(step.findings.count == 2)
+    }
+
+    @Test func aLaterStageStartsOnceTheEarlierOneFinishesAndSeesItsFindings() throws {
+        defer { clean() }
+        let sessions = store()
+        let made = lead { [step("lead", session: $0, state: .running), step("next", stage: 1, provider: "junie")] }
+        sessions.add(made)
+        sessions.advanceRun(made.id)
+        // Stage 1 waits while stage 0 runs.
+        #expect(sessions.sessions[made.id]?.reviewRun?.steps[1].state == .waiting)
+
+        sessions.stepResult(result("Lead.", finding: "Missing nil check."), from: made.id)
+        let run = try #require(sessions.sessions[made.id]?.reviewRun)
+        #expect(run.steps[0].state == .done)
+        #expect(run.stage == 1)
+        #expect(run.steps[1].state == .running)
+
+        let prompt = SessionStore.stepInstructions(run.steps[1], of: run, specialist: nil)
+        #expect(prompt.contains("Missing nil check."))
     }
 
     @Test func aRunLeftByAQuitIsPickedUp() throws {

@@ -1,17 +1,15 @@
 //! The team's harness, as Gannin's sidebar lists it: plans, requirements,
-//! decisions, findings, skills, prompts, learnings, research, refines and
-//! specialists, each a page of its documents, newest first. A document opens
+//! decisions, findings, skills, prompts, learnings, research, refines,
+//! specialists and architecture, each a page of its documents, newest first. A document opens
 //! in a drawer with its facts and its text.
 //!
-//! Read from the harness index Gannin keeps (`Application Support/Harness/
-//! <org>@<owner>~<name>.json`, every harness the org has), which holds each
-//! document whole: its title, status, summary, front matter and text. Read
-//! only: writing or editing documents isn't here.
+//! Read with git from each of the org's harnesses' default branch
+//! (`harness_git`), each document parsed as Gannin parses it
+//! (`harness_doc`). Read only: writing or editing documents isn't here.
 
 use crate::charts::Theme;
 use chrono::{DateTime, Utc};
 use gpui::{div, prelude::*, px, uniform_list, ClickEvent, Context, Entity, EventEmitter, FontWeight, SharedString, Window};
-use serde_json::Value;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -27,10 +25,12 @@ pub enum HarnessKind {
     Research,
     Refines,
     Specialists,
+    /// How the team's systems fit together, as diagrams.
+    Architecture,
 }
 
 impl HarnessKind {
-    pub const ALL: [HarnessKind; 10] = [
+    pub const ALL: [HarnessKind; 11] = [
         HarnessKind::Plans,
         HarnessKind::Requirements,
         HarnessKind::Decisions,
@@ -41,6 +41,7 @@ impl HarnessKind {
         HarnessKind::Research,
         HarnessKind::Refines,
         HarnessKind::Specialists,
+        HarnessKind::Architecture,
     ];
 
     pub fn title(self) -> &'static str {
@@ -53,13 +54,28 @@ impl HarnessKind {
             HarnessKind::Prompts => "Prompts",
             HarnessKind::Learnings => "Learnings",
             HarnessKind::Research => "Research",
-            HarnessKind::Refines => "Refines",
+            HarnessKind::Refines => "Refinements",
             HarnessKind::Specialists => "Specialists",
+            HarnessKind::Architecture => "Architecture",
         }
     }
 
-    fn from_title(title: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.title() == title)
+    /// Its icon, in the sidebar and wherever a document of its kind is
+    /// listed.
+    pub fn icon(self) -> &'static str {
+        match self {
+            HarnessKind::Plans => "icons/list_todo.svg",
+            HarnessKind::Requirements => "icons/file_text_outlined.svg",
+            HarnessKind::Decisions => "icons/git_branch.svg",
+            HarnessKind::Findings => "icons/crosshair.svg",
+            HarnessKind::Skills => "icons/tool_hammer.svg",
+            HarnessKind::Prompts => "icons/chat.svg",
+            HarnessKind::Learnings => "icons/book.svg",
+            HarnessKind::Research => "icons/magnifying_glass.svg",
+            HarnessKind::Refines => "icons/pencil.svg",
+            HarnessKind::Specialists => "icons/person.svg",
+            HarnessKind::Architecture => "icons/blocks.svg",
+        }
     }
 }
 
@@ -82,6 +98,8 @@ pub struct Doc {
     pub references: Vec<(Option<String>, i64, bool)>,
     /// Every front matter field, for the drawer's facts.
     pub front_matter: Vec<(String, String)>,
+    /// Has front matter and a summary, as Gannin's `followsStandard`.
+    pub standard: bool,
 }
 
 impl Doc {
@@ -101,58 +119,13 @@ impl Doc {
     }
 }
 
-fn support() -> std::path::PathBuf {
-    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Application Support")
-}
-
-/// Every document in the org's harnesses. Large: call off the main thread.
+/// Every document in the org's harnesses. Fetches and runs git: call off
+/// the main thread.
 pub fn load(org: &str) -> Vec<Doc> {
-    let prefix = format!("{org}@");
-    let mut docs = Vec::new();
-    for entry in std::fs::read_dir(support().join("Harness")).into_iter().flatten().flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
-        let Some(index) = std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-        let harness = index["repo"].as_str().unwrap_or("").to_string();
-        let branch = index["branch"].as_str().unwrap_or("main").to_string();
-        for doc in index["documents"].as_array().into_iter().flatten() {
-            let Some(kind) = doc["kind"].as_str().and_then(HarnessKind::from_title) else { continue };
-            let text = |v: &Value| v.as_str().map(str::to_string).filter(|s| !s.is_empty());
-            let area = doc["domains"].as_array().and_then(|d| d.first()).and_then(|d| d.as_str()).map(str::to_string).or_else(|| text(&doc["module"]));
-            let references = doc["references"]
-                .as_array()
-                .map(|r| r.iter().filter_map(|r| Some((r["repo"].as_str().map(str::to_string), r["number"].as_i64()?, r["isSubject"] == true))).collect())
-                .unwrap_or_default();
-            let mut front_matter: Vec<(String, String)> = doc["frontMatter"]
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "summary" | "status" | "type"))
-                        .map(|(k, v)| (k.clone(), v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()))
-                        .filter(|(_, v)| !v.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            front_matter.sort();
-            docs.push(Doc {
-                path: doc["path"].as_str().unwrap_or("").to_string(),
-                harness: harness.clone(),
-                branch: branch.clone(),
-                kind,
-                title: doc["title"].as_str().unwrap_or("Untitled").to_string(),
-                text: doc["text"].as_str().unwrap_or("").to_string(),
-                status: text(&doc["status"]),
-                summary: text(&doc["summary"]),
-                date: doc["date"].as_str().and_then(|d| d.parse().ok()),
-                area,
-                tasks: doc["tasks"].as_i64().unwrap_or(0),
-                tasks_done: doc["tasksDone"].as_i64().unwrap_or(0),
-                references,
-                front_matter,
-            });
-        }
-    }
+    let mut docs: Vec<Doc> = crate::harness_git::snapshots(org)
+        .iter()
+        .flat_map(|snapshot| snapshot.files.iter().filter_map(|(path, text)| crate::harness_doc::parse(path, text, &snapshot.repo, &snapshot.branch)))
+        .collect();
     // Newest first; undated ones after, by title.
     docs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
     docs
@@ -178,6 +151,8 @@ pub struct HarnessPage {
     docs: Arc<Vec<Doc>>,
     rows: Vec<usize>,
     search: Entity<editor::Editor>,
+    /// The window's Filter box, narrowing the list with the search.
+    outer: String,
     loading: bool,
     generation: u64,
     _subscription: gpui::Subscription,
@@ -196,7 +171,7 @@ impl HarnessPage {
                 cx.notify();
             }
         });
-        let mut page = Self { org, kind, docs: Arc::new(Vec::new()), rows: Vec::new(), search, loading: true, generation: 0, _subscription: subscription };
+        let mut page = Self { org, kind, docs: Arc::new(Vec::new()), rows: Vec::new(), search, outer: String::new(), loading: true, generation: 0, _subscription: subscription };
         page.load(cx);
         page
     }
@@ -205,6 +180,15 @@ impl HarnessPage {
         if org != self.org {
             self.org = org;
             self.load(cx);
+        }
+    }
+
+    /// The window's Filter box.
+    pub fn set_outer(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.outer != text {
+            self.outer = text.to_string();
+            self.refilter(cx);
+            cx.notify();
         }
     }
 
@@ -238,7 +222,8 @@ impl HarnessPage {
 
     /// Every word typed is in the title, summary, area, status or path.
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        let words: Vec<String> = self.search.read(cx).text(cx).split_whitespace().map(str::to_lowercase).collect();
+        let typed = self.search.read(cx).text(cx);
+        let words: Vec<String> = typed.split_whitespace().chain(self.outer.split_whitespace()).map(str::to_lowercase).collect();
         self.rows = self
             .docs
             .iter()
@@ -299,6 +284,175 @@ impl HarnessPage {
             })
             .child(div().w(px(96.)).flex_none().text_color(theme.secondary).child(doc.date.map(|d| d.format("%-d %b %Y").to_string()).unwrap_or_default()))
     }
+}
+
+/// The documents about or mentioning any of these issues or PRs, as
+/// Gannin's "Plans and requirements": only those that follow the standard,
+/// with whether one is about them (`isSubject`); those about them first.
+/// A bare `#12` (no repo) isn't matched: which repo it means isn't known here.
+pub fn linked(docs: &[Doc], items: &[(String, i64)]) -> Vec<(Doc, bool)> {
+    let mut found: Vec<(Doc, bool)> = docs
+        .iter()
+        .filter(|d| d.standard)
+        .filter_map(|d| {
+            let about: Vec<bool> = d
+                .references
+                .iter()
+                .filter(|(repo, number, _)| repo.as_deref().is_some_and(|repo| items.iter().any(|(r, n)| r.eq_ignore_ascii_case(repo) && n == number)))
+                .map(|r| r.2)
+                .collect();
+            (!about.is_empty()).then(|| (d.clone(), about.contains(&true)))
+        })
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)));
+    found
+}
+
+/// The linked documents' rows, for a session or a review: title, path (and
+/// whether it only mentions the work), and its ticked tasks as a ring with
+/// "done/total". A click asks the workspace to open it in a drawer.
+pub fn plan_rows<T: EventEmitter<OpenDoc> + 'static>(id: &'static str, plans: &[(Doc, bool)], theme: &Theme, cx: &mut Context<T>) -> Vec<gpui::AnyElement> {
+    plans
+        .iter()
+        .enumerate()
+        .map(|(i, (doc, about))| {
+            let opened = doc.clone();
+            let fold = format!("plan:{}:{}", doc.harness, doc.path);
+            let folded = crate::notes::NotesStore::get(cx).read(cx).folded.contains(&fold);
+            let tasks = if folded { None } else { open_tasks(&format!("{id}-{i}"), doc, theme, cx) };
+            let row = div()
+                .id((id, i))
+                .flex()
+                .flex_row()
+                // The icon and progress on the title's line, not centred
+                // on the title and path together.
+                .items_start()
+                .gap_2()
+                .py_1()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(OpenDoc(opened.clone()))))
+                .child(div().flex_none().h(px(20.)).flex().items_center().child(gpui::svg().path(doc.kind.icon()).size(px(14.)).text_color(theme.secondary)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().truncate().child(doc.title.clone()))
+                        .child(div().text_xs().text_color(theme.secondary).truncate().child(if *about { doc.path.clone() } else { format!("{} · mentions it", doc.path) })),
+                )
+                .when(doc.tasks > 0, |d| {
+                    let open = doc.tasks > doc.tasks_done;
+                    d.child(
+                        div()
+                            .id((SharedString::from(format!("{id}-fold")), i))
+                            .flex_none()
+                            .h(px(20.))
+                            .px_1()
+                            .rounded_md()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme.secondary)
+                            // The count folds the open tasks away, and back.
+                            .when(open, |d| {
+                                d.hover(|s| s.bg(theme.row_selected))
+                                    .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(if folded { "Show open tasks".into() } else { "Hide open tasks".into() })).into())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let store = crate::notes::NotesStore::get(cx);
+                                        store.update(cx, |s, cx| s.toggle_folded(&fold, cx));
+                                    })
+                            })
+                            .child(crate::charts::progress_ring(doc.tasks_done, doc.tasks, 14., theme))
+                            .child(format!("{}/{}", doc.tasks_done, doc.tasks))
+                            .when(open, |d| d.child(gpui::svg().path(if folded { "icons/chevron_right.svg" } else { "icons/chevron_down.svg" }).size(px(10.)).text_color(theme.tertiary))),
+                    )
+                });
+            div().flex().flex_col().child(row).children(tasks.map(|t| div().pl(px(22.)).pb_1().child(t))).into_any_element()
+        })
+        .collect()
+}
+
+/// A plan's unticked checklist items, each with a reminder: Remind Me makes
+/// a private todo for it, due on the day picked and linked to the issues
+/// the plan is about, which ticks itself off with the item; once there's
+/// one, when it's due, to change. `place` keeps menus apart where the same
+/// plan shows twice.
+pub fn open_tasks(place: &str, doc: &Doc, theme: &Theme, cx: &mut gpui::App) -> Option<gpui::AnyElement> {
+    let open: Vec<String> = crate::todos::checklist(doc.body()).into_iter().filter(|(ticked, _)| !ticked).map(|(_, item)| item).collect();
+    if open.is_empty() {
+        return None;
+    }
+    let store = crate::notes::NotesStore::get(cx);
+    let (todos, menu): (Vec<Option<crate::todos::Todo>>, Option<String>) = {
+        let s = store.read(cx);
+        (open.iter().map(|item| s.plan_todo(&doc.harness, &doc.path, item).cloned()).collect(), s.due_menu.clone())
+    };
+    let about: Vec<crate::links::Link> = doc.references.iter().filter(|r| r.2).filter_map(|(repo, number, _)| Some(crate::links::Link::Issue { repo: repo.clone()?, number: u64::try_from(*number).ok()? })).collect();
+    let mut list = div().flex().flex_col();
+    for (i, (item, todo)) in open.into_iter().zip(todos).enumerate() {
+        let key = format!("{place}:task:{}:{i}", doc.path);
+        let opened = menu.as_deref() == Some(key.as_str());
+        let control = match &todo {
+            Some(todo) => div().flex().flex_row().items_center().gap_1().child(crate::note_editor::due_chip(todo, key.clone(), opened, None, theme, cx)).child(crate::note_editor::open_todo_button(&todo.id, "open-task", theme)).into_any_element(),
+            None => {
+                let toggle_key = key.clone();
+                let plan = crate::todos::PlanItem { harness: doc.harness.clone(), path: doc.path.clone(), title: doc.title.clone(), item: item.clone() };
+                let links = about.clone();
+                div()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remind-{key}")))
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(theme.tertiary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                            .map(|d| if opened { d.bg(theme.row_selected) } else { d.invisible().group_hover("open-task", |s| s.visible()) })
+                            .child("Remind Me")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let store = crate::notes::NotesStore::get(cx);
+                                store.update(cx, |s, cx| s.toggle_due_menu(&toggle_key, None, window, cx));
+                            }),
+                    )
+                    .children(opened.then(|| {
+                        crate::note_editor::due_menu(&key, None, theme, cx, std::rc::Rc::new(move |due, cx| {
+                            let store = crate::notes::NotesStore::get(cx);
+                            store.update(cx, |s, cx| s.add_plan_todo(plan.clone(), due, links.clone(), cx));
+                        }))
+                    }))
+                    .into_any_element()
+            }
+        };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("task-{key}")))
+                .group("open-task")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .py(px(1.))
+                .px_1()
+                .rounded_md()
+                .hover(|s| s.bg(theme.tile))
+                .child(div().flex_none().size(px(10.)).rounded(px(2.)).border_1().border_color(theme.tertiary))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.secondary).child(match todo.as_ref().filter(|t| t.text != item) {
+                    // Retitled: yours, with the plan's wording after it.
+                    Some(t) => format!("{} ({item})", t.text),
+                    None => item.clone(),
+                }))
+                .child(control),
+        );
+    }
+    Some(list.into_any_element())
 }
 
 /// The status in a word or two, as Gannin's `shortStatus`.

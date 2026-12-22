@@ -278,7 +278,7 @@ struct AgentWorkflowsPage: View {
     private func passes(_ workflow: AgentWorkflow, specialists: [String: HarnessSpecialist]) -> some View {
         let counts = PassCount.of(workflow, specialists: specialists, defaultModel: SessionStore.model, activity: activity)
         let total = counts.reduce(0) { $0 + $1.passes }
-        let leadAdded = counts.reduce(0) { $0 + $1.passes } > workflow.steps.reduce(0) { $0 + ($1.isInteractive ? 1 : $1.roundCount) }
+        let leadAdded = counts.reduce(0) { $0 + $1.passes } > workflow.steps.filter({ !$0.isCommand }).reduce(0) { $0 + ($1.isInteractive ? 1 : $1.roundCount) }
         return HStack {
             Text("At most \(total) pass\(total == 1 ? "" : "es"): " + counts.map { "\($0.label) \u{00D7}\($0.passes)" }.joined(separator: ", ")
                  + (leadAdded ? ". The first stage has no Claude Code step, so Gannin's own reviewer runs there too, to hold the review." : ""))
@@ -303,7 +303,8 @@ struct AgentWorkflowsPage: View {
             .padding(14)
         } else if let id = selectedStep, let step = current.step(id) {
             AgentStepInspector(
-                step: step, activity: activity, specialists: specialists, allowsPersonal: allowsPersonal,
+                workflow: current, step: step, activity: activity, rounds: current.roundsSetting(ofStep: id, activity: activity),
+                specialists: specialists, allowsPersonal: allowsPersonal,
                 canRemove: !(activity.isInteractive && step.isInteractive),
                 editSpecialist: { editingSpecialist = EditedSpecialist(setup: setup, specialist: $0) }
             ) { edit in
@@ -316,7 +317,7 @@ struct AgentWorkflowsPage: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 Text(current.name).font(.headline)
-                Text("Pick a step to set its specialist, provider, model, focus\(activity == .review ? " and rounds" : ""). Steps in one column run side by side and join before the next; a step sees what earlier columns found.")
+                Text("Pick a step to set its specialist, provider, model, focus\(activity == .review || !current.stages(running: .local).isEmpty ? " and rounds" : ""). Steps in one column run side by side and join before the next; a step sees what earlier columns found.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if activity.isInteractive {
@@ -413,7 +414,10 @@ struct WorkflowCanvas: View {
             ForEach(Array(workflow.stages.enumerated()), id: \.element.id) { index, stage in
                 VStack(spacing: 12) {
                     ForEach(stage.steps) { step in
-                        AgentStepNode(step: step, activity: activity, specialists: specialists, isSelected: selectedStep == step.id)
+                        AgentStepNode(
+                            step: step, activity: activity, rounds: workflow.roundsSetting(ofStep: step.id, activity: activity),
+                            specialists: specialists, isSelected: selectedStep == step.id
+                        )
                             .anchorPreference(key: NodeBounds.self, value: .bounds) { [step.id: $0] }
                             .onTapGesture { selectedStep = step.id }
                             .contextMenu { if editable { menu(step) } }
@@ -498,6 +502,8 @@ struct WorkflowCanvas: View {
 private struct AgentStepNode: View {
     let step: AgentStep
     let activity: WorkflowActivity
+    /// Nil for a step that has no rounds.
+    let rounds: StepRoundsSetting?
     let specialists: [String: HarnessSpecialist]
     let isSelected: Bool
 
@@ -519,7 +525,7 @@ private struct AgentStepNode: View {
             }
             HStack(spacing: 6) {
                 if step.isInteractive { Pill(text: "Session", color: .accentColor) }
-                if activity == .review, step.roundCount > 1 { Pill(text: "\(step.roundCount) rounds", color: .secondary) }
+                if let pill = rounds?.pill(for: step) { Pill(text: pill, color: .secondary) }
             }
         }
         .padding(10)
@@ -543,8 +549,12 @@ private struct AgentStepNode: View {
 /// A step's specialist, provider, model, focus and rounds, each saved as
 /// it's changed.
 private struct AgentStepInspector: View {
+    /// The workflow the step is in, for the timing of its stage.
+    let workflow: AgentWorkflow
     let step: AgentStep
     let activity: WorkflowActivity
+    /// How the step's rounds are shown and saved; nil hides Rounds.
+    let rounds: StepRoundsSetting?
     let specialists: [String: HarnessSpecialist]
     /// Your own specialists can be picked: false in a team workflow.
     let allowsPersonal: Bool
@@ -586,8 +596,8 @@ private struct AgentStepInspector: View {
                     .lineLimit(2...5)
                     .leadingTextBox("Focus")
                     .onChange(of: focus) { save(focus: focus) }
-                if activity == .review {
-                    Stepper("Rounds: \(step.roundCount)", value: Binding(get: { step.roundCount }, set: { rounds in edit { $0.update(step.id) { $0.rounds = rounds == 1 ? nil : rounds } } }), in: 1...AgentStep.maxRounds)
+                if let rounds {
+                    Stepper("Rounds: \(rounds.count(of: step))", value: Binding(get: { rounds.count(of: step) }, set: { count in edit { $0.update(step.id) { $0.rounds = rounds.saved(count) } } }), in: 1...AgentStep.maxRounds)
                 }
             } header: {
                 Text(step.isInteractive ? "The session" : "Step")
@@ -595,6 +605,9 @@ private struct AgentStepInspector: View {
                 Text(footer)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if let stage = workflow.location(of: step.id)?.stage {
+                timingSection(stage)
             }
             Section {
                 Button("Move Earlier") { edit { $0.moveStep(step.id, by: -1, activity: activity) } }
@@ -613,6 +626,36 @@ private struct AgentStepInspector: View {
         }
     }
 
+    /// When the step's stage runs. Nothing for the session's stage or a
+    /// review. The first option is the stage's default, from where it sits,
+    /// and clears `when`.
+    @ViewBuilder
+    private func timingSection(_ stage: Int) -> some View {
+        let offered = workflow.timingChoices(forStageAt: stage, activity: activity)
+        if !offered.isEmpty, let current = workflow.timing(ofStageAt: stage), let positional = workflow.defaultTiming(ofStageAt: stage) {
+            // A timing written by hand that this activity doesn't offer stays visible and selectable.
+            let choices = offered + (offered.contains(current) ? [] : [current])
+            Section {
+                Picker("When", selection: Binding(
+                    get: { workflow.stages[stage].when.flatMap(AgentWorkflow.StageTiming.init(rawValue:)).flatMap { $0 == .session ? nil : $0 } },
+                    set: { timing in edit { $0.setTiming(timing, ofStageAt: stage, activity: activity) } }
+                )) {
+                    Text("Default (\(positional.title.lowercased()))").tag(AgentWorkflow.StageTiming?.none)
+                    ForEach(choices, id: \.self) { Text($0.title).tag(Optional($0)) }
+                }
+                Text(current.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("This stage")
+            } footer: {
+                Text("Applies to every step in the stage, and stays with the stage: a step moved into another stage takes that stage's timing. By default a stage runs before the session if it sits above it, and after the PR opens if it sits below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     /// What the step runs with when it doesn't set a model.
     private func inheritedModel(_ specialist: HarnessSpecialist?) -> String {
         let provider = ProviderID(name: step.provider ?? specialist?.provider) ?? .claudeCode
@@ -624,6 +667,9 @@ private struct AgentStepInspector: View {
         let mine = allowsPersonal ? "" : " Your own specialists can only go in your own workflows, as this one is committed for the team."
         if activity == .review {
             return "A round is another read-only pass over the same diff, asked for what earlier rounds missed; the step stops early when one finds nothing new. A one-shot CLI such as Junie runs in a throwaway copy on this Mac, and is skipped where it can't run." + mine
+        }
+        if rounds == .local {
+            return "Checks the session's work on this Mac before a push leaves it. Each round is another read-only pass over the worktree, in a throwaway copy; a reviewer gets 3 unless set. A finding holds the push only while some reviewer in the local stages has a round left after the current one, so when this is the only reviewer and it has 1 round, its findings reach the session but never hold the push. A round held by a failing command or changes that aren't committed uses none of its rounds. Commands run every round." + mine
         }
         return (step.isInteractive
             ? "The session you type in, on Claude Code. Its specialist's soul and focus come before the team's prompts."

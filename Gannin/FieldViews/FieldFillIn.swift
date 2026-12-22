@@ -163,7 +163,7 @@ struct FieldFillIn: View {
             }
             .padding(16)
         }
-        .task(id: issue.id) { await details.load(issue.id) }
+        .task(id: issue.id) { await details.load(issue.id, org: org) }
     }
 
     /// One field's options; the active one has the number keys, and says so.
@@ -229,7 +229,7 @@ struct FieldFillIn: View {
     /// GitHub) and its type.
     private func meta(_ issue: IssueRecord) -> some View {
         let author = issue.author.map { login in
-            orgs.snapshot(for: org)?.members.first { $0.login == login }
+            orgs.members(for: org).first { $0.login == login }
                 ?? Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
         }
         return HStack(spacing: 6) {

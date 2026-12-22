@@ -169,9 +169,8 @@ struct AttentionOverview: View {
 
         // Main broken.
         if let history = actionsStore.history(for: org) {
-            let actions = ActionsMetrics(history: history, window: MetricsWindow(code: 30), config: config)
-            for workflow in actions.red {
-                let since = workflow.defaultBranch?.redSince
+            for workflow in ActionsMetrics.redWorkflows(history: history, window: MetricsWindow(code: 30), config: config) {
+                let since = workflow.redSince
                 items.append(Item(
                     id: "red \(workflow.id)", severity: .critical, symbol: "xmark.octagon",
                     title: "\(workflow.name) is red on \(workflow.shortRepo)",

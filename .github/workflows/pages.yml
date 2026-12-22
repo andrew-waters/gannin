@@ -58,6 +58,7 @@ jobs:
           rsync -a --exclude README.md site/ _site/
           cp -R docs-site/dist _site/docs
           gh release download --repo "$GITHUB_REPOSITORY" --pattern appcast.xml --dir _site
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern gpui-update.json --dir _site || true
           cat _site/appcast.xml
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

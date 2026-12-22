@@ -52,7 +52,7 @@ struct IssueSheet: View {
                 .formStyle(.grouped)
             }
         }
-        .task(id: reference.id) { await details.load(reference.id) }
+        .task(id: reference.id) { await details.load(reference.id, org: reference.org) }
         .loadsHarness(org: reference.org)
         // Arrows and Esc when nothing inside wants them (a field being
         // typed in keeps its arrows).
@@ -198,7 +198,7 @@ struct IssueSheet: View {
     }
 
     private func person(_ login: String) -> Person {
-        orgs.snapshot(for: reference.org)?.members.first { $0.login == login }
+        orgs.members(for: reference.org).first { $0.login == login }
             ?? Person(login: login, name: nil, avatarUrl: URL(string: "https://github.com/\(login).png?size=64"))
     }
 

@@ -15,7 +15,7 @@
 use crate::avatars::{avatar, stack};
 use crate::charts::Theme;
 use crate::format::thousands;
-use crate::issues::{check_row, menu_action, menu_action_owned, menu_heading, mode_switch, pill, separator, summary, ColumnDrag, Tooltip};
+use crate::issues::{check_row, menu_action, menu_action_owned, menu_heading, mode_switch, pill, related_chip, related_key, separator, summary, ColumnDrag, Related, ShowSession, Tooltip};
 use chrono::{DateTime, Utc};
 use gpui::{
     anchored, deferred, div, prelude::*, px, uniform_list, ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, Hsla,
@@ -303,6 +303,46 @@ pub struct PrItem {
 }
 
 impl PrItem {
+    /// A PR known only by where it is, for opening its page (which fetches
+    /// the rest): one linked from another page that the workload hasn't got.
+    pub fn stub(id: &str, repo: &str, number: i64, title: &str, url: &str) -> Self {
+        let now = Utc::now();
+        Self {
+            id: id.into(),
+            number,
+            title: title.into(),
+            url: url.into(),
+            repo: repo.into(),
+            repo_name: repo.rsplit('/').next().unwrap_or(repo).into(),
+            author: None,
+            author_name: None,
+            author_avatar: None,
+            author_is_bot: false,
+            state: PrState::Open,
+            draft: false,
+            standing: None,
+            checks: None,
+            has_details: false,
+            reviewers: Vec::new(),
+            assignees: Vec::new(),
+            linked: Vec::new(),
+            additions: None,
+            deletions: None,
+            files: None,
+            branch: None,
+            created_at: now,
+            updated_at: now,
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            first_commit_at: None,
+            ready_at: None,
+            last_commit_at: None,
+            commits: Vec::new(),
+            reviews: Vec::new(),
+        }
+    }
+
     pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
         self.state == PrState::Open && (now - self.updated_at).num_days() >= STALE_DAYS
     }
@@ -461,7 +501,12 @@ fn cache_path(org: &str) -> PathBuf {
 }
 
 pub(crate) fn load(org: &str) -> Result<Vec<PrItem>, String> {
-    let bytes = std::fs::read(cache_path(org)).map_err(|e| e.to_string())?;
+    // Nothing synced yet (a fresh install) is an empty cache, not an error.
+    let bytes = match std::fs::read(cache_path(org)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
     let file: File = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     Ok(file.pull_requests.into_values().filter_map(PrItem::from).collect())
 }
@@ -473,23 +518,42 @@ const ME: &str = "@me";
 const NO_REVIEWER: &str = "";
 const NO_CHECKS: &str = "";
 
+/// Whether you're asked to review a PR, for the Requested column and
+/// filter: asked and not yet reviewed since, reviewed it without a request
+/// now, or neither. Only a request to you by name counts: a team's request
+/// isn't cached with its members. None when signed out.
+const ASKED: &str = "Requested";
+const REVIEWED: &str = "Reviewed";
+const NOT_ASKED: &str = "Not requested";
+
+fn your_request(pr: &PrItem, me: Option<&str>) -> Option<&'static str> {
+    let me = me?;
+    Some(match pr.reviewers.iter().find(|r| r.login.eq_ignore_ascii_case(me)) {
+        Some(r) if r.requested => ASKED,
+        Some(_) => REVIEWED,
+        None => NOT_ASKED,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Key {
     Status,
     Author,
     Reviewer,
+    Requested,
     Checks,
     Repository,
 }
 
 impl Key {
-    const ALL: [Key; 5] = [Key::Status, Key::Author, Key::Reviewer, Key::Checks, Key::Repository];
+    const ALL: [Key; 6] = [Key::Status, Key::Author, Key::Reviewer, Key::Requested, Key::Checks, Key::Repository];
 
     fn title(self) -> &'static str {
         match self {
             Key::Status => "Status",
             Key::Author => "Author",
             Key::Reviewer => "Reviewer",
+            Key::Requested => "Requested",
             Key::Checks => "Checks",
             Key::Repository => "Repository",
         }
@@ -510,10 +574,15 @@ pub struct Filters {
     statuses: BTreeSet<String>,
     authors: BTreeSet<String>,
     reviewers: BTreeSet<String>,
+    /// Requested of you, Reviewed or Not requested.
+    requested: BTreeSet<String>,
     checks: BTreeSet<String>,
     repositories: BTreeSet<String>,
     /// Menus whose picks leave PRs out rather than keep them, by title.
     excluding: BTreeSet<String>,
+    /// The window's Filter box, matched as the search is: never saved.
+    #[serde(skip)]
+    outer: String,
 }
 
 impl Filters {
@@ -522,7 +591,7 @@ impl Filters {
     }
 
     fn is_narrowed(&self) -> bool {
-        !self.search.is_empty() || Key::ALL.iter().any(|k| !self.values(*k).is_empty())
+        !self.search.is_empty() || !self.outer.trim().is_empty() || Key::ALL.iter().any(|k| !self.values(*k).is_empty())
     }
 
     fn values(&self, key: Key) -> &BTreeSet<String> {
@@ -530,6 +599,7 @@ impl Filters {
             Key::Status => &self.statuses,
             Key::Author => &self.authors,
             Key::Reviewer => &self.reviewers,
+            Key::Requested => &self.requested,
             Key::Checks => &self.checks,
             Key::Repository => &self.repositories,
         }
@@ -540,6 +610,7 @@ impl Filters {
             Key::Status => &mut self.statuses,
             Key::Author => &mut self.authors,
             Key::Reviewer => &mut self.reviewers,
+            Key::Requested => &mut self.requested,
             Key::Checks => &mut self.checks,
             Key::Repository => &mut self.repositories,
         }
@@ -568,6 +639,7 @@ fn values_of(pr: &PrItem, key: Key, me: Option<&str>) -> Vec<String> {
             }
             v
         }
+        Key::Requested => your_request(pr, me).map(|v| vec![v.to_string()]).unwrap_or_default(),
         // Only open PRs with details have checks to speak of.
         Key::Checks if pr.state == PrState::Open && pr.has_details => {
             vec![pr.checks.map_or(NO_CHECKS.to_string(), |c| c.title().to_string())]
@@ -588,7 +660,7 @@ fn matches(filters: &Filters, pr: &PrItem, except: Option<Key>, me: Option<&str>
             return false;
         }
     }
-    matches_search(&filters.search, pr)
+    matches_search(&filters.search, pr) && matches_search(&filters.outer, pr)
 }
 
 /// Every word typed is in the title, the repo, `#123`, the branch or a
@@ -628,8 +700,12 @@ enum Column {
     Number,
     Author,
     Reviewers,
+    /// Whether you're asked to review it.
+    Requested,
     Assignees,
     Checks,
+    /// The merge risk its latest review graded.
+    Risk,
     Linked,
     Files,
     Size,
@@ -643,12 +719,14 @@ enum Column {
 impl Column {
     fn defaults() -> Vec<Column> {
         use Column::*;
-        vec![State, Status, Title, Repository, Number, Author, Reviewers, Checks, Size, Updated]
+        vec![Status, Title, Repository, Number, Author, Reviewers, Requested, Checks, Risk, Size, Updated]
     }
 
     fn all() -> Vec<Column> {
         use Column::*;
-        vec![State, Status, Title, Repository, Number, Author, Reviewers, Assignees, Checks, Linked, Files, Size, Branch, Opened, Updated, Merged, Closed]
+        // State is in Status (Merged, Closed, or where review stands), so it
+        // isn't offered; a saved tab's becomes Status (`sound_columns`).
+        vec![Status, Title, Repository, Number, Author, Reviewers, Requested, Assignees, Checks, Risk, Linked, Files, Size, Branch, Opened, Updated, Merged, Closed]
     }
 
     fn title(&self) -> &'static str {
@@ -660,8 +738,10 @@ impl Column {
             Column::Number => "Number",
             Column::Author => "Author",
             Column::Reviewers => "Reviewers",
+            Column::Requested => "Requested",
             Column::Assignees => "Assignees",
             Column::Checks => "Checks",
+            Column::Risk => "Risk",
             Column::Linked => "Linked",
             Column::Files => "Files",
             Column::Size => "Size",
@@ -682,7 +762,9 @@ impl Column {
             Column::Number => 64.,
             Column::Author => 64.,
             Column::Reviewers | Column::Assignees => 100.,
+            Column::Requested => 104.,
             Column::Checks => 56.,
+            Column::Risk => 76.,
             Column::Linked | Column::Files => 56.,
             Column::Size => 110.,
             Column::Branch => 180.,
@@ -691,7 +773,7 @@ impl Column {
     }
 
     fn sorts_descending(&self) -> bool {
-        matches!(self, Column::Opened | Column::Updated | Column::Merged | Column::Closed | Column::Linked | Column::Files | Column::Size)
+        matches!(self, Column::Opened | Column::Updated | Column::Merged | Column::Closed | Column::Linked | Column::Files | Column::Size | Column::Risk)
     }
 
     fn id(&self) -> SharedString {
@@ -704,7 +786,7 @@ struct DraggedColumn(Column);
 
 fn sound_columns(columns: &[Column]) -> Vec<Column> {
     let mut seen = HashSet::new();
-    let mut sound: Vec<Column> = columns.iter().filter(|c| seen.insert((*c).clone())).cloned().collect();
+    let mut sound: Vec<Column> = columns.iter().map(|c| if *c == Column::State { Column::Status } else { c.clone() }).filter(|c| seen.insert(c.clone())).collect();
     if !sound.contains(&Column::Title) {
         sound.insert(0, Column::Title);
     }
@@ -749,10 +831,27 @@ pub struct OpenPr(pub PrItem);
 
 impl EventEmitter<OpenPr> for PrsPage {}
 
-/// Review with Claude for each of these, picked together in the table.
-pub struct ReviewPrs(pub Vec<PrItem>);
+impl EventEmitter<ShowSession> for PrsPage {}
+
+/// Review for each of these, picked together in the table, using the chosen agent.
+pub struct ReviewPrs(pub Vec<PrItem>, pub crate::agent::Provider);
 
 impl EventEmitter<ReviewPrs> for PrsPage {}
+
+/// Open each of these in its page, picked together in the table.
+pub struct OpenPrs(pub Vec<PrItem>);
+
+impl EventEmitter<OpenPrs> for PrsPage {}
+
+/// Pick up the work session that opened each of these, picked together.
+pub struct ResumePrs(pub Vec<PrItem>);
+
+impl EventEmitter<ResumePrs> for PrsPage {}
+
+/// Show the review session open for this PR.
+pub struct ShowReview(pub PrItem);
+
+impl EventEmitter<ShowReview> for PrsPage {}
 
 pub struct PrsPage {
     org: Option<String>,
@@ -772,6 +871,7 @@ pub struct PrsPage {
     /// Rows picked together with Command or Shift, by PR id, and the row a
     /// Shift-click range starts from.
     picked: Vec<String>,
+    review_menu_open: bool,
     anchor: Option<usize>,
     open_menu: Option<Menu>,
     closed_menu: Option<(Menu, Instant)>,
@@ -780,6 +880,15 @@ pub struct PrsPage {
     loading: bool,
     timings: String,
     generation: u64,
+    /// The stars' generation `rows` was built from.
+    stars_seen: u64,
+    /// The first rows, this many, are starred.
+    pinned: usize,
+    /// PRs with a review session in a tab, by id: whether it's running.
+    reviewing: HashMap<String, bool>,
+    /// Other open sessions by the PR they're about or opened (reviews
+    /// show as `reviewing`).
+    related: HashMap<String, Vec<Related>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -807,6 +916,7 @@ impl PrsPage {
             resizing: None,
             selected: None,
             picked: Vec::new(),
+            review_menu_open: false,
             anchor: None,
             open_menu: None,
             closed_menu: None,
@@ -815,10 +925,24 @@ impl PrsPage {
             loading: false,
             timings: String::new(),
             generation: 0,
+            stars_seen: 0,
+            pinned: 0,
+            reviewing: HashMap::new(),
+            related: HashMap::new(),
             _subscriptions: subscriptions,
         };
         page.load(cx);
         page
+    }
+
+    /// The window's Filter box, narrowing the list with the page's own
+    /// search.
+    pub fn set_outer(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.filters.outer != text {
+            self.filters.outer = text.to_string();
+            self.refilter();
+            cx.notify();
+        }
     }
 
     pub fn set_org(&mut self, org: Option<String>, cx: &mut Context<Self>) {
@@ -832,9 +956,26 @@ impl PrsPage {
                 checks: self.filters.checks.clone(),
                 authors: mine_only(&self.filters.authors),
                 reviewers: mine_only(&self.filters.reviewers),
+                requested: self.filters.requested.clone(),
                 ..Filters::default()
             };
             self.load(cx);
+        }
+    }
+
+    /// The PRs with a review session open, from the window's tabs.
+    /// The open sessions related to PRs, keyed by `related_key`.
+    pub fn set_related(&mut self, related: HashMap<String, Vec<Related>>, cx: &mut Context<Self>) {
+        if self.related != related {
+            self.related = related;
+            cx.notify();
+        }
+    }
+
+    pub fn set_reviewing(&mut self, reviewing: HashMap<String, bool>, cx: &mut Context<Self>) {
+        if self.reviewing != reviewing {
+            self.reviewing = reviewing;
+            cx.notify();
         }
     }
 
@@ -889,13 +1030,14 @@ impl PrsPage {
                     return;
                 }
                 page.loading = false;
+                page.error = result.as_ref().err().cloned();
                 match result {
                     Ok((prs, elapsed)) => {
                         page.timings = format!("read {} in {} ms", thousands(prs.len()), elapsed.as_millis());
                         page.prs = Arc::new(prs);
                         page.refilter();
                     }
-                    Err(error) => page.error = Some(error),
+                    Err(_) => {}
                 }
                 cx.notify();
             })
@@ -940,14 +1082,19 @@ impl PrsPage {
     }
 
     fn refilter(&mut self) {
+        self.stars_seen = crate::stars::generation();
         let prs = self.prs.clone();
         let me = self.me.as_deref();
         self.pool_count = self.pool().count();
+        // Starred PRs stay listed whatever the filter bar says, though still
+        // within the project, and sit at the top in the order picked.
+        let starred: Vec<bool> = prs.iter().map(|p| self.in_focus(p) && crate::stars::is_starred(&p.id)).collect();
         let mut rows: Vec<usize> = (0..prs.len())
-            .filter(|&i| self.in_focus(&prs[i]) && self.in_state(&prs[i]) && matches(&self.filters, &prs[i], None, me))
+            .filter(|&i| starred[i] || (self.in_focus(&prs[i]) && self.in_state(&prs[i]) && matches(&self.filters, &prs[i], None, me)))
             .collect();
         let sort = self.sort.clone();
-        rows.sort_by(|a, b| compare(&prs[*a], &prs[*b], &sort));
+        rows.sort_by(|a, b| starred[*b].cmp(&starred[*a]).then_with(|| compare(&prs[*a], &prs[*b], &sort, me)));
+        self.pinned = rows.iter().take_while(|&&i| starred[i]).count();
         self.rows = rows;
     }
 
@@ -993,6 +1140,7 @@ impl PrsPage {
             Key::Author if me.is_some() => vec![ME],
             Key::Reviewer if me.is_some() => vec![ME, NO_REVIEWER],
             Key::Reviewer => vec![NO_REVIEWER],
+            Key::Requested => vec![ASKED, REVIEWED, NOT_ASKED],
             Key::Checks => vec![NO_CHECKS],
             _ => Vec::new(),
         };
@@ -1006,7 +1154,7 @@ impl PrsPage {
                 Key::Status => Standing::from_title(&a.value).cmp(&Standing::from_title(&b.value)),
                 Key::Checks => a.value.cmp(&b.value),
                 Key::Author | Key::Reviewer => b.count.cmp(&a.count),
-                Key::Repository => std::cmp::Ordering::Equal,
+                Key::Requested | Key::Repository => std::cmp::Ordering::Equal,
             };
             first.then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
@@ -1270,6 +1418,7 @@ impl PrsPage {
             .when(any_open || !self.filters.statuses.is_empty(), |d| d.child(self.menu_button(Menu::Key(Key::Status), theme, cx)))
             .child(self.menu_button(Menu::Key(Key::Author), theme, cx))
             .child(self.menu_button(Menu::Key(Key::Reviewer), theme, cx))
+            .when(self.me.is_some(), |d| d.child(self.menu_button(Menu::Key(Key::Requested), theme, cx)))
             .when(any_open || !self.filters.checks.is_empty(), |d| d.child(self.menu_button(Menu::Key(Key::Checks), theme, cx)))
             .child(self.menu_button(Menu::Key(Key::Repository), theme, cx))
             .when(self.filters.is_narrowed(), |d| {
@@ -1297,8 +1446,13 @@ impl PrsPage {
         let selected = self.selected.as_deref() == Some(pr.id.as_str());
         let picked = self.picked.contains(&pr.id);
         let opened = pr.clone();
+        let star_id = pr.id.clone();
+        let pinned = index < self.pinned;
+        let block_end = pinned && index + 1 == self.pinned && self.rows.len() > self.pinned;
         div()
             .id(("pr", index))
+            .group("row")
+            .when(pinned, |d| d.bg(crate::stars::pinned_tint(theme)))
             .when(picked, |d| d.bg(theme.selected.opacity(0.16)))
             .w_full()
             .h(px(ROW_HEIGHT))
@@ -1308,7 +1462,7 @@ impl PrsPage {
             .items_center()
             .gap_3()
             .border_b_1()
-            .border_color(theme.grid)
+            .border_color(if block_end { crate::stars::pinned_edge(theme) } else { theme.grid })
             .cursor_pointer()
             .when(selected, |d| d.bg(theme.row_selected))
             .when(!selected, |d| d.hover(|s| s.bg(theme.tile)))
@@ -1360,6 +1514,12 @@ impl PrsPage {
                     }))
                     .child(Self::checkbox(Some(picked), theme)),
             )
+            .child(crate::stars::star_button(("star-pr", index).into(), pinned, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                crate::stars::toggle(&star_id);
+                page.refilter();
+                cx.notify();
+            })))
             .children(self.columns.iter().map(|column| self.cell(column, index, theme, cx)))
     }
 
@@ -1382,9 +1542,49 @@ impl PrsPage {
                 .gap_1p5()
                 .child(div().flex_shrink(1.).min_w(px(60.)).truncate().child(pr.title.clone()))
                 .when(pr.author_is_bot, |d| d.child(div().flex_none().text_xs().text_color(theme.tertiary).child("bot")))
+                // Its merge risk, here when the Risk column isn't shown.
+                .when_some(crate::risk::level_for(&pr.id).filter(|_| !self.columns.contains(&Column::Risk)), |d, level| d.child(risk_pill(level, theme)))
+                // A review session open for it, to click through to.
+                .when_some(self.reviewing.get(&pr.id).copied(), |d, running| {
+                    let item = pr.clone();
+                    let tint = if running { theme.good() } else { theme.secondary };
+                    d.child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("reviewing-{}", pr.id).into()))
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(tint.opacity(0.5))
+                            .text_xs()
+                            .text_color(tint)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(tint.opacity(0.15)))
+                            .child(div().size(px(6.)).rounded_full().bg(tint))
+                            .child(if running { "Reviewing" } else { "Review stopped" })
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(ShowReview(item.clone()));
+                            })),
+                    )
+                })
+                // Other sessions about it, or that opened it.
+                .children(
+                    self.related
+                        .get(&related_key(&pr.repo, pr.number))
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| !r.review)
+                        .enumerate()
+                        .map(|(i, r)| related_chip(format!("related-{}-{i}", pr.id), r, theme, cx))
+                        .collect::<Vec<_>>(),
+                )
                 .into_any_element(),
-            Column::State => div().w(px(width)).flex_none().flex().overflow_hidden().child(state_pill(pr, theme)).into_any_element(),
-            Column::Status => div()
+            Column::State | Column::Status => div()
                 .w(px(width))
                 .flex_none()
                 .flex()
@@ -1392,10 +1592,7 @@ impl PrsPage {
                 .items_center()
                 .gap_1p5()
                 .overflow_hidden()
-                .when_some(pr.standing, |d, standing| {
-                    d.child(div().size(px(7.)).flex_none().rounded_full().bg(standing.color(theme)))
-                        .child(div().flex_shrink(1.).min_w_0().truncate().child(standing.title()))
-                })
+                .child(status_pill(pr, theme))
                 .when(pr.is_stale(now), |d| d.child(div().flex_none().text_xs().text_color(theme.tertiary).child("stale")))
                 .into_any_element(),
             Column::Repository => quiet(pr.repo_name.clone()).into_any_element(),
@@ -1426,6 +1623,27 @@ impl PrsPage {
                     .when(!people.is_empty(), |d| d.child(stack(&people, 20., theme, cx)).tooltip(move |_, cx| cx.new(|_| Tooltip(names.clone())).into()))
                     .into_any_element()
             }
+            // Requested with an orange dot (it's waiting on you), Reviewed
+            // quieter, nothing when you're not involved.
+            Column::Requested => {
+                let (label, waiting) = match your_request(pr, self.me.as_deref()) {
+                    Some(ASKED) => (ASKED, true),
+                    Some(REVIEWED) => (REVIEWED, false),
+                    _ => ("", false),
+                };
+                div()
+                    .w(px(width))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .text_color(if waiting { theme.fg } else { theme.secondary })
+                    .when(waiting, |d| d.child(div().size(px(7.)).flex_none().rounded_full().bg(theme.orange())))
+                    .child(div().min_w_0().truncate().child(label))
+                    .into_any_element()
+            }
             Column::Assignees => {
                 let people = pr.assignees.clone();
                 let names = people.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>().join(", ");
@@ -1449,6 +1667,13 @@ impl PrsPage {
                 .when_some(pr.checks, |d, checks| {
                     d.child(checks_badge(checks, theme)).tooltip(move |_, cx| cx.new(|_| Tooltip(checks.title().to_string())).into())
                 })
+                .into_any_element(),
+            Column::Risk => div()
+                .w(px(width))
+                .flex_none()
+                .flex()
+                .items_center()
+                .when_some(crate::risk::level_for(&pr.id), |d, level| d.child(risk_pill(level, theme)))
                 .into_any_element(),
             Column::Linked => count(pr.linked.len()).into_any_element(),
             Column::Files => quiet(pr.files.map(|f| f.to_string()).unwrap_or_default()).into_any_element(),
@@ -1588,7 +1813,7 @@ impl PrsPage {
     }
 }
 
-fn compare(a: &PrItem, b: &PrItem, (column, descending): &(Column, bool)) -> std::cmp::Ordering {
+fn compare(a: &PrItem, b: &PrItem, (column, descending): &(Column, bool), me: Option<&str>) -> std::cmp::Ordering {
     fn present<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
         match (a, b) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -1601,15 +1826,23 @@ fn compare(a: &PrItem, b: &PrItem, (column, descending): &(Column, bool)) -> std
     // Waiting reviewers count most, then everyone involved.
     let reviewers = |p: &PrItem| p.reviewers.iter().filter(|r| r.requested && r.state.is_none()).count() * 100 + p.reviewers.len();
     let order = match column {
-        Column::State => a.state.cmp(&b.state),
-        Column::Status => present(a.standing, b.standing),
+        Column::State | Column::Status => a.state.cmp(&b.state).then(present(a.standing, b.standing)),
         Column::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
         Column::Repository => a.repo_name.cmp(&b.repo_name),
         Column::Number => a.number.cmp(&b.number),
         Column::Author => a.author.cmp(&b.author),
         Column::Reviewers => reviewers(a).cmp(&reviewers(b)),
+        Column::Requested => {
+            let rank = |p: &PrItem| match your_request(p, me) {
+                Some(ASKED) => 0,
+                Some(REVIEWED) => 1,
+                _ => 2,
+            };
+            rank(a).cmp(&rank(b))
+        }
         Column::Assignees => a.assignees.first().map(|x| &x.0).cmp(&b.assignees.first().map(|x| &x.0)),
         Column::Checks => present(a.checks, b.checks),
+        Column::Risk => present(crate::risk::level_for(&a.id), crate::risk::level_for(&b.id)),
         Column::Linked => a.linked.len().cmp(&b.linked.len()),
         Column::Files => a.files.cmp(&b.files),
         Column::Size => size(a).cmp(&size(b)),
@@ -1626,19 +1859,33 @@ fn compare(a: &PrItem, b: &PrItem, (column, descending): &(Column, bool)) -> std
 /// Checks as an icon from Zed's set (Lucide), as `ChecksBadge`: a tick in
 /// a green circle, a cross in a red one, and an orange arc that turns while
 /// they run.
+/// A white tick in a filled circle: passing checks, an approved review.
+pub fn tick_badge(color: Hsla) -> gpui::Div {
+    tick_badge_sized(color, 16.)
+}
+
+/// `tick_badge` at another diameter, the tick in proportion.
+pub fn tick_badge_sized(color: Hsla, size: f32) -> gpui::Div {
+    icon_badge("icons/check.svg", color, size)
+}
+
+/// A white icon in a filled circle `size` across.
+pub fn icon_badge(icon: &'static str, color: Hsla, size: f32) -> gpui::Div {
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(gpui::svg().path(icon).size(px(size * 0.8)).text_color(gpui::white()))
+}
+
 pub fn checks_badge(checks: Checks, theme: &Theme) -> gpui::AnyElement {
     let color = checks.color(theme);
     match checks {
-        Checks::Passing => div()
-            .size(px(16.))
-            .flex_none()
-            .rounded_full()
-            .bg(color)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(gpui::svg().path("icons/check.svg").size(px(13.)).text_color(gpui::white()))
-            .into_any_element(),
+        Checks::Passing => tick_badge(color).into_any_element(),
         Checks::Failing => gpui::svg().path("icons/x_circle_filled.svg").size(px(17.)).flex_none().text_color(color).into_any_element(),
         Checks::Running => gpui::svg()
             .path("icons/load_circle.svg")
@@ -1651,6 +1898,19 @@ pub fn checks_badge(checks: Checks, theme: &Theme) -> gpui::AnyElement {
 }
 
 /// Open in green (a draft in grey), Merged in purple, Closed in red.
+/// State and where review stands in one pill: Merged or Closed once it's
+/// ended, else its standing (Draft, In review, Commented, Changes
+/// requested, Approved) in that standing's colour.
+pub fn status_pill(pr: &PrItem, theme: &Theme) -> impl IntoElement {
+    match (pr.state, pr.standing) {
+        (PrState::Merged, _) => pill("Merged", theme.slot(6)),
+        (PrState::Closed, _) => pill("Closed", theme.critical()),
+        (PrState::Open, Some(standing)) => pill(standing.title(), standing.color(theme)),
+        (PrState::Open, None) if pr.draft => pill("Draft", theme.secondary),
+        (PrState::Open, None) => pill("Open", theme.good()),
+    }
+}
+
 pub fn state_pill(pr: &PrItem, theme: &Theme) -> impl IntoElement {
     match pr.state {
         PrState::Open if pr.draft => pill("Draft", theme.secondary),
@@ -1696,8 +1956,9 @@ impl PrsPage {
         self.picked.iter().filter_map(|id| self.prs.iter().find(|p| &p.id == id).cloned()).collect()
     }
 
-    /// Along the foot while rows are picked: how many, and Review with
-    /// Claude for the open ones.
+    /// Along the foot while rows are picked: how many and Clear on the
+    /// left; Open (each in its page) and Review with Claude for the open
+    /// ones on the right.
     fn picked_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let picked = self.picked_prs();
         let open: Vec<PrItem> = picked.iter().filter(|p| p.state == PrState::Open).cloned().collect();
@@ -1723,21 +1984,140 @@ impl PrsPage {
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
-            .child(div().flex_1().text_sm().child(format!("{} selected", picked.len())).when(open.len() < picked.len(), |d| {
-                d.child(div().text_xs().text_color(theme.secondary).child("Only open pull requests can be reviewed."))
-            }))
-            .child(button("picked-clear", "Clear".into(), false).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+            .child(div().flex_none().text_sm().child(format!("{} selected", picked.len())))
+            .child(button("picked-clear", "Clear".into(), false).text_sm().on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
                 page.picked.clear();
                 cx.notify();
             })))
-            .when(!open.is_empty(), |d| {
-                let count = open.len();
-                d.child(
-                    button("picked-review", if count == 1 { "Review with Claude".into() } else { format!("Review {count} with Claude") }, true).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
-                        cx.emit(ReviewPrs(open.clone()));
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.secondary).when(open.len() < picked.len(), |d| d.child("Only open pull requests can be reviewed.")))
+            // The work sessions that opened them, picked up together.
+            .when_some(
+                {
+                    let kept = crate::launch::saved();
+                    let resumable: Vec<PrItem> = picked
+                        .iter()
+                        .filter(|p| kept.iter().any(|l| matches!(l.flow, crate::launch::Flow::Work | crate::launch::Flow::QuickChange) && l.pull_requests().iter().any(|u| crate::launch::is_pull_url(u, &p.repo, p.number))))
+                        .cloned()
+                        .collect();
+                    (!resumable.is_empty()).then_some(resumable)
+                },
+                |d, resumable| {
+                    let count = resumable.len();
+                    d.child(button("picked-resume", if count == 1 { "Resume Session".into() } else { format!("Resume {count} Sessions") }, false).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                        cx.emit(ResumePrs(resumable.clone()));
                         page.picked.clear();
                         cx.notify();
-                    })),
+                    })))
+                },
+            )
+            .child({
+                let count = picked.len();
+                let opened = picked.clone();
+                button("picked-open", if count == 1 { "Open PR".into() } else { format!("Open {count} PRs") }, false).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                    cx.emit(OpenPrs(opened.clone()));
+                    page.picked.clear();
+                    cx.notify();
+                }))
+            })
+            .when(!open.is_empty(), |d| {
+                let count = open.len();
+                let default = crate::agent::default_provider();
+                let other = default.other();
+                let menu_open = self.review_menu_open;
+                let primary_label = if count == 1 {
+                    format!("Review with {}", default.short_label())
+                } else {
+                    format!("Review {count} with {}", default.short_label())
+                };
+                let other_label = if count == 1 {
+                    format!("Review with {}", other.label())
+                } else {
+                    format!("Review {count} with {}", other.label())
+                };
+                let open_other = open.clone();
+                d.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme.selected)
+                        .text_color(theme.on_selected)
+                        .child(
+                            div()
+                                .id("picked-review")
+                                .px_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                    page.review_menu_open = false;
+                                    cx.emit(ReviewPrs(open.clone(), default));
+                                    page.picked.clear();
+                                    cx.notify();
+                                }))
+                                .child(primary_label),
+                        )
+                        .child(
+                            div()
+                                .id("picked-review-more")
+                                .px_1p5()
+                                .py_0p5()
+                                .border_l_1()
+                                .border_color(theme.on_selected.opacity(0.25))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    page.review_menu_open = !page.review_menu_open;
+                                    cx.notify();
+                                }))
+                                .child("▾"),
+                        )
+                        .when(menu_open, |d| {
+                            d.child(
+                                deferred(
+                                    anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(px(8.)).child(
+                                        div()
+                                            .id("picked-review-menu")
+                                            .occlude()
+                                            .on_mouse_down_out(cx.listener(|page, _: &MouseDownEvent, _, cx| {
+                                                page.review_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .mb(px(30.))
+                                            .py_1()
+                                            .min_w(px(190.))
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .rounded_lg()
+                                            .shadow_lg()
+                                            .text_sm()
+                                            .text_color(theme.fg)
+                                            .child(
+                                                div()
+                                                    .id("picked-review-other")
+                                                    .mx_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.row_selected))
+                                                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                        page.review_menu_open = false;
+                                                        cx.emit(ReviewPrs(open_other.clone(), other));
+                                                        page.picked.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(other_label),
+                                            ),
+                                    ),
+                                )
+                                .with_priority(2),
+                            )
+                        }),
                 )
             })
     }
@@ -1745,6 +2125,10 @@ impl PrsPage {
 
 impl Render for PrsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Starred in another tab or window since the rows were built.
+        if self.stars_seen != crate::stars::generation() && !self.loading {
+            self.refilter();
+        }
         let theme = Theme::for_window(window);
         let (sort, descending) = self.sort.clone();
         let count = self.rows.len();
@@ -1791,6 +2175,7 @@ impl Render for PrsPage {
                     }))
                     .child(Self::checkbox(state, &theme))
             })
+            .child(div().flex_none().w(px(18.)))
             .children(self.columns.clone().into_iter().map(|column| {
                 let marker = if column == sort { if descending { " ↓" } else { " ↑" } } else { "" };
                 let (sorted, onto, title) = (column.clone(), column.clone(), column.title());
@@ -1841,7 +2226,14 @@ impl Render for PrsPage {
         } else if self.loading {
             div().p_4().text_color(theme.secondary).child("Loading").into_any_element()
         } else if count == 0 {
-            let text = if self.pool_count == 0 { format!("No {noun}") } else { format!("No {noun} match") };
+            let never_synced = self.org.as_deref().is_some_and(|org| crate::sync::last_synced(org).is_none());
+            let text = if self.pool_count == 0 && never_synced {
+                "Not synced yet. Sync this org to see its work here.".to_string()
+            } else if self.pool_count == 0 {
+                format!("No {noun}")
+            } else {
+                format!("No {noun} match")
+            };
             div().p_4().text_color(theme.secondary).child(text).into_any_element()
         } else {
             uniform_list(
@@ -1895,4 +2287,22 @@ impl Render for PrsPage {
                 )
             })
     }
+}
+
+/// A merge risk grade as a small coloured pill: a dot and the word.
+fn risk_pill(level: crate::risk::Level, theme: &Theme) -> gpui::Div {
+    let tint = crate::review_panel::risk_tint(level, theme);
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .rounded_md()
+        .bg(tint.opacity(0.12))
+        .text_xs()
+        .text_color(tint)
+        .child(div().size(px(6.)).rounded_full().bg(tint))
+        .child(level.title())
 }

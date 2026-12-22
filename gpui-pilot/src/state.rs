@@ -30,6 +30,8 @@ pub struct SavedState {
     pub org: Option<String>,
     /// The project picked, by its harness repo.
     pub project: Option<String>,
+    /// The folder the window has open (Open Recent), here or on a server.
+    pub folder: Option<crate::folders::Location>,
     /// Before tabs had their own controls: the pages, in order. Read once
     /// when `views` is empty.
     #[serde(deserialize_with = "lenient")]
@@ -39,6 +41,9 @@ pub struct SavedState {
     /// The launches of the session tabs that were open, in tab order, to
     /// open again (claude resumes in each).
     pub sessions: Vec<String>,
+    /// The plain Claude Code sessions among them (`plain:<id>` in
+    /// `sessions`): where each runs, to open there and resume.
+    pub plain_sessions: Vec<PlainSession>,
     /// The session tab that was showing, by its launch, to show again.
     pub active_session: Option<String>,
     pub active: usize,
@@ -51,6 +56,8 @@ pub struct SavedState {
     pub tab_status: Option<crate::shell::TabStatus>,
     pub group_tabs: bool,
     pub collapsed_kinds: Vec<crate::shell::TabKind>,
+    /// Tabs in a column on the left, in place of the bar across the top.
+    pub tabs_on_left: bool,
     pub inspector_open: bool,
     pub dock_open: bool,
     pub sidebar_width: f32,
@@ -61,11 +68,45 @@ pub struct SavedState {
     pub expanded_groups: Vec<Nav>,
     /// Names given to tabs, in place of the page's own.
     pub tab_names: Vec<(Nav, String)>,
+    /// Tabs pinned so they can't be closed by accident: a session's by its
+    /// saved key (as in `sessions`), a page's by its `Nav` as JSON.
+    pub pinned_tabs: Vec<String>,
+    /// Names given to session tabs, by the session's saved key (as in
+    /// `sessions`), put back when each reopens.
+    pub session_names: Vec<(String, String)>,
+    /// Where the window was and how big, so each window comes back where
+    /// it was rather than all of them centred on one another.
+    pub window: Option<SavedBounds>,
     /// What a new tab of each page starts from (its filters reset).
     pub ci: CiSaved,
     pub issues: IssuesSaved,
     pub prs: PrsSaved,
     pub sync: SyncPrefs,
+}
+
+/// A window's place on screen, in points from its screen's top left.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct SavedBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Zoomed to fill the screen (its bounds are where it returns to).
+    #[serde(default)]
+    pub maximized: bool,
+    /// The screen it's on (its UUID): the place is that screen's, so
+    /// without it a window on a second screen reopens on the main one.
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+/// A plain agent session: its conversation ID, provider, and where it runs.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct PlainSession {
+    pub id: String,
+    pub location: crate::folders::Location,
+    #[serde(default)]
+    pub provider: crate::agent::Provider,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -86,12 +127,15 @@ impl Default for SavedState {
         Self {
             org: None,
             project: None,
+            folder: None,
             tabs: vec![Nav::Ci],
             views: Vec::new(),
             sessions: Vec::new(),
+            plain_sessions: Vec::new(),
             active_session: None,
             active: 0,
             sidebar_open: true,
+            tabs_on_left: false,
             harness_open: false,
             tab_filter: None,
             tab_status: None,
@@ -106,6 +150,9 @@ impl Default for SavedState {
             collapsed_sections: vec!["rituals".into(), "harness".into()],
             expanded_groups: Vec::new(),
             tab_names: Vec::new(),
+            pinned_tabs: Vec::new(),
+            session_names: Vec::new(),
+            window: None,
             ci: CiSaved::default(),
             issues: IssuesSaved::default(),
             prs: PrsSaved::default(),
@@ -115,8 +162,7 @@ impl Default for SavedState {
 }
 
 fn folder() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/GanninGPUIPilot")
+    crate::paths::app_dir()
 }
 
 /// A window's state: the first window's is state.json, others' state-<n>.json.
@@ -137,11 +183,29 @@ pub fn extra_slots() -> Vec<usize> {
     slots
 }
 
-/// A closed window's state goes, so it doesn't open again.
+/// A closed window's state goes, so it doesn't open again: the first
+/// window's too, which then opens only when no other window was saved.
 pub fn remove_slot(slot: usize) {
-    if slot > 0 {
-        let _ = std::fs::remove_file(path_for(slot));
-    }
+    let _ = std::fs::remove_file(path_for(slot));
+}
+
+/// Whether a window's state was saved, so it opens at launch.
+/// A test copy running beside the Gannin in use (`--beside`): one fresh
+/// window that reopens no sessions, runs no schedule, phone API or
+/// reminders, and saves no window state, so the copy in use carries on
+/// untouched. Sessions started in it work as ever.
+static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn beside() -> bool {
+    BESIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_beside() {
+    BESIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn has_slot(slot: usize) -> bool {
+    path_for(slot).exists()
 }
 
 impl SavedState {

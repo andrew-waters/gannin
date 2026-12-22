@@ -588,7 +588,8 @@ struct StandupItem: Identifiable {
         /// added, and a comment (its first line).
         case assigned
         case reopened
-        case subIssueAdded
+        /// The sub-issue, when it's known.
+        case subIssueAdded(IssueSubIssueAdded?)
         case comment(String)
     }
 
@@ -928,7 +929,7 @@ struct StandupTimelineList: View {
                 .fontWeight(.medium)
                 .fixedSize()
             Button {
-                navigate?(page(item.subject))
+                navigate?(page(item))
             } label: {
                 Text(verbatim: title(item))
                     .lineLimit(1)
@@ -936,7 +937,7 @@ struct StandupTimelineList: View {
             }
             .buttonStyle(.plain)
             .help(title(item))
-            .opensElsewhere(page(item.subject))
+            .opensElsewhere(page(item))
             Text(verbatim: context(item))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -983,6 +984,7 @@ struct StandupTimelineList: View {
         }
         // A comment reads as what it said.
         if case .comment(let text) = item.kind { return text }
+        if case .subIssueAdded(let sub?) = item.kind { return sub.title }
         switch item.subject {
         case .pullRequest(let pr): return pr.title
         case .issue(let record): return record.title
@@ -992,6 +994,9 @@ struct StandupTimelineList: View {
     /// "clients#1872 · 8:11-10:39 · +847 -1440", "closes product#3031".
     private func context(_ item: StandupItem) -> String {
         var parts: [String] = []
+        if case .subIssueAdded(let sub?) = item.kind {
+            return StandupRow.number(sub.repo, sub.number)
+        }
         switch item.subject {
         case .pullRequest(let pr):
             parts.append(StandupRow.number(pr.repo, pr.number))
@@ -1046,6 +1051,13 @@ struct StandupTimelineList: View {
             return ("Approved by \(names(approvals)) \(when(last.submittedAt))", "checkmark.seal.fill", ChartPalette.good, "Approved:\n" + full(approvals))
         }
         return nil
+    }
+
+    private func page(_ item: StandupItem) -> DetailSelection {
+        if case .subIssueAdded(let sub?) = item.kind {
+            return .issueReference(IssueReference(org: org, id: sub.id, number: sub.number, title: sub.title, repo: sub.repo, url: sub.url))
+        }
+        return page(item.subject)
     }
 
     private func page(_ subject: StandupItem.Subject) -> DetailSelection {

@@ -87,7 +87,7 @@ struct OverviewView: View {
 
     private var sources: Scorecard.Sources {
         Scorecard.Sources(
-            openPullRequests: orgs.snapshot(for: org)?.openPullRequests ?? [],
+            openPullRequests: orgs.openPullRequests(for: org),
             runs: actionsStore.history(for: org).map { Array($0.runs.values) },
             defaultBranches: actionsStore.history(for: org)?.repositories.compactMapValues(\.defaultBranch) ?? [:],
             issues: issueStore.history(for: org),
@@ -163,7 +163,7 @@ struct OverviewView: View {
     private func scorecard(_ goals: [Measurable]) -> [ScorecardHeadline] {
         ScorecardHeadline.latest(
             goals, window: MetricsWindow(code: windowDays), history: store.history(for: org), config: configs.config(for: org), hidden: hidden.keys,
-            teams: orgs.snapshot(for: org)?.teams ?? [],
+            teams: orgs.teams(for: org),
             sources: sources
         )
     }
@@ -239,8 +239,8 @@ struct OverviewView: View {
             )
             StatTile(
                 title: "Merged without review",
-                value: "\(metrics.mergedWithoutReview.count)",
-                detail: metrics.mergedNeedingReview == 0 ? nil : percent(metrics.mergedWithoutReview.count, of: metrics.mergedNeedingReview),
+                value: "\(metrics.mergedWithoutReviewCount)",
+                detail: metrics.mergedNeedingReview == 0 ? nil : percent(metrics.mergedWithoutReviewCount, of: metrics.mergedNeedingReview),
                 drill: .mergedWithoutReview,
                 selection: $selection,
                 change: StatChange.points(metrics.unreviewedShare, previous?.unreviewedShare, higherIsWorse: true)

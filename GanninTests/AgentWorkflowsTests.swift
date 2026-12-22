@@ -74,6 +74,124 @@ struct AgentWorkflowsTests {
         #expect(TeamCoding.decode(AgentWorkflows.self, written) == workflows)
     }
 
+    @Test func stageTimingAndCommandStepsRoundTripAndAreNotRunAsAgents() throws {
+        let text = """
+            {"work": {"workflows": [{"id": "w", "name": "W", "stages": [
+              {"id": "p", "when": "prepare", "steps": [{"id": "scout", "specialist": "scout"}]},
+              {"id": "s", "when": "session", "steps": [{"id": "me", "interactive": true}]},
+              {"id": "l", "when": "local", "steps": [{"id": "t", "command": "npm test"}, {"id": "r", "specialist": "sec", "holds": "all"}]},
+              {"id": "e", "when": "pr", "steps": [{"id": "t2", "command": "swift build"}]}
+            ]}]}}
+            """
+        let workflows = try #require(TeamCoding.decode(AgentWorkflows.self, text))
+        let workflow = try #require(workflows[.work].workflows.first)
+        #expect(workflow.stages.map(\.when) == ["prepare", "session", "local", "pr"])
+        #expect(workflow.stages[2].steps[0].command == "npm test")
+        #expect(workflow.stages[2].steps[1].holds == "all")
+        let written = try #require(TeamCoding.encode(workflows))
+        #expect(TeamCoding.decode(AgentWorkflows.self, written) == workflows)
+        #expect(workflow.duplicated(name: "Copy").stages.map(\.when) == ["prepare", "session", "local", "pr"])
+        // Nothing here runs a command, so the agent runs leave it out; the
+        // local stage runs nowhere yet, and the PR stage has only a command.
+        #expect(workflow.stepsBefore.map(\.id) == ["scout"])
+        #expect(workflow.stepsAfter.isEmpty)
+        // A file without the new keys writes none.
+        let plain = try #require(TeamCoding.encode(AgentWorkflows(activities: ["review": ActivityWorkflows(workflows: [review])])))
+        #expect(!plain.contains("\"when\"") && !plain.contains("\"command\"") && !plain.contains("\"holds\""))
+    }
+
+    private func stage(_ id: String, when: String? = nil, interactive: Bool = false) -> AgentStage {
+        AgentStage(id: id, when: when, steps: [AgentStep(id: id, specialist: interactive ? nil : id, interactive: interactive ? true : nil)])
+    }
+
+    @Test func aStageWithoutWhenRunsWhereItSits() {
+        let workflow = AgentWorkflow(name: "W", stages: [stage("a"), stage("me", interactive: true), stage("b")])
+        #expect(workflow.timing(ofStageAt: 0) == .prepare)
+        #expect(workflow.timing(ofStageAt: 1) == .session)
+        #expect(workflow.timing(ofStageAt: 2) == .pr)
+        #expect(workflow.stepsBefore.map(\.id) == ["a"])
+        #expect(workflow.stepsAfter.map(\.id) == ["b"])
+        #expect(workflow.stages(running: .pr).map(\.id) == ["b"])
+    }
+
+    @Test func aStagesWhenOverridesWhereItSits() {
+        // `pr` before the session and `prepare` after it swap sides.
+        let workflow = AgentWorkflow(name: "W", stages: [stage("a", when: "pr"), stage("me", interactive: true), stage("b", when: "prepare")])
+        #expect(workflow.stepsBefore.map(\.id) == ["b"])
+        #expect(workflow.stepsAfter.map(\.id) == ["a"])
+    }
+
+    @Test func aLocalStageRunsInNeitherPlaceYet() {
+        let workflow = AgentWorkflow(name: "W", stages: [stage("a", when: "local"), stage("me", interactive: true), stage("b", when: "local")])
+        #expect(workflow.timing(ofStageAt: 0) == .local)
+        #expect(workflow.stepsBefore.isEmpty)
+        #expect(workflow.stepsAfter.isEmpty)
+    }
+
+    @Test func anUnknownWhenFallsBackToWhereTheStageSits() {
+        let workflow = AgentWorkflow(name: "W", stages: [stage("a", when: "later"), stage("me", interactive: true), stage("b", when: "")])
+        #expect(workflow.timing(ofStageAt: 0) == .prepare)
+        #expect(workflow.timing(ofStageAt: 2) == .pr)
+    }
+
+    @Test func sessionOnAnotherStageIsPlacedByWhereItSits() {
+        let workflow = AgentWorkflow(name: "W", stages: [stage("a", when: "session"), stage("me", interactive: true), stage("b", when: "session")])
+        #expect(workflow.timing(ofStageAt: 0) == .prepare)
+        #expect(workflow.timing(ofStageAt: 2) == .pr)
+    }
+
+    @Test func aLocalReviewersRoundsAreCountedByItsOwnDefault() {
+        let workflow = AgentWorkflow(name: "W", stages: [
+            stage("a", when: "prepare"), stage("me", interactive: true), stage("l", when: "local"), stage("p", when: "pr"),
+        ])
+        // Preparing (1), the session (1), the local reviewer (three rounds when it sets none) and the PR step (1).
+        #expect(PassCount.of(workflow, specialists: [:], defaultModel: nil, activity: .work) == [PassCount(label: ProviderID.claudeCode.title, passes: 6)])
+        // A local reviewer's own rounds win.
+        let two = AgentWorkflow(name: "W", stages: [
+            stage("me", interactive: true), AgentStage(id: "l", when: "local", steps: [AgentStep(id: "r", specialist: "r", rounds: 2), AgentStep(id: "t", command: "npm test")]),
+        ])
+        #expect(PassCount.of(two, specialists: [:], defaultModel: nil, activity: .work) == [PassCount(label: ProviderID.claudeCode.title, passes: 3)])
+        // Without a session (a review) every stage counts.
+        let review = AgentWorkflow(name: "R", stages: [stage("a"), stage("l", when: "local")])
+        #expect(PassCount.of(review, specialists: [:], defaultModel: nil, activity: .review) == [PassCount(label: ProviderID.claudeCode.title, passes: 2)])
+    }
+
+    @Test func theSessionStageStaysTheSessionWhateverItsWhen() {
+        let workflow = AgentWorkflow(name: "W", stages: [stage("me", when: "prepare", interactive: true), stage("b")])
+        #expect(workflow.timing(ofStageAt: 0) == .session)
+        #expect(workflow.stepsBefore.isEmpty)
+        #expect(workflow.stepsAfter.map(\.id) == ["b"])
+    }
+
+    @Test func aWorkflowWithNoSessionStepHasNoTiming() {
+        let workflow = AgentWorkflow(name: "Review", stages: [stage("a", when: "prepare"), stage("b", when: "pr")])
+        #expect(workflow.timing(ofStageAt: 0) == nil)
+        #expect(workflow.timing(ofStageAt: 5) == nil)
+        #expect(workflow.stepsBefore.isEmpty)
+        #expect(workflow.stepsAfter.isEmpty)
+    }
+
+    @Test func aLoneCommandStepIsNotPlain() {
+        #expect(AgentWorkflow(name: "Plain", stages: [AgentStage(steps: [AgentStep()])]).isPlain)
+        #expect(!AgentWorkflow(name: "Command", stages: [AgentStage(steps: [AgentStep(command: "npm test")])]).isPlain)
+    }
+
+    @Test func passCountsLeaveCommandStepsOut() {
+        // A command in the first stage leaves it with no Claude Code step, so
+        // Gannin's own reviewer is added there, as `reviewRun(for:)` does.
+        let commandFirst = AgentWorkflow(name: "C", stages: [
+            AgentStage(steps: [AgentStep(id: "t", command: "npm test")]),
+            AgentStage(steps: [AgentStep(id: "r", specialist: "sec")]),
+        ])
+        let counts = PassCount.of(commandFirst, specialists: [:], defaultModel: nil, activity: .review)
+        #expect(counts == [PassCount(label: ProviderID.claudeCode.title, passes: 2)])
+        // Beside an agent step in the first stage, it adds nothing.
+        let beside = AgentWorkflow(name: "B", stages: [
+            AgentStage(steps: [AgentStep(id: "t", command: "npm test"), AgentStep(id: "r", specialist: "sec", rounds: 2)]),
+        ])
+        #expect(PassCount.of(beside, specialists: [:], defaultModel: nil, activity: .review) == [PassCount(label: ProviderID.claudeCode.title, passes: 2)])
+    }
+
     @Test func editsMergeByActivityAndID() throws {
         var base = AgentWorkflows()
         base[.review] = ActivityWorkflows(workflows: [review])

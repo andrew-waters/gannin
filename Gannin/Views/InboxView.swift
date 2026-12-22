@@ -115,7 +115,7 @@ struct InboxView: View {
 
     var body: some View {
         if let login = auth.viewer?.login {
-            let inbox = Inbox(login: login, workload: workload, history: issueStore.history(for: org), workflow: configs.config(for: org).workflow)
+            let inbox = Inbox(login: login, workload: workload, history: issueStore.history(for: org), workflow: configs.config(for: org).workflow, isFinished: sessions.isFinishedReview)
             let sections = sections(inbox)
             VStack(spacing: 0) {
                 bar
@@ -134,10 +134,12 @@ struct InboxView: View {
             .task(id: org) { await issueStore.sync(org, windowDays: MetricsWindow(code: windowDays).syncDays()) }
             // Checks finishing don't touch a PR's updatedAt, so running or
             // unknown ones are asked for; the detail store re-asks pending
-            // ones after a couple of minutes.
+            // ones after a couple of minutes. A PR with no detail yet is
+            // asked for too: its branches and description say whether it is
+            // stacked with another (`stackNotes`).
             .task(id: (inbox.reviews.map(\.pr) + inbox.changed.map(\.pr) + inbox.pullRequests).map(\.id)) {
-                for pr in inbox.reviews.map(\.pr) + inbox.changed.map(\.pr) + inbox.pullRequests where pr.checks == nil || pr.checks == .pending || pr.checks == .expected {
-                    await details.load(pr.id, updatedAt: pr.updatedAt)
+                for pr in inbox.reviews.map(\.pr) + inbox.changed.map(\.pr) + inbox.pullRequests where pr.checks == nil || pr.checks == .pending || pr.checks == .expected || details.detail(for: pr.id) == nil {
+                    await details.load(pr.id, org: org, updatedAt: pr.updatedAt)
                 }
             }
         } else {
@@ -217,6 +219,11 @@ struct InboxView: View {
                 HStack(spacing: 8) {
                     Circle().fill(row.tint).frame(width: 8, height: 8)
                     Text(row.title).lineLimit(1)
+                    if let stack = row.stack {
+                        Image(systemName: "square.stack.3d.up")
+                            .foregroundStyle(.secondary)
+                            .help(stack)
+                    }
                 }
                 .help(row.title)
             }
@@ -316,6 +323,7 @@ struct InboxView: View {
         let login = auth.viewer?.login
         let approvals = shown.contains(.approvals) ? sessions.approvalQueue(in: workload.openPullRequests, login: login) : []
         let approving = Set(approvals.map(\.pr.id))
+        let stacks = stackNotes(inbox.reviews.map(\.pr) + inbox.changed.map(\.pr) + inbox.pullRequests + approvals.map(\.pr))
         if !approvals.isEmpty {
             sections.append((InboxSection.approvals.rawValue, approvals.map { pr, session, askedAt in
                 // GitHub stops listing you as asked once you've reviewed it, even as a comment.
@@ -325,7 +333,7 @@ struct InboxView: View {
                     people: pr.author.map { [$0] } ?? [], checks: checks(pr),
                     state: sessions.approvalState(session), stateColor: ChartPalette.good,
                     tint: ChartPalette.good, since: askedAt, sinceLabel: asked ? "Asked" : "Reviewed", size: (pr.additions, pr.deletions),
-                    page: .pullRequest(pr.id), session: session.id, dismissableApproval: session.id
+                    page: .pullRequest(pr.id), session: session.id, dismissableApproval: session.id, stack: stacks[pr.id]
                 )
             }))
         }
@@ -362,7 +370,7 @@ struct InboxView: View {
                 people: item.pr.author.map { [$0] } ?? [], checks: checks(item.pr),
                 state: others.isEmpty ? requested : "\(requested), \(others)", stateColor: .secondary,
                 tint: ChartPalette.blue, since: item.askedAt, sinceLabel: "Asked", size: (item.pr.additions, item.pr.deletions),
-                page: .pullRequest(item.pr.id)
+                page: .pullRequest(item.pr.id), stack: stacks[item.pr.id]
             )
         })) }
         if shown.contains(.changed), let login = auth.viewer?.login { sections.append((InboxSection.changed.rawValue, inbox.changed.map { item in
@@ -371,7 +379,7 @@ struct InboxView: View {
                 people: item.pr.author.map { [$0] } ?? [], checks: checks(item.pr),
                 state: changedState(item.pr, login: login), stateColor: .secondary,
                 tint: ChartPalette.blue, since: item.askedAt, sinceLabel: "Changed", size: (item.pr.additions, item.pr.deletions),
-                page: .pullRequest(item.pr.id)
+                page: .pullRequest(item.pr.id), stack: stacks[item.pr.id]
             )
         })) }
         if shown.contains(.pullRequests) { sections.append((InboxSection.pullRequests.rawValue, inbox.pullRequests.map { pr in
@@ -381,7 +389,7 @@ struct InboxView: View {
                 people: pr.requestedReviewers + pr.reviewers.filter { reviewer in !pr.requestedReviewers.contains { $0.login == reviewer.login } },
                 checks: checks(pr), state: standing.text, stateColor: standing.color,
                 tint: standing.color, since: pr.updatedAt, sinceLabel: "Last updated", size: (pr.additions, pr.deletions),
-                page: .pullRequest(pr.id), reviewersOf: pr
+                page: .pullRequest(pr.id), reviewersOf: pr, stack: stacks[pr.id]
             )
         })) }
         if shown.contains(.issues) { sections.append((InboxSection.issues.rawValue, inbox.issues.map { item in
@@ -472,6 +480,28 @@ struct InboxView: View {
         )
     }
 
+    /// A note for each of `prs` that is stacked with another of them, by PR
+    /// ID: the ones it merges after and the ones that merge after it. It is
+    /// read from each PR's branches and description in the detail store, so
+    /// a PR whose detail hasn't loaded yet has none, and a PR from a fork is
+    /// read like any other (the detail doesn't say it is one).
+    private func stackNotes(_ prs: [PullRequest]) -> [String: String] {
+        var seen: Set<String> = []
+        var items: [PullRequestDependencies.Item] = []
+        var ids: [PRKey: String] = [:]
+        for pr in prs where seen.insert(pr.id).inserted {
+            guard let detail = details.detail(for: pr.id) else { continue }
+            let key = PRKey(repo: pr.repo, number: pr.number)
+            ids[key] = pr.id
+            items.append(.init(
+                key: key, headRef: detail.headRef, baseRef: detail.baseRef,
+                written: PullRequestDependencies.written(in: detail.body, repo: pr.repo), state: pr.state
+            ))
+        }
+        let notes = PullRequestDependencies.stackNotes(items)
+        return Dictionary(notes.compactMap { key, note in ids[key].map { ($0, note) } }, uniquingKeysWith: { first, _ in first })
+    }
+
     /// Fresher from the detail store when it has them.
     private func checks(_ pr: PullRequest) -> ItemDetail.CheckState? {
         details.detail(for: pr.id)?.checks ?? pr.checks
@@ -517,6 +547,9 @@ struct InboxRow: Identifiable {
     /// The review to put away from the row's menu: set on a held approval.
     var dismissableApproval: UUID? = nil
     var flags: [IssueSignals.Flag] = []
+    /// Set on a PR row stacked with another in the Inbox: which it merges
+    /// after and which merge after it (`PullRequestDependencies.stackNotes`).
+    var stack: String? = nil
 
     /// The repo, from the reference: "api" from "api#3129", the
     /// last part of "acme/harness", or "Plan".
@@ -596,11 +629,15 @@ struct Inbox {
     let pullRequests: [PullRequest]
     let issues: [AssignedIssue]
 
-    init(login: String, workload: Workload, history: IssueHistory?, workflow: IssueWorkflow) {
+    /// `isFinished` says whether a review request (PR node ID, when you were
+    /// asked) was answered by a review you finished, which leaves `reviews`
+    /// and so `count`, so the list and the badge agree.
+    init(login: String, workload: Workload, history: IssueHistory?, workflow: IssueWorkflow, isFinished: (String, Date?) -> Bool = { _, _ in false }) {
         let open = workload.openPullRequests
         reviews = open
             .filter { $0.requestedReviewers.contains { $0.login == login } }
             .map { Review(pr: $0, askedAt: $0.reviewRequestedAt[login]) }
+            .filter { !isFinished($0.pr.id, $0.askedAt) }
             .sorted { ($0.askedAt ?? $0.pr.createdAt) < ($1.askedAt ?? $1.pr.createdAt) }
         changed = open
             .filter { $0.author?.login != login && !$0.requestedReviewers.contains { $0.login == login } }

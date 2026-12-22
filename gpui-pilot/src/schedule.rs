@@ -49,7 +49,11 @@ pub enum RunState {
     Missed { at: DateTime<Utc> },
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReviewWindow {
     pub id: String,
     pub name: String,
@@ -63,6 +67,66 @@ pub struct ReviewWindow {
     /// Whether its reviews approve by themselves, and when.
     #[serde(default)]
     pub approve: crate::approve::ApproveRules,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Harness repo (`owner/repo`) this review window covers; `None`
+    /// applies across harnesses (legacy/shared windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Skip pull requests opened by bots (`author_is_bot` or `[bot]`/`-bot` logins).
+    #[serde(default = "default_true")]
+    pub exclude_bots: bool,
+}
+
+impl Default for ReviewWindow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            weekdays: Vec::new(),
+            start: 0,
+            length: 0,
+            paused: false,
+            approve: Default::default(),
+            provider: None,
+            model: None,
+            harness: None,
+            exclude_bots: true,
+        }
+    }
+}
+
+/// Whether a pull request was opened by a bot account or bot-named login.
+pub fn is_bot_pr(author_is_bot: bool, author: Option<&str>) -> bool {
+    author_is_bot
+        || author.is_some_and(|login| {
+            let lower = login.trim().to_ascii_lowercase();
+            lower.ends_with("[bot]") || lower.ends_with("-bot")
+        })
+}
+
+impl ReviewWindow {
+    /// Picks the active window covering `harness`, preferring an explicit
+    /// match over an unscoped (`None`) fallback.
+    pub fn pick<'a>(windows: &'a [Self], harness: &str) -> Option<&'a Self> {
+        windows.iter().find(|w| w.harness.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(harness))).or_else(|| windows.iter().find(|w| w.harness.is_none()))
+    }
+
+    /// Whether this window should appear on a Schedule page viewing `harness`.
+    pub fn visible_in(&self, harness: Option<&str>) -> bool {
+        match (self.harness.as_deref(), harness) {
+            (None, _) | (_, None) => true,
+            (Some(h), Some(current)) => h.eq_ignore_ascii_case(current),
+        }
+    }
+
+    /// Whether a pull request authored by `(author_is_bot, author)` is eligible
+    /// for automatic review under this window.
+    pub fn allows_pr(&self, author_is_bot: bool, author: Option<&str>) -> bool {
+        !self.exclude_bots || !is_bot_pr(author_is_bot, author)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -74,6 +138,10 @@ pub struct IssueStart {
     pub paused: bool,
     #[serde(default)]
     pub run: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -91,6 +159,10 @@ pub struct Sequence {
     /// next starts once the one before is done and this long has passed.
     #[serde(default = "default_interval")]
     pub interval: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn default_interval() -> u32 {
@@ -149,11 +221,12 @@ fn local(at: DateTime<Utc>) -> (NaiveDate, u32) {
 }
 
 impl Schedule {
-    pub fn busy(&self, date: NaiveDate) -> Vec<Busy> {
+    /// Items on `date`, filtering review windows to `harness` when set.
+    pub fn busy_for(&self, date: NaiveDate, harness: Option<&str>) -> Vec<Busy> {
         let today = Local::now().date_naive();
         let weekday = date.weekday().num_days_from_monday();
         let mut out = Vec::new();
-        for w in self.windows.iter().filter(|w| w.weekdays.contains(&weekday)) {
+        for w in self.windows.iter().filter(|w| w.weekdays.contains(&weekday) && w.visible_in(harness)) {
             out.push(Busy { kind: "window", id: w.id.clone(), title: w.name.clone(), start: w.start, length: w.length, status: "", paused: w.paused, place: None, issue: None });
         }
         for st in &self.starts {
@@ -194,6 +267,13 @@ pub struct Prompt {
     pub id: String,
     pub name: String,
     pub text: String,
+    /// Path of a prompt document in the harness (`prompts/<name>.md`), when
+    /// sourced from the harness; `text` is optional additional context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_prompt: Option<String>,
+    /// Harness repo (`owner/repo`) that owns `source_prompt`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_harness: Option<String>,
     pub weekdays: Vec<u32>,
     pub start: u32,
     #[serde(default)]
@@ -201,6 +281,72 @@ pub struct Prompt {
     /// The day it last ran (or was missed), so it's once a day.
     #[serde(default)]
     pub last: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// A prompt read from a harness `prompts/*.md` file: its body without front
+/// matter, and any skills listed in its front matter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPrompt {
+    pub body: String,
+    pub skills: Vec<String>,
+}
+
+fn parse_resolved_prompt(path: &str, raw: &str, harness_repo: &str, branch: &str) -> ResolvedPrompt {
+    if let Some(doc) = crate::harness_doc::parse(path, raw, harness_repo, branch) {
+        let skills = doc
+            .front_matter
+            .iter()
+            .find(|(k, _)| k == "skills")
+            .map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        return ResolvedPrompt { body: doc.body().trim().to_string(), skills };
+    }
+    let text = raw.trim_start();
+    let body = if let Some(rest) = text.strip_prefix("---") {
+        rest.find("\n---").map(|end| rest[end + 4..].trim()).unwrap_or(text.trim())
+    } else {
+        text.trim()
+    };
+    ResolvedPrompt { body: body.to_string(), skills: Vec::new() }
+}
+
+/// Reads a harness prompt `path` (`prompts/<name>.md`) from `org`'s
+/// `harness_repo` snapshot, falling back to `local_harness` on disk when set.
+pub fn resolve_harness_prompt(org: &str, harness_repo: &str, path: &str, local_harness: Option<&std::path::Path>) -> Option<ResolvedPrompt> {
+    if let Some(snapshot) = crate::harness_git::snapshot(org, harness_repo) {
+        if let Some(raw) = snapshot.file(path) {
+            return Some(parse_resolved_prompt(path, raw, &snapshot.repo, &snapshot.branch));
+        }
+    }
+    let local = local_harness?.join(path);
+    let raw = std::fs::read_to_string(local).ok()?;
+    Some(parse_resolved_prompt(path, &raw, harness_repo, "main"))
+}
+
+/// Combines a sourced harness prompt's body (filling `{{branch}}` and
+/// `{{title}}`), any listed skills, and optional additional context.
+pub fn combine_prompt(sourced_body: &str, skills: &[String], extra_context: &str, title: &str, branch: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let base = sourced_body.trim().replace("{{branch}}", branch).replace("{{title}}", title);
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    if !skills.is_empty() {
+        parts.push(format!("Skills to use: {}.", skills.join(", ")));
+    }
+    let extra = extra_context.trim();
+    if !extra.is_empty() {
+        if parts.is_empty() {
+            parts.push(extra.to_string());
+        } else {
+            parts.push(format!("## Additional context\n\n{extra}"));
+        }
+    }
+    parts.join("\n\n")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -353,7 +499,7 @@ impl Readiness {
 }
 
 pub fn folder() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support/GanninGPUIPilot")
+    crate::paths::app_dir()
 }
 
 fn path() -> PathBuf {
@@ -422,11 +568,22 @@ impl Schedule {
         self.ran.drain(..keep);
     }
 
-    /// The review window open now, if any.
-    pub fn window_now(&self, now: DateTime<Local>) -> Option<&ReviewWindow> {
+    /// All review windows open now (across any harness).
+    pub fn windows_now(&self, now: DateTime<Local>) -> Vec<&ReviewWindow> {
         let day = now.weekday().num_days_from_monday();
         let minute = now.time().signed_duration_since(NaiveTime::MIN).num_minutes() as u32;
-        self.windows.iter().find(|w| !w.paused && w.weekdays.contains(&day) && w.start <= minute && minute < w.start + w.length)
+        self.windows.iter().filter(|w| !w.paused && w.weekdays.contains(&day) && w.start <= minute && minute < w.start + w.length).collect()
+    }
+
+    /// Provider and model configured for the first waiting scheduled run covering `issue_id`.
+    pub fn scout_prefs(&self, issue_id: &str) -> (Option<crate::agent::Provider>, Option<String>) {
+        if let Some(st) = self.starts.iter().find(|s| s.issue.id == issue_id && s.run == RunState::Waiting) {
+            return (st.provider, st.model.clone());
+        }
+        if let Some(q) = self.sequences.iter().find(|q| q.items.iter().any(|it| it.id == issue_id)) {
+            return (q.provider, q.model.clone());
+        }
+        (None, None)
     }
 }
 
@@ -532,7 +689,8 @@ fn issue_text(issue: &IssueRef) -> Option<String> {
     Some(format!("# {}\n\n{}\n\n## Comments\n\n{}", i["title"].as_str()?, i["body"].as_str().unwrap_or("").trim(), if comments.is_empty() { "None.".into() } else { comments.join("\n\n") }))
 }
 
-pub fn scout(harness: &std::path::Path, issue: &IssueRef) -> Readiness {
+/// On `server` when the harness is there, as the session would run.
+pub fn scout(harness: &std::path::Path, issue: &IssueRef, server: Option<&crate::servers::Server>, provider: Option<crate::agent::Provider>, model: Option<&str>) -> Readiness {
     let text = issue_text(issue).unwrap_or_else(|| "(Gannin couldn't read it: work from the title and the code.)".into());
     let prompt = format!(
         "Scout {repo}#{n}, \"{title}\" ({url}), ahead of an unattended Claude Code session that will work on it later with nobody watching. Don't change anything. The issue, as it is now:\n\n{text}\n\nRead the code it touches (the code repos are under projects/, or this checkout if it's the repo).\n\nFind what that session would otherwise have to stop and ask: choices the issue leaves open that a person should make (scope, approach, naming, behaviour), each with two to four options, the one you'd recommend first. Leave out choices a careful engineer would just make. Also list blockers: what would stop the work outright (missing access, another issue that must land first, an unclear requirement no option settles).\n\nEnd your reply with one fenced ```json block: {{\"notes\": \"<what the session should know: where the code is, how it fits, risks; Markdown>\", \"decisions\": [{{\"question\": \"<the question>\", \"options\": [{{\"label\": \"<short>\", \"description\": \"<what it means>\"}}], \"recommended\": 0}}], \"blockers\": [\"<what blocks it>\"]}}. Use [] for none.",
@@ -543,12 +701,10 @@ pub fn scout(harness: &std::path::Path, issue: &IssueRef) -> Readiness {
         text = text
     );
     let now = Utc::now();
-    match crate::work_flow::ask_claude(harness, &prompt, None, std::time::Duration::from_secs(15 * 60)) {
+    match crate::work_flow::ask_agent_on(provider.unwrap_or_else(crate::agent::default_provider), server, harness, &prompt, model, std::time::Duration::from_secs(15 * 60)) {
         Ok(reply) => {
-            let parsed = reply.rfind("```json").and_then(|start| {
-                let start = start + "```json".len();
-                let end = start + reply[start..].find("```")?;
-                serde_json::from_str::<serde_json::Value>(reply[start..end].trim()).ok()
+            let parsed = crate::agent::extract_json_value(&reply, |v| {
+                v.is_object() && (v["notes"].is_string() || v["decisions"].is_array() || v["blockers"].is_array())
             });
             let Some(v) = parsed else {
                 return Readiness { state: "failed".into(), error: Some("The scout gave no findings.".into()), scouted_at: Some(now), ..Default::default() };
@@ -579,5 +735,109 @@ pub fn scout(harness: &std::path::Path, issue: &IssueRef) -> Readiness {
             r
         }
         Err(e) => Readiness { state: "failed".into(), error: Some(e), scouted_at: Some(now), ..Default::default() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_provider_and_model_round_trip() {
+        // Legacy schedule entries without provider/model/exclude_bots stay readable.
+        let legacy: Schedule = serde_json::from_str(r#"{"windows":[{"id":"w1","name":"Reviews","weekdays":[0],"start":540,"length":60}]}"#).unwrap();
+        assert_eq!(legacy.windows[0].provider, None);
+        assert_eq!(legacy.windows[0].model, None);
+        assert!(legacy.windows[0].exclude_bots);
+
+        let mut sched = Schedule::default();
+        sched.starts.push(IssueStart {
+            id: "s1".into(),
+            issue: IssueRef { id: "i1".into(), repo: "org/repo".into(), number: 12, title: "Fix".into(), url: String::new() },
+            at: Utc::now(),
+            paused: false,
+            run: RunState::Waiting,
+            provider: Some(crate::agent::Provider::Agy),
+            model: Some("gemini-4-hydrogen-high".into()),
+        });
+        let json = serde_json::to_string(&sched).unwrap();
+        let read: Schedule = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.scout_prefs("i1"), (Some(crate::agent::Provider::Agy), Some("gemini-4-hydrogen-high".into())));
+    }
+
+    #[test]
+    fn review_windows_filter_and_activate_per_harness() {
+        let now = Local.with_ymd_and_hms(2026, 11, 30, 10, 0, 0).unwrap(); // Monday 10:00 (weekday 0, min 600)
+        let monday = now.date_naive();
+        let sched = Schedule {
+            windows: vec![
+                ReviewWindow { id: "a".into(), name: "Harness A".into(), weekdays: vec![0], start: 540, length: 120, harness: Some("ctrl-hub/harness".into()), ..Default::default() },
+                ReviewWindow { id: "b".into(), name: "Harness B".into(), weekdays: vec![0], start: 540, length: 120, harness: Some("andrew-waters/gannin".into()), ..Default::default() },
+                ReviewWindow { id: "c".into(), name: "Shared".into(), weekdays: vec![0], start: 540, length: 120, harness: None, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let active: Vec<ReviewWindow> = sched.windows_now(now).into_iter().cloned().collect();
+        assert_eq!(active.len(), 3);
+        let a_titles: Vec<String> = sched.busy_for(monday, Some("ctrl-hub/harness")).into_iter().map(|b| b.title).collect();
+        assert_eq!(a_titles, vec!["Harness A", "Shared"]);
+        let b_titles: Vec<String> = sched.busy_for(monday, Some("ANDREW-WATERS/GANNIN")).into_iter().map(|b| b.title).collect();
+        assert_eq!(b_titles, vec!["Harness B", "Shared"]);
+        assert_eq!(ReviewWindow::pick(&active, "ctrl-hub/harness").map(|w| w.id.as_str()), Some("a"));
+        assert_eq!(ReviewWindow::pick(&active, "andrew-waters/gannin").map(|w| w.id.as_str()), Some("b"));
+        assert_eq!(ReviewWindow::pick(&active, "other/harness").map(|w| w.id.as_str()), Some("c"));
+        let only_a = vec![sched.windows[0].clone()];
+        assert_eq!(ReviewWindow::pick(&only_a, "andrew-waters/gannin"), None);
+
+        // Bot PR exclusion.
+        let win = &sched.windows[0];
+        assert!(win.allows_pr(false, Some("alice")));
+        assert!(!win.allows_pr(true, Some("dependabot")));
+        assert!(!win.allows_pr(false, Some("renovate[bot]")));
+        assert!(!win.allows_pr(false, Some("ctrl-hub-bot")));
+        let allow_bots = ReviewWindow { exclude_bots: false, ..Default::default() };
+        assert!(allow_bots.allows_pr(true, Some("dependabot[bot]")));
+    }
+
+    #[test]
+    fn prompt_source_and_combine() {
+        // Legacy recurring prompts without source_prompt remain readable.
+        let legacy: Schedule = serde_json::from_str(r#"{"prompts":[{"id":"p1","name":"Check","text":"Do X","weekdays":[0],"start":540}]}"#).unwrap();
+        assert_eq!(legacy.prompts[0].source_prompt, None);
+        assert_eq!(legacy.prompts[0].source_harness, None);
+
+        let sourced = Prompt {
+            id: "p2".into(),
+            name: "Daily triage".into(),
+            text: "Focus on P0s.".into(),
+            source_prompt: Some("prompts/daily-triage.md".into()),
+            source_harness: Some("acme/harness".into()),
+            weekdays: vec![0, 2, 4],
+            start: 540,
+            paused: false,
+            last: None,
+            provider: None,
+            model: None,
+        };
+        let sched = Schedule { prompts: vec![sourced], ..Default::default() };
+        let read: Schedule = serde_json::from_str(&serde_json::to_string(&sched).unwrap()).unwrap();
+        assert_eq!(read.prompts[0].source_prompt.as_deref(), Some("prompts/daily-triage.md"));
+        assert_eq!(read.prompts[0].source_harness.as_deref(), Some("acme/harness"));
+
+        let parsed = parse_resolved_prompt(
+            "prompts/daily-triage.md",
+            "---\ntype: prompt\nsummary: Daily check\nskills: [triage, analytics]\n---\n\n# Daily triage\n\nRun {{title}} on {{branch}}.",
+            "acme/harness",
+            "main",
+        );
+        assert_eq!(parsed.body, "# Daily triage\n\nRun {{title}} on {{branch}}.");
+        assert_eq!(parsed.skills, vec!["triage", "analytics"]);
+
+        assert_eq!(
+            combine_prompt(&parsed.body, &parsed.skills, "Focus on P0s.", "Daily triage", "ask-2026-11-30"),
+            "# Daily triage\n\nRun Daily triage on ask-2026-11-30.\n\nSkills to use: triage, analytics.\n\n## Additional context\n\nFocus on P0s."
+        );
+        assert_eq!(combine_prompt("Check open PRs.", &[], "", "PR check", "b1"), "Check open PRs.");
+        assert_eq!(combine_prompt("", &[], "Fallback only", "PR check", "b1"), "Fallback only");
     }
 }

@@ -1,7 +1,7 @@
 //! The Issues page, one list with the filter bar from `IssueFilterBar`
-//! (search, Assignee, Repository, Label, Board, Field and Milestone, and the
+//! (search, Assignee, Author, Repository, Label, Board, Field and Milestone, and the
 //! state), read from the pilot's issue store, which its own sync fills
-//! (`GanninGPUIPilot/Caches/StoredIssues/<org>.json`, Gannin's shape). New
+//! (`StoredIssues/<org>.json` in the org's harness `.gannin-cache/`, Gannin's shape). New
 //! Issue at the end of the filter bar opens the form (`new_issue.rs`). Not on a board
 //! is a Board filter here rather than a page of its own. Rows are a
 //! virtualised `uniform_list`, so only those on screen are built.
@@ -235,9 +235,56 @@ pub struct IssueItem {
     pub statuses: Vec<(String, i64)>,
     /// The issue history has fetched it, so `boards` is known.
     pub has_history: bool,
+    /// Its description and recent comments, lowercased, for the search:
+    /// empty until the sync or its drawer has fetched them.
+    pub text: String,
 }
 
 impl IssueItem {
+    /// An issue the store doesn't have, from a link: enough for its drawer
+    /// to show at once, which then fetches it from GitHub by `id`. `open`
+    /// unknown shows it open.
+    pub fn stub(id: &str, repo: &str, number: i64, title: &str, url: &str, open: Option<bool>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: id.into(),
+            number,
+            title: title.into(),
+            url: url.into(),
+            repo: repo.into(),
+            repo_name: repo.rsplit('/').next().unwrap_or(repo).into(),
+            author: None,
+            author_login: None,
+            assignees: Vec::new(),
+            assignee_logins: Vec::new(),
+            assignee_avatars: Vec::new(),
+            author_avatar: None,
+            labels: Vec::new(),
+            label_colors: Vec::new(),
+            status_changes: Vec::new(),
+            linked_prs: Vec::new(),
+            mentioned_prs: Vec::new(),
+            assigned_at: Vec::new(),
+            reopened_at: Vec::new(),
+            sub_issues_added_at: Vec::new(),
+            created_at: now,
+            updated_at: None,
+            closed_at: (open == Some(false)).then_some(now),
+            not_planned: false,
+            sub_issues_done: 0,
+            sub_issues: 0,
+            issue_type: None,
+            milestone: None,
+            linked: 0,
+            parent_id: None,
+            boards: Vec::new(),
+            field_choices: Vec::new(),
+            statuses: Vec::new(),
+            has_history: false,
+            text: String::new(),
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.closed_at.is_none()
     }
@@ -305,6 +352,7 @@ impl IssueItem {
             closed_at: core.closed_at,
             sub_issues_done: 0,
             sub_issues: 0,
+            text: String::new(),
         }
     }
 }
@@ -314,7 +362,12 @@ fn cache_path(org: &str) -> PathBuf {
 }
 
 pub(crate) fn load(org: &str) -> Result<Vec<IssueItem>, String> {
-    let bytes = std::fs::read(cache_path(org)).map_err(|e| e.to_string())?;
+    // Nothing synced yet (a fresh install) is an empty cache, not an error.
+    let bytes = match std::fs::read(cache_path(org)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
     let file: File = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if file.format_version != CURRENT_FORMAT {
         return Err(format!("Store format {} isn't {CURRENT_FORMAT}", file.format_version));
@@ -347,6 +400,8 @@ enum Key {
     /// Board Status, on any board the issue is on.
     Status,
     Assignee,
+    /// Who opened the issue.
+    Author,
     Repository,
     Label,
     Board,
@@ -358,6 +413,7 @@ impl Key {
         match self {
             Key::Status => "Status",
             Key::Assignee => "Assignee",
+            Key::Author => "Author",
             Key::Repository => "Repository",
             Key::Label => "Label",
             Key::Board => "Board",
@@ -411,6 +467,7 @@ impl StateFilter {
 pub struct Filters {
     search: String,
     assignees: BTreeSet<String>,
+    authors: BTreeSet<String>,
     repositories: BTreeSet<String>,
     labels: BTreeSet<String>,
     boards: BTreeSet<String>,
@@ -421,6 +478,9 @@ pub struct Filters {
     /// Menus whose picks leave issues out rather than keep them, by
     /// title ("Field" for board fields).
     excluding: BTreeSet<String>,
+    /// The window's Filter box, matched as the search is: never saved.
+    #[serde(skip)]
+    outer: String,
 }
 
 impl Filters {
@@ -429,12 +489,13 @@ impl Filters {
     }
 
     fn is_narrowed(&self) -> bool {
-        !self.search.is_empty() || Key::all().iter().any(|k| !self.values(*k).is_empty()) || !self.fields.is_empty()
+        !self.search.is_empty() || !self.outer.trim().is_empty() || Key::all().iter().any(|k| !self.values(*k).is_empty()) || !self.fields.is_empty()
     }
 
     fn values(&self, key: Key) -> &BTreeSet<String> {
         match key {
             Key::Assignee => &self.assignees,
+            Key::Author => &self.authors,
             Key::Repository => &self.repositories,
             Key::Label => &self.labels,
             Key::Board => &self.boards,
@@ -446,6 +507,7 @@ impl Filters {
     fn values_mut(&mut self, key: Key) -> &mut BTreeSet<String> {
         match key {
             Key::Assignee => &mut self.assignees,
+            Key::Author => &mut self.authors,
             Key::Repository => &mut self.repositories,
             Key::Label => &mut self.labels,
             Key::Board => &mut self.boards,
@@ -468,6 +530,7 @@ impl Filters {
                     ANYONE_ASSIGNED => !issue.assignee_logins.is_empty(),
                     login => issue.assignee_logins.iter().any(|l| l == login),
                 },
+                Key::Author => issue.author_login.as_deref() == Some(value.as_str()),
                 Key::Repository => issue.repo == *value,
                 Key::Label => issue.labels.contains(value),
                 Key::Board if value == NO_BOARD => issue.has_history && issue.boards.is_empty(),
@@ -498,10 +561,11 @@ impl Filters {
         self.matches_search(issue)
     }
 
-    /// Every word typed is in the title, the repo, `#123`, a person's login
-    /// or name, or a label (`IssueSearch`).
+    /// Every word typed, here or in the window's Filter box, is in the
+    /// title, the repo, `#123`, a person's login or name, a label, or the
+    /// description or a recent comment (`IssueSearch`, with the text).
     fn matches_search(&self, issue: &IssueItem) -> bool {
-        let words: Vec<String> = self.search.split_whitespace().map(str::to_lowercase).collect();
+        let words: Vec<String> = self.search.split_whitespace().chain(self.outer.split_whitespace()).map(str::to_lowercase).collect();
         if words.is_empty() {
             return true;
         }
@@ -514,13 +578,13 @@ impl Filters {
         fields.extend(issue.author_login.as_deref());
         fields.extend(issue.labels.iter().map(String::as_str));
         let fields: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
-        words.iter().all(|word| fields.iter().any(|f| f.contains(word.as_str())))
+        words.iter().all(|word| fields.iter().any(|f| f.contains(word.as_str())) || issue.text.contains(word.as_str()))
     }
 }
 
 impl Key {
-    fn all() -> [Key; 6] {
-        [Key::Status, Key::Assignee, Key::Repository, Key::Label, Key::Board, Key::Milestone]
+    fn all() -> [Key; 7] {
+        [Key::Status, Key::Assignee, Key::Author, Key::Repository, Key::Label, Key::Board, Key::Milestone]
     }
 }
 
@@ -763,8 +827,8 @@ pub struct OpenIssue(pub IssueItem);
 
 impl EventEmitter<OpenIssue> for IssuesPage {}
 
-/// Work on This for each of these, picked together in the table.
-pub struct WorkOnIssues(pub Vec<IssueItem>);
+/// Work on This for each of these, picked together in the table, using the chosen agent.
+pub struct WorkOnIssues(pub Vec<IssueItem>, pub crate::agent::Provider);
 
 impl EventEmitter<WorkOnIssues> for IssuesPage {}
 
@@ -777,6 +841,61 @@ impl EventEmitter<NewIssue> for IssuesPage {}
 pub struct ScheduleIssues(pub Vec<IssueItem>);
 
 impl EventEmitter<ScheduleIssues> for IssuesPage {}
+
+/// A related session's chip was clicked: switch to its tab.
+pub struct ShowSession(pub u32);
+
+impl EventEmitter<ShowSession> for IssuesPage {}
+
+/// An open session about an issue or PR (its subject), or that opened the
+/// PR, for the chip on its row. Keyed by `related_key`.
+#[derive(Clone, PartialEq)]
+pub struct Related {
+    pub session: u32,
+    /// What it's doing there: "Working on it", "Reviewing", "PR opened".
+    pub label: &'static str,
+    /// The tab's name, for the tooltip.
+    pub name: String,
+    pub running: bool,
+    /// A review session, which the PR list shows its own way.
+    pub review: bool,
+}
+
+/// "owner/repo#123": an issue's and a PR's numbers share a repo's range.
+pub fn related_key(repo: &str, number: i64) -> String {
+    format!("{repo}#{number}")
+}
+
+/// A related session's chip: its label, green while it runs; a click
+/// switches to its tab.
+pub fn related_chip<V: EventEmitter<ShowSession> + 'static>(id: String, related: &Related, theme: &Theme, cx: &mut Context<V>) -> gpui::AnyElement {
+    let session = related.session;
+    let tint = if related.running { theme.good() } else { theme.secondary };
+    let tip = format!("{} in {}{}", related.label, related.name, if related.running { "" } else { " (ended)" });
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(tint.opacity(0.5))
+        .text_xs()
+        .text_color(tint)
+        .cursor_pointer()
+        .hover(|s| s.bg(tint.opacity(0.15)))
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
+        .child(div().size(px(6.)).rounded_full().bg(tint))
+        .child(related.label)
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            cx.emit(ShowSession(session));
+        }))
+        .into_any_element()
+}
 
 pub struct IssuesPage {
     org: Option<String>,
@@ -811,6 +930,7 @@ pub struct IssuesPage {
     /// Rows picked together (checkbox, Command or Shift), by issue id, and
     /// the row a Shift-click range starts from.
     picked: Vec<String>,
+    work_menu_open: bool,
     anchor: Option<usize>,
     open_menu: Option<Menu>,
     /// The menu a click outside just closed, so the same click on its own
@@ -819,10 +939,19 @@ pub struct IssuesPage {
     /// The board field opened in the Field menu.
     expanded_field: Option<String>,
     search_focus: FocusHandle,
+    /// Open sessions by the issue they're about, from the workspace.
+    related: HashMap<String, Vec<Related>>,
     error: Option<String>,
     loading: bool,
     timings: String,
     generation: u64,
+    /// The stars' generation `rows` was built from.
+    stars_seen: u64,
+    /// Starred issues in the scope and project, as indexes into `issues`.
+    starred: HashSet<usize>,
+    /// Rows before this are the starred block (with any sub-issues opened
+    /// under them).
+    pinned_end: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -863,19 +992,42 @@ impl IssuesPage {
             resizing: None,
             selected: None,
             picked: Vec::new(),
+            work_menu_open: false,
             anchor: None,
             open_menu: None,
             closed_menu: None,
             expanded_field: None,
             search_focus,
+            related: HashMap::new(),
             error: None,
             loading: false,
             timings: String::new(),
             generation: 0,
+            stars_seen: 0,
+            starred: HashSet::new(),
+            pinned_end: 0,
             _subscriptions: subscriptions,
         };
         page.load(cx);
         page
+    }
+
+    /// The open sessions related to issues, keyed by `related_key`.
+    pub fn set_related(&mut self, related: HashMap<String, Vec<Related>>, cx: &mut Context<Self>) {
+        if self.related != related {
+            self.related = related;
+            cx.notify();
+        }
+    }
+
+    /// The window's Filter box, narrowing the list with the page's own
+    /// search.
+    pub fn set_outer(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.filters.outer != text {
+            self.filters.outer = text.to_string();
+            self.refilter();
+            cx.notify();
+        }
     }
 
     pub fn set_org(&mut self, org: Option<String>, cx: &mut Context<Self>) {
@@ -883,7 +1035,7 @@ impl IssuesPage {
             self.org = org;
             self.selected = None;
             // Another org's repos, people and boards differ.
-            self.filters = Filters::default();
+            self.filters = Filters { outer: std::mem::take(&mut self.filters.outer), ..Filters::default() };
             self.load(cx);
         }
     }
@@ -914,7 +1066,15 @@ impl IssuesPage {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    load(&org).map(|issues| (issues, started.elapsed()))
+                    let texts = crate::detail::search_texts(&org);
+                    load(&org).map(|mut issues| {
+                        for issue in &mut issues {
+                            if let Some(text) = texts.get(&issue.id) {
+                                issue.text = text.clone();
+                            }
+                        }
+                        (issues, started.elapsed())
+                    })
                 })
                 .await;
             this.update(cx, |page, cx| {
@@ -922,6 +1082,7 @@ impl IssuesPage {
                     return;
                 }
                 page.loading = false;
+                page.error = result.as_ref().err().cloned();
                 match result {
                     Ok((issues, elapsed)) => {
                         page.timings = format!("read {} issues in {} ms", thousands(issues.len()), elapsed.as_millis());
@@ -947,7 +1108,7 @@ impl IssuesPage {
                         page.rescope();
                         page.refilter();
                     }
-                    Err(error) => page.error = Some(error),
+                    Err(_) => {}
                 }
                 cx.notify();
             })
@@ -1089,17 +1250,25 @@ impl IssuesPage {
         self.issues.iter().find(|i| i.id == id).cloned()
     }
 
+    /// The synced issues that a PR closes or that mention it, from their
+    /// linked and mentioned PRs: no GitHub call.
+    pub fn about_pull(&self, repo: &str, number: i64, url: &str) -> Vec<crate::pull_page::LocalIssue> {
+        let is_it = |issue: &IssueItem, pr: &LinkedPr| {
+            pr.url.eq_ignore_ascii_case(url) || (pr.number == number && pr.repo.as_deref().unwrap_or(&issue.repo).eq_ignore_ascii_case(repo))
+        };
+        self.issues
+            .iter()
+            .filter_map(|i| {
+                let closes = i.linked_prs.iter().any(|p| is_it(i, p));
+                let mentions = i.mentioned_prs.iter().any(|p| is_it(i, p));
+                (closes || mentions).then(|| crate::pull_page::LocalIssue { id: i.id.clone(), number: i.number, title: i.title.clone(), url: i.url.clone(), repo: i.repo.clone(), open: i.is_open(), closes })
+            })
+            .collect()
+    }
+
     /// An issue by its repo and number.
     pub fn issue_by_number(&self, repo: &str, number: i64) -> Option<IssueItem> {
         self.issues.iter().find(|i| i.number == number && i.repo == repo).cloned()
-    }
-
-    /// Open issues assigned to `login`, recently updated first.
-    pub fn assigned_to(&self, login: &str) -> Vec<IssueItem> {
-        let mut assigned: Vec<IssueItem> =
-            self.issues.iter().filter(|i| i.is_open() && i.assignee_logins.iter().any(|l| l == login)).cloned().collect();
-        assigned.sort_by_key(|i| std::cmp::Reverse(i.updated_at.unwrap_or(i.created_at)));
-        assigned
     }
 
     /// Its sub-issues, open ones first, then by number.
@@ -1124,15 +1293,40 @@ impl IssuesPage {
     }
 
     fn refilter(&mut self) {
+        self.stars_seen = crate::stars::generation();
+        self.build_rows();
+        // The starred block: every row from the top until a top-level row
+        // that isn't starred.
+        let mut end = 0;
+        let mut in_block = false;
+        for (at, row) in self.rows.iter().enumerate() {
+            if row.depth == 0 {
+                in_block = self.starred.contains(&row.index);
+            }
+            if in_block {
+                end = at + 1;
+            } else if row.depth == 0 {
+                break;
+            }
+        }
+        self.pinned_end = end;
+    }
+
+    fn build_rows(&mut self) {
         let issues = self.issues.clone();
         self.pool_count = self.pool().count();
-        let mut matching: Vec<usize> =
-            (0..issues.len())
-                .filter(|&i| self.in_scope(i) && self.in_focus(&issues[i]) && self.in_state(&issues[i]) && self.filters.matches(&issues[i], None, None))
-                .collect();
+        // Starred issues stay listed whatever the filter bar says, though
+        // still within the project and the parent opened.
+        self.starred = (0..issues.len()).filter(|&i| self.in_scope(i) && self.in_focus(&issues[i]) && crate::stars::is_starred(&issues[i].id)).collect();
+        let starred = self.starred.clone();
+        let mut matching: Vec<usize> = (0..issues.len())
+            .filter(|&i| {
+                starred.contains(&i) || (self.in_scope(i) && self.in_focus(&issues[i]) && self.in_state(&issues[i]) && self.filters.matches(&issues[i], None, None))
+            })
+            .collect();
         self.match_count = matching.len();
         let sort = self.sort.clone();
-        let order = |a: &usize, b: &usize| compare(&issues[*a], &issues[*b], &sort);
+        let order = |a: &usize, b: &usize| starred.contains(b).cmp(&starred.contains(a)).then_with(|| compare(&issues[*a], &issues[*b], &sort));
 
         // Narrowed, every match is its own row, so none hides under a
         // collapsed parent; each says where it belongs instead. One opened
@@ -1143,7 +1337,12 @@ impl IssuesPage {
             let mut rows = Vec::new();
             for index in matching {
                 let children: Vec<usize> = {
-                    let mut c: Vec<usize> = issues.iter().enumerate().filter(|(_, i)| i.parent_id.as_deref() == Some(issues[index].id.as_str())).map(|(i, _)| i).collect();
+                    let mut c: Vec<usize> = issues
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, issue)| !starred.contains(i) && issue.parent_id.as_deref() == Some(issues[index].id.as_str()))
+                        .map(|(i, _)| i)
+                        .collect();
                     c.sort_by(order);
                     c
                 };
@@ -1161,14 +1360,14 @@ impl IssuesPage {
         let listed: std::collections::HashSet<usize> = matching.iter().copied().collect();
         let listed_children = |index: usize| -> Vec<usize> {
             let mut children: Vec<usize> =
-                self.children.get(&issues[index].id).map(|c| c.iter().copied().filter(|c| listed.contains(c)).collect()).unwrap_or_default();
+                self.children.get(&issues[index].id).map(|c| c.iter().copied().filter(|c| listed.contains(c) && !starred.contains(c)).collect()).unwrap_or_default();
             children.sort_by(order);
             children
         };
         let mut roots: Vec<usize> = matching
             .iter()
             .copied()
-            .filter(|&i| issues[i].parent_id.as_ref().and_then(|p| self.by_id.get(p)).is_none_or(|p| !listed.contains(p)))
+            .filter(|&i| starred.contains(&i) || issues[i].parent_id.as_ref().and_then(|p| self.by_id.get(p)).is_none_or(|p| !listed.contains(p)))
             .collect();
         roots.sort_by(order);
         let mut rows = Vec::new();
@@ -1274,6 +1473,7 @@ impl IssuesPage {
         self.issues
             .iter()
             .find_map(|i| i.assignee_logins.iter().position(|l| l == login).map(|p| i.assignees[p].clone()))
+            .or_else(|| self.issues.iter().find(|i| i.author_login.as_deref() == Some(login)).and_then(|i| i.author.clone()))
             .unwrap_or_else(|| login.to_string())
     }
 
@@ -1281,7 +1481,7 @@ impl IssuesPage {
         match (key, value) {
             (Key::Assignee, UNASSIGNED) => "Unassigned".into(),
             (Key::Assignee, ANYONE_ASSIGNED) => "Anyone assigned".into(),
-            (Key::Assignee, login) => self.person_name(login),
+            (Key::Assignee, login) | (Key::Author, login) => self.person_name(login),
             (Key::Repository, repo) => repo.rsplit('/').next().unwrap_or(repo).to_string(),
             (Key::Board, NO_BOARD) => "Not on a board".into(),
             (Key::Status, NO_STATUS) => "No status".into(),
@@ -1301,6 +1501,7 @@ impl IssuesPage {
                     v.push(if issue.assignee_logins.is_empty() { UNASSIGNED } else { ANYONE_ASSIGNED }.to_string());
                     v
                 }
+                Key::Author => issue.author_login.iter().cloned().collect(),
                 Key::Repository => vec![issue.repo.clone()],
                 Key::Label => issue.labels.clone(),
                 Key::Board => {
@@ -1349,7 +1550,7 @@ impl IssuesPage {
         rest.sort_by(|a, b| {
             let by_order = |c: &Choice| board_order.get(c.value.as_str()).copied().unwrap_or(i64::MAX);
             let by_count = match key {
-                Key::Assignee => b.count.cmp(&a.count),
+                Key::Assignee | Key::Author => b.count.cmp(&a.count),
                 Key::Status => by_order(a).cmp(&by_order(b)),
                 _ => std::cmp::Ordering::Equal,
             };
@@ -1706,7 +1907,7 @@ impl IssuesPage {
             .child(
                 div().flex_1().min_w_0().truncate().map(|d| {
                     if text.is_empty() {
-                        d.text_color(theme.tertiary).child(if focused { "|".to_string() } else { "Title, number, person or label".to_string() })
+                        d.text_color(theme.tertiary).child(if focused { "|".to_string() } else { "Title, number, person, label or text".to_string() })
                     } else {
                         d.child(if focused { format!("{text}|") } else { text.clone() })
                     }
@@ -1749,6 +1950,7 @@ impl IssuesPage {
                 d.child(self.menu_button(Menu::Key(Key::Status), theme, cx))
             })
             .child(self.menu_button(Menu::Key(Key::Assignee), theme, cx))
+            .child(self.menu_button(Menu::Key(Key::Author), theme, cx))
             .child(self.menu_button(Menu::Key(Key::Repository), theme, cx))
             .child(self.menu_button(Menu::Key(Key::Label), theme, cx))
             .when(has_boards, |d| d.child(self.menu_button(Menu::Key(Key::Board), theme, cx)))
@@ -1817,8 +2019,14 @@ impl IssuesPage {
         let picked = self.picked.contains(&issue.id);
         let opened = issue.clone();
         let id = issue.id.clone();
+        let star_id = issue.id.clone();
+        let starred = self.starred.contains(&row.index);
+        let pinned = index < self.pinned_end;
+        let block_end = pinned && index + 1 == self.pinned_end && self.rows.len() > self.pinned_end;
         div()
             .id(("issue", index))
+            .group("row")
+            .when(pinned, |d| d.bg(crate::stars::pinned_tint(theme)))
             .when(picked, |d| d.bg(theme.selected.opacity(0.16)))
             // Each row is laid out on its own and would otherwise shrink to
             // its content, pushing the columns out of line with the header.
@@ -1830,7 +2038,7 @@ impl IssuesPage {
             .items_center()
             .gap_3()
             .border_b_1()
-            .border_color(theme.grid)
+            .border_color(if block_end { crate::stars::pinned_edge(theme) } else { theme.grid })
             .cursor_pointer()
             .when(selected, |d| d.bg(theme.row_selected))
             .when(!selected, |d| d.hover(|s| s.bg(theme.tile)))
@@ -1871,6 +2079,12 @@ impl IssuesPage {
                     }))
                     .child(crate::prs::PrsPage::checkbox(Some(picked), theme)),
             )
+            .child(crate::stars::star_button(("star-issue", index).into(), starred, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                crate::stars::toggle(&star_id);
+                page.refilter();
+                cx.notify();
+            })))
             .children(self.columns.iter().map(|column| self.cell(column, index, theme, cx)))
     }
 
@@ -1910,7 +2124,7 @@ impl IssuesPage {
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
-            .child(div().flex_1().text_sm().child(format!("{} selected", picked.len())).when(open.len() < picked.len(), |d| {
+            .child(div().flex_1().min_w_0().text_sm().child(format!("{} selected", picked.len())).when(open.len() < picked.len(), |d| {
                 d.child(div().text_xs().text_color(theme.secondary).child("Only open issues can be worked on."))
             }))
             .child(button("picked-clear", "Clear".into(), false).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
@@ -1927,12 +2141,99 @@ impl IssuesPage {
             })
             .when(!open.is_empty(), |d| {
                 let count = open.len();
+                let default = crate::agent::default_provider();
+                let other = default.other();
+                let menu_open = self.work_menu_open;
+                let primary_label = if count == 1 { "Work on This".into() } else { format!("Work on {count}") };
+                let other_label = if count == 1 {
+                    format!("Work with {}", other.label())
+                } else {
+                    format!("Work on {count} with {}", other.label())
+                };
+                let open_other = open.clone();
                 d.child(
-                    button("picked-work", if count == 1 { "Work on This".into() } else { format!("Work on {count} with Claude") }, true).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
-                        cx.emit(WorkOnIssues(open.clone()));
-                        page.picked.clear();
-                        cx.notify();
-                    })),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme.selected)
+                        .text_color(theme.on_selected)
+                        .child(
+                            div()
+                                .id("picked-work")
+                                .px_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                    page.work_menu_open = false;
+                                    cx.emit(WorkOnIssues(open.clone(), default));
+                                    page.picked.clear();
+                                    cx.notify();
+                                }))
+                                .child(primary_label),
+                        )
+                        .child(
+                            div()
+                                .id("picked-work-more")
+                                .px_1p5()
+                                .py_0p5()
+                                .border_l_1()
+                                .border_color(theme.on_selected.opacity(0.25))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    page.work_menu_open = !page.work_menu_open;
+                                    cx.notify();
+                                }))
+                                .child("▾"),
+                        )
+                        .when(menu_open, |d| {
+                            d.child(
+                                deferred(
+                                    anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(px(8.)).child(
+                                        div()
+                                            .id("picked-work-menu")
+                                            .occlude()
+                                            .on_mouse_down_out(cx.listener(|page, _: &MouseDownEvent, _, cx| {
+                                                page.work_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .mb(px(30.))
+                                            .py_1()
+                                            .min_w(px(190.))
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .rounded_lg()
+                                            .shadow_lg()
+                                            .text_sm()
+                                            .text_color(theme.fg)
+                                            .child(
+                                                div()
+                                                    .id("picked-work-other")
+                                                    .mx_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.row_selected))
+                                                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                        page.work_menu_open = false;
+                                                        cx.emit(WorkOnIssues(open_other.clone(), other));
+                                                        page.picked.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(other_label),
+                                            ),
+                                    ),
+                                )
+                                .with_priority(2),
+                            )
+                        }),
                 )
             })
     }
@@ -1947,7 +2248,7 @@ impl IssuesPage {
         let quiet = |value: String| text(value).text_color(theme.secondary);
         let when = |date: Option<DateTime<Utc>>| quiet(date.map(crate::format::table_date).unwrap_or_default());
         match column {
-            Column::Title => self.title_cell(index, theme).into_any_element(),
+            Column::Title => self.title_cell(index, theme, cx).into_any_element(),
             Column::State => div().w(px(width)).flex_none().flex().overflow_hidden().child(state_pill(issue, theme)).into_any_element(),
             Column::Status => div()
                 .w(px(width))
@@ -2047,9 +2348,17 @@ impl IssuesPage {
 
     /// The title, with the tree's indent and triangle, the sub-issue chip
     /// and where it belongs.
-    fn title_cell(&self, index: usize, theme: &Theme) -> impl IntoElement {
+    fn title_cell(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let row = &self.rows[index];
         let issue = &self.issues[row.index];
+        let chips: Vec<gpui::AnyElement> = self
+            .related
+            .get(&related_key(&issue.repo, issue.number))
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, r)| related_chip(format!("related-{}-{i}", issue.id), r, theme, cx))
+            .collect();
         div()
             .flex_1()
             .min_w(px(220.))
@@ -2060,6 +2369,7 @@ impl IssuesPage {
             .gap_1p5()
             .pl(px(row.depth as f32 * 18.))
             .child(div().flex_shrink(1.).min_w(px(60.)).truncate().child(issue.title.clone()))
+            .children(chips)
             .when_some(row.context.clone(), |d, context| {
                 d.child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.tertiary).child(context))
             })
@@ -2312,6 +2622,10 @@ pub fn pill(label: &'static str, color: gpui::Hsla) -> impl IntoElement {
 
 impl Render for IssuesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Starred in another tab or window since the rows were built.
+        if self.stars_seen != crate::stars::generation() && !self.loading {
+            self.refilter();
+        }
         let theme = Theme::for_window(window);
         let (sort, descending) = self.sort.clone();
         let count = self.rows.len();
@@ -2363,6 +2677,7 @@ impl Render for IssuesPage {
                     }))
                     .child(crate::prs::PrsPage::checkbox(state, &theme))
             })
+            .child(div().flex_none().w(px(18.)))
             .children(self.columns.clone().into_iter().map(|column| {
                 let marker = if column == sort { if descending { " ↓" } else { " ↑" } } else { "" };
                 let (sorted, onto, title) = (column.clone(), column.clone(), column.title());
@@ -2419,7 +2734,14 @@ impl Render for IssuesPage {
         } else if self.loading {
             div().p_4().text_color(theme.secondary).child("Loading").into_any_element()
         } else if matched == 0 {
-            let text = if self.pool_count == 0 { format!("No {noun}") } else { format!("No {noun} match") };
+            let never_synced = self.org.as_deref().is_some_and(|org| crate::sync::last_synced(org).is_none());
+            let text = if self.pool_count == 0 && never_synced {
+                "Not synced yet. Sync this org to see its work here.".to_string()
+            } else if self.pool_count == 0 {
+                format!("No {noun}")
+            } else {
+                format!("No {noun} match")
+            };
             div().p_4().text_color(theme.secondary).child(text).into_any_element()
         } else {
             uniform_list(

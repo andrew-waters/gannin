@@ -122,7 +122,7 @@ fn read_skill(root: &Path, relative: &str, folder_name: Option<&str>) -> Option<
 /// The harness's skills, by name. Blocking (reads files).
 pub fn skills(harness: &Path) -> Vec<Skill> {
     let mut found = Vec::new();
-    for base in ["skills", ".claude/skills"] {
+    for base in ["skills", ".claude/skills", ".agents/skills", ".agent/skills"] {
         let Ok(entries) = std::fs::read_dir(harness.join(base)) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();

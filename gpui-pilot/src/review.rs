@@ -47,8 +47,6 @@ pub struct ReviewResult {
     pub summary: String,
     pub verdict: Option<String>,
     pub effort: Option<i64>,
-    /// low, medium or high: what the change could break if it's wrong.
-    pub risk: Option<String>,
     pub findings: Vec<Finding>,
     /// The change in areas, in the order to read them.
     pub walkthrough: Vec<Area>,
@@ -62,6 +60,37 @@ pub struct ReviewResult {
     pub learnings: Vec<Suggested>,
     /// When claude gave it, from the transcript.
     pub at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The merge risk claude graded, and the acceptance criteria it checked.
+    pub risk: Option<crate::risk::Risk>,
+}
+
+impl ReviewResult {
+    /// Whether posting `other` would say what posting this one did: the same
+    /// summary and verdict, and the same findings in any order, each equal in
+    /// every field (severity and suggestion are posted too). The walkthrough,
+    /// flow, resolved threads, learnings and the rest are only shown in
+    /// Gannin, so a re-run that differs only there isn't news to the PR's
+    /// author.
+    pub fn posts_same(&self, other: &Self) -> bool {
+        self.summary == other.summary
+            && self.verdict == other.verdict
+            && self.findings.len() == other.findings.len()
+            && self.findings.iter().all(|f| other.findings.contains(f))
+            && other.findings.iter().all(|f| self.findings.contains(f))
+    }
+}
+
+/// When the review's posted content was last new: `since` carried over to a
+/// `new` result that posts what `previous` did (`previous`'s own time when
+/// there's no `since`, as for a panel opened with a result already read),
+/// else the new result's own time. A post counts as of the latest result when
+/// it's at or after this, so a re-run that says the same doesn't turn a posted
+/// review back into one not posted.
+pub fn content_since(previous: Option<&ReviewResult>, since: Option<chrono::DateTime<chrono::Utc>>, new: &ReviewResult) -> Option<chrono::DateTime<chrono::Utc>> {
+    match previous {
+        Some(previous) if previous.posts_same(new) => since.or(previous.at),
+        _ => new.at,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,56 +127,69 @@ impl ReviewResult {
     }
 }
 
-/// Claude's transcript for a session, wherever its project folder is.
+/// The agent's transcript for a session, across Claude Code and `agy`.
 pub(crate) fn transcript_path(claude_id: &str) -> Option<PathBuf> {
-    transcript(claude_id)
+    crate::agent::transcript_path(claude_id)
 }
 
-fn transcript(claude_id: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let projects = home.join(".claude/projects");
-    std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(format!("{claude_id}.jsonl"))).find(|p| p.exists())
-}
-
-/// The review in claude's last reply: its last ```json block, read
+/// The review in the agent's last reply: its last ```json block, read
 /// leniently so one bad finding never loses the rest.
 pub fn read_result(claude_id: &str) -> Option<ReviewResult> {
-    let text = std::fs::read_to_string(transcript(claude_id)?).ok()?;
-    let (last_reply, at) = text.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|entry| {
-        if entry["type"] != "assistant" || entry["isSidechain"] == true {
+    let path = transcript_path(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
+    // The newest reply with a review in it, not just the last reply: told
+    // something after the review ("post the review"), the agent answers
+    // without the block, and the review must still show.
+    entries.into_iter().rev().find_map(|entry| {
+        if entry.role != crate::agent::Role::Assistant {
             return None;
         }
-        let blocks = entry["message"]["content"].as_array()?;
-        let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-        let text = text.join("\n");
-        (!text.trim().is_empty()).then(|| (text, entry["timestamp"].as_str().and_then(|t| t.parse().ok())))
-    })?;
-    parse(&last_reply).map(|r| ReviewResult { at, ..r })
+        let text: Vec<&str> = entry
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                crate::agent::Block::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        if text.is_empty() {
+            return None;
+        }
+        parse(&text.join("\n")).map(|r| ReviewResult { at: entry.timestamp, ..r })
+    })
 }
 
-/// What claude is doing, from the end of its transcript: the tool it last
+/// What the agent is doing, from the end of its transcript: the tool it last
 /// used and on what, or "Writing the review" once it's replying.
 pub fn activity(claude_id: &str) -> Option<String> {
-    let text = std::fs::read_to_string(transcript(claude_id)?).ok()?;
-    let entry = text.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|e| e["type"] == "assistant" && e["isSidechain"] != true)?;
-    let block = entry["message"]["content"].as_array()?.last()?.clone();
-    if block["type"] == "text" {
-        return Some("Writing the review".into());
+    let path = transcript_path(claude_id)?;
+    let entries = crate::agent::read_transcript_entries(&path)?;
+    let entry = entries
+        .into_iter()
+        .rev()
+        .find(|e| e.role == crate::agent::Role::Assistant || (e.role == crate::agent::Role::User && e.is_plain_prompt))?;
+    if entry.role == crate::agent::Role::User {
+        return Some("Reading your message".into());
     }
-    if block["type"] != "tool_use" {
-        return None;
+    match entry.blocks.last()? {
+        crate::agent::Block::Text(_) => Some("Writing the review".into()),
+        crate::agent::Block::ToolUse { name, input, .. } => {
+            let what = crate::agent::tool_detail(name, input)
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(90)
+                .collect::<String>();
+            Some(if what.is_empty() { name.clone() } else { format!("{name}: {what}") })
+        }
+        crate::agent::Block::ToolResult { .. } => None,
     }
-    let input = &block["input"];
-    let what = ["description", "file_path", "pattern", "path", "command", "url", "query"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
-    let what: String = what.lines().next().unwrap_or("").chars().take(90).collect();
-    let name = block["name"].as_str().unwrap_or("Working");
-    Some(if what.is_empty() { name.to_string() } else { format!("{name}: {what}") })
 }
 
 pub fn parse(reply: &str) -> Option<ReviewResult> {
-    let start = reply.rfind("```json")? + "```json".len();
-    let end = start + reply[start..].find("```")?;
-    let value: Value = serde_json::from_str(reply[start..end].trim()).ok()?;
+    let value = crate::agent::extract_json_value(reply, |v| v.is_object() && v["summary"].is_string() && v["findings"].is_array())?;
     let summary = value["summary"].as_str()?.to_string();
     let text = |v: &Value| v.as_str().map(str::to_string).filter(|s| !s.is_empty());
     let findings = value["findings"]
@@ -184,7 +226,6 @@ pub fn parse(reply: &str) -> Option<ReviewResult> {
         summary,
         verdict: text(&value["verdict"]),
         effort: value["effort"].as_i64().map(|e| e.clamp(1, 5)),
-        risk: value["risk"].as_str().map(str::to_lowercase).filter(|r| matches!(r.as_str(), "low" | "medium" | "high")),
         findings,
         walkthrough,
         flow: value["flow"].as_array().map(|a| a.iter().filter_map(text).collect()).unwrap_or_default(),
@@ -206,6 +247,7 @@ pub fn parse(reply: &str) -> Option<ReviewResult> {
             })
             .unwrap_or_default(),
         at: None,
+        risk: crate::risk::parse(&value),
         learnings: value["learnings"]
             .as_array()
             .map(|a| {
@@ -237,7 +279,7 @@ fn rest(token: &str, method: &str, path: &str, body: Option<&Value>) -> Result<V
         config.push_str("header = \"Content-Type: application/json\"\n");
         config.push_str(&format!("data = \"{}\"\n", body.to_string().replace('\\', "\\\\").replace('"', "\\\"")));
     }
-    let mut child = Command::new("/usr/bin/curl")
+    let mut child = Command::new(crate::paths::curl())
         .args(["-sS", "--max-time", "60", "-X", method, "-w", "\n%{http_code}", "-K", "-"])
         .arg(format!("https://api.github.com/{path}"))
         .stdin(Stdio::piped())
@@ -291,6 +333,8 @@ struct Existing {
 /// lines each file's diff shows, and what's already been said.
 pub struct Snapshot {
     pub head_sha: String,
+    /// The PR's GraphQL node ID, which a thread's PR is checked against.
+    pub node_id: String,
     pub author: String,
     pub author_is_bot: bool,
     pub viewer: String,
@@ -300,6 +344,8 @@ pub struct Snapshot {
     pub changed_files: Option<i64>,
     /// path -> new-side line numbers the diff shows.
     lines: std::collections::HashMap<String, HashSet<i64>>,
+    /// path -> its unified diff, for the lines around a comment.
+    patches: std::collections::HashMap<String, String>,
     comments: Vec<Existing>,
     /// Earlier reviews' bodies.
     reviews: Vec<(String, String, String, String)>,
@@ -311,6 +357,7 @@ impl Snapshot {
     pub fn sample(own: bool, lines: &[(&str, std::ops::RangeInclusive<i64>)]) -> Self {
         Self {
             head_sha: "0000000".into(),
+            node_id: String::new(),
             author: if own { "you".into() } else { "someone".into() },
             author_is_bot: false,
             viewer: "you".into(),
@@ -318,6 +365,7 @@ impl Snapshot {
             deletions: Some(12),
             changed_files: Some(lines.len() as i64),
             lines: lines.iter().map(|(path, range)| (path.to_string(), range.clone().collect())).collect(),
+            patches: Default::default(),
             comments: Vec::new(),
             reviews: Vec::new(),
         }
@@ -325,6 +373,40 @@ impl Snapshot {
 
     pub fn is_own(&self) -> bool {
         self.author.eq_ignore_ascii_case(&self.viewer)
+    }
+
+    /// The diff's lines ending at new-side `line` of `path`, up to `before`
+    /// more above it within its hunk, as GitHub shows above a review
+    /// comment: each line's mark (' ', '+' or '-'), its new-side number
+    /// (none for a removed line) and its text. Empty when the diff doesn't
+    /// show the line.
+    pub fn context(&self, path: &str, line: i64, before: usize) -> Vec<(char, Option<i64>, String)> {
+        let Some(patch) = self.patches.get(path) else { return Vec::new() };
+        let mut hunk: Vec<(char, Option<i64>, String)> = Vec::new();
+        let mut new = 0i64;
+        for raw in patch.lines() {
+            if let Some(header) = raw.strip_prefix("@@") {
+                // "@@ -12,7 +12,9 @@": the new side starts at 12.
+                new = header.split_whitespace().find_map(|part| part.strip_prefix('+')).and_then(|n| n.split(',').next()?.parse().ok()).unwrap_or(1);
+                hunk.clear();
+                continue;
+            }
+            let mark = raw.chars().next().unwrap_or(' ');
+            let text = raw.get(1..).unwrap_or("").to_string();
+            match mark {
+                '-' => hunk.push(('-', None, text)),
+                '\\' => {}
+                _ => {
+                    hunk.push((if mark == '+' { '+' } else { ' ' }, Some(new), text));
+                    if new == line {
+                        let from = hunk.len().saturating_sub(before + 1);
+                        return hunk[from..].to_vec();
+                    }
+                    new += 1;
+                }
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -357,6 +439,7 @@ pub fn snapshot(token: &str, repo: &str, number: i64) -> Result<Snapshot, String
         .iter()
         .filter_map(|f| Some((f["filename"].as_str()?.to_string(), shown_lines(f["patch"].as_str().unwrap_or("")))))
         .collect();
+    let patches = files.iter().filter_map(|f| Some((f["filename"].as_str()?.to_string(), f["patch"].as_str()?.to_string()))).collect();
     let comments = rest_pages(token, &format!("repos/{repo}/pulls/{number}/comments"))?
         .iter()
         .filter_map(|c| {
@@ -384,6 +467,7 @@ pub fn snapshot(token: &str, repo: &str, number: i64) -> Result<Snapshot, String
         .collect();
     Ok(Snapshot {
         head_sha: pr["head"]["sha"].as_str().unwrap_or_default().to_string(),
+        node_id: pr["node_id"].as_str().unwrap_or_default().to_string(),
         author: pr["user"]["login"].as_str().unwrap_or_default().to_string(),
         author_is_bot: pr["user"]["type"] == "Bot",
         viewer,
@@ -391,6 +475,7 @@ pub fn snapshot(token: &str, repo: &str, number: i64) -> Result<Snapshot, String
         deletions: pr["deletions"].as_i64(),
         changed_files: pr["changed_files"].as_i64(),
         lines,
+        patches,
         comments,
         reviews,
     })
@@ -434,6 +519,15 @@ fn similar(finding: &str, comment: &str) -> bool {
     all > 0.0 && shared / all >= 0.8
 }
 
+/// Whether a posted body is this review's own: it holds its summary,
+/// after the merge risk (or first, as reviews were posted before the risk
+/// led). Never count it as an earlier review: its body findings would be
+/// left out of the post as already said.
+fn ours(body: &str, summary: &str) -> bool {
+    let summary = summary.trim();
+    !summary.is_empty() && body.contains(summary)
+}
+
 impl Snapshot {
     /// Whether a comment near the line, or an earlier review's body, already
     /// says it.
@@ -445,7 +539,7 @@ impl Snapshot {
                 && finding.line.is_none_or(|l| c.line.is_some_and(|cl| (cl - l).abs() <= 3))
                 && similar(&finding.comment, &c.body)
         });
-        let in_body = self.reviews.iter().filter(|(_, _, _, body)| !body.starts_with(summary.trim())).any(|(_, _, _, body)| {
+        let in_body = self.reviews.iter().filter(|(_, _, _, body)| !ours(body, summary)).any(|(_, _, _, body)| {
             body.lines().any(|line| {
                 let Some(rest) = line.strip_prefix("- `") else { return false };
                 let Some((location, text)) = rest.split_once("`: ") else { return false };
@@ -464,7 +558,9 @@ pub struct Draft {
     pub left_out: Vec<Finding>,
 }
 
-pub fn draft(result: &ReviewResult, dismissed: &HashSet<String>, snapshot: &Snapshot) -> Draft {
+/// `risk` is the merge risk as the review panel assessed it (with the
+/// team's sensitive paths and the criteria floors), put after the summary.
+pub fn draft(result: &ReviewResult, dismissed: &HashSet<String>, snapshot: &Snapshot, risk: Option<&crate::risk::Risk>) -> Draft {
     let mut general = Vec::new();
     let mut comments = Vec::new();
     let mut left_out = Vec::new();
@@ -488,7 +584,21 @@ pub fn draft(result: &ReviewResult, dismissed: &HashSet<String>, snapshot: &Snap
             }),
         }
     }
-    let mut body = result.summary.trim().to_string();
+    // The merge risk first, then the summary: an earlier review of ours is
+    // known by its body holding the summary (`ours`). Findings in the body
+    // are read back line by line ("- `path:line`: ..."), so the risk's lines
+    // never start that way.
+    let mut body = String::new();
+    // After an earlier review posted a merge risk, only what's changed.
+    let previous = snapshot.reviews.iter().rev().map(|r| r.3.as_str()).find(|body| body.contains("**Merge risk"));
+    if let Some(risk) = risk.and_then(|r| match previous {
+        Some(previous) => r.markdown_since(previous),
+        None => r.markdown(),
+    }) {
+        body.push_str(&risk);
+        body.push_str("\n\n---\n\n");
+    }
+    body.push_str(result.summary.trim());
     if !general.is_empty() {
         body.push_str("\n\n");
         body.push_str(&general.join("\n"));
@@ -530,6 +640,68 @@ pub fn post(token: &str, repo: &str, number: i64, event: &str, draft: &Draft, sn
     Ok(posted["html_url"].as_str().unwrap_or_default().to_string())
 }
 
+/// Resolves the threads the review says are dealt with, once it's posted,
+/// as Gannin's `resolvableThreads`: only unresolved review threads on this
+/// PR that the viewer started, whatever IDs claude gave. A write: each is
+/// tried once. The note to show, if any.
+pub fn resolve_threads(token: &str, snapshot: &Snapshot, ids: &[String]) -> Option<String> {
+    if ids.is_empty() || snapshot.node_id.is_empty() {
+        return None;
+    }
+    let ids: Vec<&String> = ids.iter().collect::<HashSet<_>>().into_iter().collect();
+    let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReviewThread { id isResolved pullRequest { id } comments(first: 1) { nodes { author { login } } } } } }";
+    let data = match crate::github::graphql(token, query, json!({ "ids": ids })) {
+        Ok(data) => data,
+        Err(error) => return Some(format!("Couldn't look up the threads to resolve: {error}")),
+    };
+    let threads: Vec<String> = data["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| n["isResolved"] == false && n["pullRequest"]["id"].as_str() == Some(snapshot.node_id.as_str()))
+                .filter(|n| n["comments"]["nodes"][0]["author"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(&snapshot.viewer)))
+                .filter_map(|n| n["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mutation = "mutation($thread: ID!) { resolveReviewThread(input: { threadId: $thread }) { thread { id } } }";
+    let resolved = threads.iter().filter(|id| crate::github::mutate(token, mutation, json!({ "thread": id }), "resolveReviewThread").is_ok()).count();
+    let failed = threads.len() - resolved;
+    let mut notes = Vec::new();
+    if resolved > 0 {
+        notes.push(format!("Resolved {resolved} thread{} now dealt with", if resolved == 1 { "" } else { "s" }));
+    }
+    if failed > 0 {
+        notes.push(format!("GitHub didn't resolve {failed} thread{} claude says {} dealt with; resolve {} on GitHub", if failed == 1 { "" } else { "s" }, if failed == 1 { "is" } else { "are" }, if failed == 1 { "it" } else { "them" }));
+    }
+    (!notes.is_empty()).then(|| notes.join(". "))
+}
+
+/// Who opened a PR: login, name (when they've given one) and avatar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Author {
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar: Option<String>,
+}
+
+/// What the review panel reads about its PR once: who opened it, and the
+/// issues it closes as `(repo, number)`, for the plans linked to it.
+pub fn pr_facts(token: &str, repo: &str, number: i64) -> Result<(Option<Author>, Vec<(String, i64)>), String> {
+    let (owner, name) = repo.split_once('/').ok_or("Not a repository")?;
+    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { author { login avatarUrl ... on User { name } } closingIssuesReferences(first: 20) { nodes { number repository { nameWithOwner } } } } } }";
+    let data = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })).map_err(|e| e.to_string())?;
+    let pr = &data["repository"]["pullRequest"];
+    let text = |v: &Value| v.as_str().map(str::to_string).filter(|s| !s.is_empty());
+    let author = text(&pr["author"]["login"]).map(|login| Author { login, name: text(&pr["author"]["name"]), avatar: text(&pr["author"]["avatarUrl"]) });
+    let closing = pr["closingIssuesReferences"]["nodes"]
+        .as_array()
+        .map(|nodes| nodes.iter().filter_map(|n| Some((n["repository"]["nameWithOwner"].as_str()?.to_string(), n["number"].as_i64()?))).collect())
+        .unwrap_or_default();
+    Ok((author, closing))
+}
+
 // MARK: - Changes since the review
 
 /// What's happened on the PR since the review, as Check for Changes finds.
@@ -538,6 +710,8 @@ pub struct Changes {
     /// OPEN, MERGED or CLOSED.
     pub state: String,
     pub new_commits: usize,
+    /// The PR's head commit now.
+    pub head: String,
     /// Comments and reviews by others since the review.
     pub new_comments: usize,
     /// The viewer's own latest review since the review: its state, when and where.
@@ -564,15 +738,21 @@ impl Changes {
 
 /// Reads the PR's state, commits, comments and reviews, and counts what's
 /// newer than `since` (the review). Read only.
-pub fn check(token: &str, repo: &str, number: i64, since: Option<chrono::DateTime<chrono::Utc>>) -> Result<Changes, String> {
+/// `reviewed` is the head commit the review read, when known: commits are
+/// counted after it, which holds when a push carries older commits (their
+/// dates are when they were made). A head no longer in the list (a
+/// force-push) counts as at least one new commit.
+pub fn check(token: &str, repo: &str, number: i64, since: Option<chrono::DateTime<chrono::Utc>>, reviewed: Option<&str>) -> Result<Changes, String> {
     let (owner, name) = repo.split_once('/').ok_or("Not a repository")?;
-    let query = "query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { state commits(last: 100) { nodes { commit { committedDate } } } comments(last: 100) { nodes { createdAt author { login } } } reviews(last: 50) { nodes { state submittedAt url author { login } } } } } }";
+    let query = "query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid commits(last: 100) { nodes { commit { oid committedDate } } } comments(last: 100) { nodes { createdAt author { login } } } reviews(last: 50) { nodes { state submittedAt url author { login } } } } } }";
     let data = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })).map_err(|e| e.to_string())?;
     let viewer = data["viewer"]["login"].as_str().unwrap_or("");
     let pr = &data["repository"]["pullRequest"];
     let after = |v: &Value| v.as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).is_some_and(|t| since.is_none_or(|s| t > s));
     let nodes = |v: &Value| v["nodes"].as_array().cloned().unwrap_or_default();
-    let new_commits = nodes(&pr["commits"]).iter().filter(|c| after(&c["commit"]["committedDate"])).count();
+    let commits = nodes(&pr["commits"]);
+    let head = pr["headRefOid"].as_str().unwrap_or_default().to_string();
+    let new_commits = commits_after(&commits, &head, reviewed, &after);
     let others = |n: &Value| n["author"]["login"].as_str().is_some_and(|l| l != viewer);
     let reviews = nodes(&pr["reviews"]);
     let new_comments = nodes(&pr["comments"]).iter().filter(|c| others(c) && after(&c["createdAt"])).count()
@@ -582,5 +762,154 @@ pub fn check(token: &str, repo: &str, number: i64, since: Option<chrono::DateTim
         .filter(|r| r["author"]["login"].as_str() == Some(viewer) && after(&r["submittedAt"]))
         .filter_map(|r| Some((r["state"].as_str()?.to_string(), r["submittedAt"].as_str()?.parse().ok()?, r["url"].as_str().unwrap_or_default().to_string())))
         .max_by_key(|r| r.1);
-    Ok(Changes { state: pr["state"].as_str().unwrap_or("OPEN").to_string(), new_commits, new_comments, mine })
+    Ok(Changes { state: pr["state"].as_str().unwrap_or("OPEN").to_string(), new_commits, head, new_comments, mine })
+}
+
+/// The review panel's once-a-minute watch: like `check`, but only the PR's
+/// state, its commits and the viewer's own reviews, so it's one small
+/// query and leaves comments to Check for Changes. `new_comments` is
+/// always 0. Read only.
+pub fn check_commits(token: &str, repo: &str, number: i64, since: Option<chrono::DateTime<chrono::Utc>>, reviewed: Option<&str>) -> Result<Changes, String> {
+    let (owner, name) = repo.split_once('/').ok_or("Not a repository")?;
+    let query = "query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid commits(last: 100) { nodes { commit { oid committedDate } } } reviews(last: 50) { nodes { state submittedAt url author { login } } } } } }";
+    let data = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })).map_err(|e| e.to_string())?;
+    let viewer = data["viewer"]["login"].as_str().unwrap_or("");
+    let pr = &data["repository"]["pullRequest"];
+    let after = |v: &Value| v.as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).is_some_and(|t| since.is_none_or(|s| t > s));
+    let nodes = |v: &Value| v["nodes"].as_array().cloned().unwrap_or_default();
+    let commits = nodes(&pr["commits"]);
+    let head = pr["headRefOid"].as_str().unwrap_or_default().to_string();
+    let new_commits = commits_after(&commits, &head, reviewed, &after);
+    let mine = nodes(&pr["reviews"])
+        .iter()
+        .filter(|r| r["author"]["login"].as_str() == Some(viewer) && after(&r["submittedAt"]))
+        .filter_map(|r| Some((r["state"].as_str()?.to_string(), r["submittedAt"].as_str()?.parse().ok()?, r["url"].as_str().unwrap_or_default().to_string())))
+        .max_by_key(|r| r.1);
+    Ok(Changes { state: pr["state"].as_str().unwrap_or("OPEN").to_string(), new_commits, head, new_comments: 0, mine })
+}
+
+/// The commits after the one the review read (`reviewed`), or, when that
+/// isn't known, those dated after the review. A reviewed head no longer
+/// in the list (a force-push) counts as at least one.
+fn commits_after(commits: &[Value], head: &str, reviewed: Option<&str>, after: &dyn Fn(&Value) -> bool) -> usize {
+    let by_time = commits.iter().filter(|c| after(&c["commit"]["committedDate"])).count();
+    match reviewed {
+        Some(sha) if sha == head => 0,
+        Some(sha) => match commits.iter().position(|c| c["commit"]["oid"].as_str() == Some(sha)) {
+            Some(i) => commits.len() - i - 1,
+            None => by_time.max(1),
+        },
+        None => by_time,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commits(oids: &[(&str, &str)]) -> Vec<Value> {
+        oids.iter().map(|(oid, at)| json!({ "commit": { "oid": oid, "committedDate": at } })).collect()
+    }
+
+    fn finding(comment: &str) -> Finding {
+        Finding { path: "a.rs".into(), line: Some(3), comment: comment.into(), severity: None, category: None, suggestion: None }
+    }
+
+    fn result(summary: &str, verdict: Option<&str>, findings: Vec<Finding>) -> ReviewResult {
+        ReviewResult { summary: summary.into(), verdict: verdict.map(Into::into), findings, ..Default::default() }
+    }
+
+    fn time(s: &str) -> chrono::DateTime<chrono::Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_rerun_differing_only_in_what_gannin_shows_posts_the_same() {
+        let first = result("Fine", Some("comment"), vec![finding("one")]);
+        let mut other = result("Fine", Some("comment"), vec![finding("one")]);
+        other.headline = Some("Another headline".into());
+        other.flow = vec!["step".into()];
+        other.resolved = vec!["thread".into()];
+        assert!(first.posts_same(&other));
+    }
+
+    #[test]
+    fn a_changed_summary_or_verdict_posts_something_new() {
+        let first = result("Fine", Some("comment"), vec![finding("one")]);
+        assert!(!first.posts_same(&result("Issues", Some("comment"), vec![finding("one")])));
+        assert!(!first.posts_same(&result("Fine", Some("approve"), vec![finding("one")])));
+        assert!(!first.posts_same(&result("Fine", None, vec![finding("one")])));
+    }
+
+    #[test]
+    fn findings_are_compared_as_a_set_in_every_field() {
+        let (one, two) = (finding("one"), finding("two"));
+        let first = result("Fine", None, vec![one.clone(), two.clone()]);
+        assert!(first.posts_same(&result("Fine", None, vec![two.clone(), one.clone()])));
+        assert!(!first.posts_same(&result("Fine", None, vec![one.clone()])));
+        assert!(!result("Fine", None, vec![one.clone()]).posts_same(&first));
+        let mut graver = one.clone();
+        graver.severity = Some("blocker".into());
+        assert!(!result("Fine", None, vec![one.clone()]).posts_same(&result("Fine", None, vec![graver])));
+        let mut suggested = one.clone();
+        suggested.suggestion = Some("let x = 1;".into());
+        assert!(!result("Fine", None, vec![one]).posts_same(&result("Fine", None, vec![suggested])));
+    }
+
+    #[test]
+    fn content_since_is_kept_for_a_result_that_posts_the_same() {
+        let mut first = result("Fine", None, vec![finding("one")]);
+        first.at = Some(time("2026-11-01T00:00:00Z"));
+        let mut again = first.clone();
+        again.at = Some(time("2026-11-02T00:00:00Z"));
+        let mut changed = result("Fine", None, vec![finding("two")]);
+        changed.at = Some(time("2026-11-03T00:00:00Z"));
+        // The first result: its own time.
+        assert_eq!(content_since(None, None, &first), first.at);
+        // The same again: still the first's.
+        assert_eq!(content_since(Some(&first), first.at, &again), first.at);
+        // Something new: its own time.
+        assert_eq!(content_since(Some(&again), first.at, &changed), changed.at);
+        // Nothing carried over yet (a panel opened with a result read): the
+        // previous result's time, not the new one's.
+        assert_eq!(content_since(Some(&first), None, &again), first.at);
+    }
+
+    fn after(since: &str) -> impl Fn(&Value) -> bool {
+        let since: chrono::DateTime<chrono::Utc> = since.parse().unwrap();
+        move |v: &Value| v.as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).is_some_and(|t| t > since)
+    }
+
+    #[test]
+    fn counts_commits_after_the_reviewed_head() {
+        let list = commits(&[("a", "2026-11-01T00:00:00Z"), ("b", "2026-11-02T00:00:00Z"), ("c", "2026-11-03T00:00:00Z")]);
+        let after = after("2026-11-01T12:00:00Z");
+        assert_eq!(commits_after(&list, "c", Some("c"), &after), 0);
+        assert_eq!(commits_after(&list, "c", Some("a"), &after), 2);
+        // A force-push: the reviewed head's gone, at least one.
+        assert_eq!(commits_after(&list, "c", Some("gone"), &after), 2);
+        assert_eq!(commits_after(&commits(&[("x", "2026-10-01T00:00:00Z")]), "x", Some("gone"), &after), 1);
+        // No reviewed head known: by date.
+        assert_eq!(commits_after(&list, "c", None, &after), 2);
+    }
+
+    #[test]
+    fn parses_fenced_and_unfenced_review_json() {
+        let bare = r#"Here is the review:
+
+    {
+      "headline": "Tidy bump",
+      "summary": "Looks good.",
+      "verdict": "approve",
+      "effort": 2,
+      "findings": []
+    }"#;
+        let r1 = parse(bare).expect("bare/indented JSON should parse");
+        assert_eq!(r1.summary, "Looks good.");
+        assert_eq!(r1.verdict.as_deref(), Some("approve"));
+
+        let untagged = "Done\n```\n{\"summary\":\"Also fine\",\"findings\":[]}\n```";
+        let r2 = parse(untagged).expect("untagged code fence should parse");
+        assert_eq!(r2.summary, "Also fine");
+    }
 }

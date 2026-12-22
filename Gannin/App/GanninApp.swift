@@ -118,6 +118,7 @@ struct GanninApp: App {
                             personal: personal?.workflows(org: org, project: setup.repo) ?? AgentWorkflows())
         }
         sessions.personalSpecialists = { [weak personal] org in personal?.specialists(org: org) ?? [:] }
+        sessions.harnessSetup = { [weak orgConfigs] org, repo in orgConfigs?.config(for: org).harness(repo: repo) }
         // An Ask's org data, written when it starts or resumes.
         sessions.orgContext = { [weak orgs, weak metrics, weak issues, weak orgConfigs, weak harness, weak peopleDates, weak hidden] org, repo in
             guard let orgs, let metrics, let issues, let orgConfigs, let harness, let peopleDates, let hidden else { return [:] }
@@ -377,6 +378,9 @@ struct GanninApp: App {
                 .environment(bankHolidays)
         }
         .defaultSize(width: 1280, height: 820)
+        // The window can't be smaller than `SessionsWindow`'s own minimum, so a
+        // saved frame below it isn't grown during layout.
+        .windowResizability(.contentMinSize)
 
         // What you need to act on, from the menu bar.
         MenuBarExtra(isInserted: $showsMenuBar) {
@@ -425,13 +429,19 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if auth.isSignedIn {
+            if auth.isLoadingToken {
+                // Neither screen is right until the keychain has answered.
+                Color.clear
+            } else if auth.isSignedIn {
                 MainView()
             } else {
                 SignInView()
             }
         }
-        .task { await auth.validate() }
+        .task {
+            await auth.loadToken()
+            await auth.validate()
+        }
         .onChange(of: auth.isSignedIn) {
             if !auth.isSignedIn {
                 details.clear()

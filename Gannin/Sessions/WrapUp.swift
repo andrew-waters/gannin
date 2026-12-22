@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 
 /// The `- [ ]` items of a plan or requirement, read and ticked by their
@@ -94,6 +95,13 @@ extension SessionStore {
     func asksToWrapUp(_ id: UUID) -> Bool {
         guard Self.wrapsUpOnClose, let session = sessions[id], Self.offersWrapUp(session) else { return false }
         return isRunningWithHelpers(id)
+    }
+
+    /// `asksToWrapUp(_:)` for a caller that already has the session's
+    /// `helpers`, which saves working them out again for each session.
+    func asksToWrapUp(_ id: UUID, helpers: [CodeSession]) -> Bool {
+        guard Self.wrapsUpOnClose, let session = sessions[id], Self.offersWrapUp(session) else { return false }
+        return isClaudeRunning(id) || helpers.contains { isClaudeRunning($0.id) }
     }
 
     /// Closes the tab, or asks first whether to wrap the session up. True
@@ -440,7 +448,7 @@ struct WrapUpSessionSheet: View {
                     .help("Keep the tab open")
                 if finished {
                     Button("Finish and Clean Up…") { confirmingFinish = true }
-                        .help("Every pull request is merged: end claude, remove its worktrees and mark it finished in the harness")
+                        .help("Every pull request is merged or closed: end claude, remove its worktrees and mark it finished in the harness")
                 }
                 Button("Stop Claude") {
                     sessions.wrappingUp = nil
@@ -462,19 +470,21 @@ struct WrapUpSessionSheet: View {
         var text = "Keep Running closes the tab and leaves claude working; find it again under Agents. "
             + "Stop Claude ends it and its helpers but keeps the worktrees, so opening it again carries on the conversation."
         if finished {
-            text += " Every pull request is merged, so Finish and Clean Up removes the worktrees and marks it done."
+            text += " Every pull request is merged or closed, so Finish and Clean Up removes the worktrees and marks it done."
         }
         return text
     }
 
     private func finish(_ session: CodeSession) {
         finishing = true
+        SessionStore.log.info("Finish and Clean Up clicked for \(session.id.uuidString, privacy: .public)")
         Task {
             do {
                 try await sessions.finish(session.id)
                 sessions.wrappingUp = nil
             } catch {
                 self.error = error.localizedDescription
+                SessionStore.log.error("Finish and Clean Up failed for \(session.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
             finishing = false
         }

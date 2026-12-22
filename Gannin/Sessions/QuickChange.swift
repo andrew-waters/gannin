@@ -587,7 +587,7 @@ struct NewQuickChangeView: View {
         SandboxPlacement.decide(
             enabled: SandboxCredentials.isEnabled, repos: repo.isEmpty ? [] : [repo],
             reposNeedingMac: configs.config(for: org).reposNeedingMac, org: org,
-            hasGitHubToken: SandboxCredentials.gitHubToken(org: org) != nil,
+            hasGitHubToken: SandboxCredentials.hasGitHubToken(org: org),
             connectsBySSH: SessionStore.connectCommand.map { Shell.sshArguments($0) != nil } ?? true
         )
     }
@@ -617,7 +617,7 @@ struct NewQuickChangeView: View {
     }
 
     private func boardDefinition(_ workflow: IssueWorkflow) -> Board? {
-        workflow.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        workflow.projectNumber.flatMap { projects.board(org: org, number: $0) }
     }
 
     /// The board's first Status option that counts as in progress.

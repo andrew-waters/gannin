@@ -5,7 +5,7 @@ import SwiftUI
 /// Where a person's bank holidays come from: a country, and optionally one
 /// of its regions (such as `GB-SCT`), as the Nager.Date public holiday API
 /// names them.
-struct BankHolidayRegion: Codable, Hashable {
+nonisolated struct BankHolidayRegion: Codable, Hashable {
     var country: String
     var subdivision: String?
 
@@ -16,7 +16,7 @@ struct BankHolidayRegion: Codable, Hashable {
     }
 }
 
-struct BankHoliday: Codable, Hashable {
+nonisolated struct BankHoliday: Codable, Hashable {
     /// `yyyy-MM-dd`, a calendar day wherever the person is.
     let date: String
     let name: String

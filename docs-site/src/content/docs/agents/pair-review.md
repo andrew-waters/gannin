@@ -5,7 +5,7 @@ sidebar:
   order: 5
 ---
 
-With pair review, Claude's change is looked at by a second agent before you see it. The reviewer can read but not edit, and nothing is posted to GitHub.
+With pair review, Claude's change is looked at by a second agent before you see it. The reviewer can read but not edit, and nothing is posted to GitHub. It answers in Claude Code's Concise output style, so its replies state the result first and skip preamble and recap. That style needs Claude Code 2.1.237 or later; with an older version the reviewer stays verbose. The reviewer doesn't connect to Claude Code's Remote Control, even if you've turned on Enable Remote Control for all sessions in Claude Code.
 
 ## How it works
 
@@ -20,7 +20,7 @@ The session's tab shows how the review is going.
 
 Settings › General › Agent has **Review a session's work with a second agent** (on by default). Each session's Activity pane has its own **Review when it's ready** switch, a Status line, Show Reviewer, **Stop** (ends the loop and tells Claude to carry on) and **Review Now** (starts a round without waiting for Claude). Once the review has ended, as Settled, at the round limit or stopped, make more changes and click Review Now to launch the reviewer again: its tab comes to the front, and it looks at every change in the worktree as it is now, committed or not, leaving out what has been dealt with. If the reviewer's Claude Code had exited, it is started again and resumes its conversation. If Review Now can't start, because Claude Code isn't running in the session's tab, the panel says why.
 
-Pair review applies to a session's own work, not to helpers, PR reviews, plans or Asks. If it's off or has stopped, Claude's request is answered "carry on". After Settled, a new request starts a fresh loop.
+Pair review applies to a session's own work, not to helpers, PR reviews, plans or Asks. An issue's session (not a Quick Change or a scheduled run) on this Mac outside a sandbox whose workflow has a `local` stage has a Local review section on its Activity pane. If the stage has a reviewer Gannin can run, that review takes the place of pair review, and Claude's request is answered "no separate pair review". If it has only commands, the session has the Local review section as well as pair review. A session whose Claude wasn't started with the check (a scheduled run's session handed back to you while Claude runs) says "Not gated until Claude is restarted" in that section and keeps pair review until it is restarted. See [Workflows](/docs/agents/workflows/). If it's off or has stopped, Claude's request is answered "carry on". After Settled, a new request starts a fresh loop.
 
 ## A second opinion from Junie
 

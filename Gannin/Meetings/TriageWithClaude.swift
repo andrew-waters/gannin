@@ -83,7 +83,7 @@ struct TriageWithClaudeSheet: View {
     @State private var writing = false
 
     private var board: Board? {
-        configs.config(for: org).workflow.projectNumber.flatMap { projects.cache(org: org, number: $0)?.board }
+        configs.config(for: org).workflow.projectNumber.flatMap { projects.board(org: org, number: $0) }
     }
 
     /// Single-select fields claude may suggest: not Status, nor the field
@@ -309,7 +309,7 @@ struct TriageWithClaudeSheet: View {
             await projects.loadDefinition(org: org, number: number)
         }
         for issue in issues where details.detail(for: issue.id) == nil {
-            await details.load(issue.id)
+            await details.load(issue.id, org: org)
         }
         let investments = configs.config(for: org).investmentConfig
         let fieldText = fields.map { "- \($0.name): \($0.options.map(\.name).joined(separator: " | "))" }.joined(separator: "\n")

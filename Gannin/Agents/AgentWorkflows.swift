@@ -55,8 +55,15 @@ nonisolated struct AgentStep: Codable, Hashable, Identifiable, Sendable {
     /// The session the user types in, in an interactive activity's
     /// workflow. Exactly one step there has it.
     var interactive: Bool?
+    /// A shell command to run in the worktree, which must pass: a step of a
+    /// `local` stage runs it (`LocalReviewRunner`). A command in any other
+    /// stage isn't run.
+    var command: String?
+    /// For a local reviewer, what holds the push: `blocker-major` or `all`.
+    /// Kept as written, like `provider`.
+    var holds: String?
 
-    init(id: String = UUID().uuidString.lowercased(), specialist: String? = nil, provider: String? = nil, model: String? = nil, focus: String? = nil, rounds: Int? = nil, interactive: Bool? = nil) {
+    init(id: String = UUID().uuidString.lowercased(), specialist: String? = nil, provider: String? = nil, model: String? = nil, focus: String? = nil, rounds: Int? = nil, interactive: Bool? = nil, command: String? = nil, holds: String? = nil) {
         self.id = id
         self.specialist = specialist
         self.provider = provider
@@ -64,9 +71,15 @@ nonisolated struct AgentStep: Codable, Hashable, Identifiable, Sendable {
         self.focus = focus
         self.rounds = rounds
         self.interactive = interactive
+        self.command = command
+        self.holds = holds
     }
 
     var isInteractive: Bool { interactive == true }
+
+    /// A command step. Runs that start agents skip it, since it isn't an
+    /// agent and would otherwise run as an empty step on Gannin's own prompt.
+    var isCommand: Bool { !(command ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// At least one, at most `maxRounds`.
     var roundCount: Int { min(max(rounds ?? 1, 1), Self.maxRounds) }
@@ -78,10 +91,16 @@ nonisolated struct AgentStep: Codable, Hashable, Identifiable, Sendable {
 /// the findings of earlier stages, not of the steps beside it.
 nonisolated struct AgentStage: Codable, Hashable, Identifiable, Sendable {
     var id: String
+    /// When the stage runs: `prepare`, `session`, `local` or `pr`
+    /// (`AgentWorkflow.StageTiming`). Kept as written, so a value a newer
+    /// build knows survives; a stage without one, or with one this build
+    /// doesn't know, is placed by where it sits around the interactive step.
+    var when: String?
     var steps: [AgentStep]
 
-    init(id: String = UUID().uuidString.lowercased(), steps: [AgentStep]) {
+    init(id: String = UUID().uuidString.lowercased(), when: String? = nil, steps: [AgentStep]) {
         self.id = id
+        self.when = when
         self.steps = steps
     }
 }
@@ -103,15 +122,55 @@ nonisolated struct AgentWorkflow: Codable, Hashable, Identifiable, Sendable {
     /// The step an interactive activity's session is.
     var interactiveStep: AgentStep? { steps.first(where: \.isInteractive) }
 
+    /// When a stage runs, as the `when` on it says.
+    nonisolated enum StageTiming: String, Sendable {
+        /// One-shot steps before the session, whose notes join its brief.
+        case prepare
+        /// The session itself.
+        case session
+        /// Checks on the work before it leaves this Mac, run by a gated
+        /// session's local review (`LocalReviewSession`). They are left out of
+        /// `stagesBefore` and `stagesAfter`.
+        case local
+        /// One-shot steps on each pull request the session opens.
+        case pr
+    }
+
+    /// When the stage at `index` runs. The stage holding the session step
+    /// is the session, whatever its `when`. Another says so in its `when`
+    /// (`prepare`, `local` or `pr`); one that doesn't, or whose `when` this
+    /// build doesn't know (including `session` on a stage that isn't the
+    /// session's), runs where it sits: before the session it prepares, after
+    /// it is on the PR. Nil when the workflow has no session step.
+    func timing(ofStageAt index: Int) -> StageTiming? {
+        guard stages.indices.contains(index),
+              let session = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }) else { return nil }
+        if index == session { return .session }
+        if let named = stages[index].when.flatMap(StageTiming.init(rawValue:)), named != .session { return named }
+        return defaultTiming(ofStageAt: index)
+    }
+
+    /// When the stage at `index` runs with no `when`, from where it sits
+    /// around the session. Nil for the session's stage, or with no session.
+    func defaultTiming(ofStageAt index: Int) -> StageTiming? {
+        guard stages.indices.contains(index),
+              let session = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }),
+              index != session else { return nil }
+        return index < session ? .prepare : .pr
+    }
+
+    /// The stages that run at `timing`, in order.
+    func stages(running timing: StageTiming) -> [AgentStage] {
+        stages.indices.filter { self.timing(ofStageAt: $0) == timing }.map { stages[$0] }
+    }
+
     /// One-shot steps before and after the interactive one.
     var stepsBefore: [AgentStep] {
-        guard let index = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }) else { return [] }
-        return stages[..<index].flatMap(\.steps)
+        stages(running: .prepare).flatMap(\.steps).filter { !$0.isCommand }
     }
 
     var stepsAfter: [AgentStep] {
-        guard let index = stages.firstIndex(where: { $0.steps.contains(where: \.isInteractive) }) else { return [] }
-        return stages[(index + 1)...].flatMap(\.steps)
+        stages(running: .pr).flatMap(\.steps).filter { !$0.isCommand }
     }
 
     /// The id the built-in workflows share; never written to the harness.
@@ -133,7 +192,7 @@ nonisolated struct AgentWorkflow: Codable, Hashable, Identifiable, Sendable {
     /// round. A run of it is today's, exactly.
     var isPlain: Bool {
         guard stages.count == 1, let step = stages.first?.steps.first, stages[0].steps.count == 1 else { return false }
-        return step.specialist == nil && step.provider == nil && step.model == nil && (step.focus ?? "").isEmpty && step.roundCount == 1
+        return !step.isCommand && step.specialist == nil && step.provider == nil && step.model == nil && (step.focus ?? "").isEmpty && step.roundCount == 1
     }
 }
 
@@ -280,12 +339,15 @@ nonisolated struct PassCount: Hashable, Sendable {
     let passes: Int
 
     /// A review whose first stage has no Claude Code step gets Gannin's own
-    /// step there too (its lead runs one), so that pass is counted.
+    /// step there too (its lead runs one), so that pass is counted. A reviewer
+    /// in a `local` stage runs for `LocalReview.rounds(of:)`, which is three
+    /// when it sets none, not for `roundCount`.
     static func of(_ workflow: AgentWorkflow, specialists: [String: HarnessSpecialist], defaultModel: String?, activity: WorkflowActivity? = nil) -> [PassCount] {
         var counts: [String: Int] = [:]
         var order: [String] = []
-        var steps = workflow.steps
-        if activity == .review, !workflow.isPlain, let first = workflow.stages.first, !first.steps.contains(where: { step in
+        let local = Set(workflow.stages(running: .local).flatMap(\.steps).map(\.id))
+        var steps = workflow.steps.filter { !$0.isCommand }
+        if activity == .review, !workflow.isPlain, let first = workflow.stages.first, !first.steps.filter({ !$0.isCommand }).contains(where: { step in
             let specialist = step.specialist.flatMap { specialists[$0.lowercased()] }
             return ProviderID(name: step.provider ?? specialist?.provider)?.isInteractive ?? (step.provider ?? specialist?.provider == nil)
         }) {
@@ -297,7 +359,7 @@ nonisolated struct PassCount: Hashable, Sendable {
             let model = (step.model ?? specialist?.model ?? (provider == .claudeCode ? defaultModel : nil)).flatMap { $0.isEmpty ? nil : $0 }
             let label = model.map { "\(provider.title), \($0)" } ?? provider.title
             if counts[label] == nil { order.append(label) }
-            counts[label, default: 0] += step.isInteractive ? 1 : step.roundCount
+            counts[label, default: 0] += step.isInteractive ? 1 : local.contains(step.id) ? LocalReview.rounds(of: step) : step.roundCount
         }
         return order.map { PassCount(label: $0, passes: counts[$0] ?? 0) }
     }

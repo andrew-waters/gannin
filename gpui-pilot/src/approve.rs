@@ -90,10 +90,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// Ok when an approval may post as one; else why not, one reason per
 /// condition that fails.
-pub fn decide(rules: &ApproveRules, facts: &Facts, result: &ReviewResult) -> Result<(), Vec<String>> {
+pub fn decide(rules: &ApproveRules, facts: &Facts, result: &ReviewResult, risk: Option<&crate::risk::Risk>) -> Result<(), Vec<String>> {
     if !rules.enabled {
         return Err(vec!["this window doesn't approve by itself".into()]);
     }
+    let risk = risk.or(result.risk.as_ref());
     let mut why = Vec::new();
     if facts.author_is_bot && !rules.allow_bots {
         why.push(format!("{} is a bot", facts.author));
@@ -129,9 +130,16 @@ pub fn decide(rules: &ApproveRules, facts: &Facts, result: &ReviewResult) -> Res
             why.push(if n == 1 { format!("a {worst} finding") } else { format!("{n} findings, the worst {worst}") });
         }
     }
+    if risk.is_some_and(|r| r.criteria_missing()) {
+        why.push("an acceptance criterion isn't met".into());
+    }
+    if risk.is_some_and(|r| !r.agent_context.is_empty()) {
+        why.push("it changes files coding agents load".into());
+    }
     if let Some(max) = rules.max_risk.as_deref() {
-        match (result.risk.as_deref().and_then(risk_rank), risk_rank(max)) {
-            (Some(r), Some(m)) if r > m => why.push(format!("{} risk, limit {max}", result.risk.as_deref().unwrap_or_default())),
+        let level = risk.and_then(|r| r.level()).map(|l| l.title());
+        match (level.and_then(risk_rank), risk_rank(max)) {
+            (Some(r), Some(m)) if r > m => why.push(format!("{} risk, limit {max}", level.unwrap_or_default())),
             (Some(_), _) => {}
             (None, _) => why.push("the review gave no risk".into()),
         }
@@ -157,8 +165,21 @@ mod tests {
         Facts { author: "alice".into(), author_is_bot: false, lines: Some(120), files: Some(4) }
     }
 
+    fn graded_risk(impact: &str) -> crate::risk::Risk {
+        crate::risk::parse(&serde_json::json!({
+            "risk": {
+                "impact": impact,
+                "rollback": "low",
+                "detection": "good",
+                "verification": "good",
+                "alignment": "good"
+            }
+        }))
+        .unwrap()
+    }
+
     fn result() -> ReviewResult {
-        ReviewResult { verdict: Some("approve".into()), effort: Some(2), risk: Some("low".into()), ..Default::default() }
+        ReviewResult { verdict: Some("approve".into()), effort: Some(2), risk: Some(graded_risk("small")), ..Default::default() }
     }
 
     fn finding(severity: &str) -> Finding {
@@ -167,81 +188,90 @@ mod tests {
 
     #[test]
     fn off_comments() {
-        assert!(decide(&ApproveRules::default(), &facts(), &result()).is_err());
+        assert!(decide(&ApproveRules::default(), &facts(), &result(), None).is_err());
     }
 
     #[test]
     fn on_with_no_conditions_approves() {
         let bare = ReviewResult { verdict: Some("approve".into()), ..Default::default() };
-        assert_eq!(decide(&on(), &Facts { lines: None, files: None, ..facts() }, &bare), Ok(()));
+        assert_eq!(decide(&on(), &Facts { lines: None, files: None, ..facts() }, &bare, None), Ok(()));
     }
 
     #[test]
     fn author_outside_the_list_comments() {
         let rules = ApproveRules { authors: vec!["Bob".into()], ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Err(vec!["alice isn't on the window's authors".into()]));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Err(vec!["alice isn't on the window's authors".into()]));
         let rules = ApproveRules { authors: vec!["ALICE".into()], ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Ok(()));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Ok(()));
     }
 
     #[test]
     fn bots() {
         let bot = Facts { author: "dependabot[bot]".into(), author_is_bot: true, ..facts() };
-        assert_eq!(decide(&on(), &bot, &result()), Ok(()));
+        assert_eq!(decide(&on(), &bot, &result(), None), Ok(()));
         let rules = ApproveRules { allow_bots: false, ..on() };
-        assert_eq!(decide(&rules, &bot, &result()), Err(vec!["dependabot[bot] is a bot".into()]));
+        assert_eq!(decide(&rules, &bot, &result(), None), Err(vec!["dependabot[bot] is a bot".into()]));
     }
 
     #[test]
     fn lines_over_or_unknown_comment() {
         let rules = ApproveRules { max_lines: Some(100), ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Err(vec!["120 lines changed, limit 100".into()]));
-        assert_eq!(decide(&rules, &Facts { lines: Some(100), ..facts() }, &result()), Ok(()));
-        assert_eq!(decide(&rules, &Facts { lines: None, ..facts() }, &result()), Err(vec!["lines changed unknown".into()]));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Err(vec!["120 lines changed, limit 100".into()]));
+        assert_eq!(decide(&rules, &Facts { lines: Some(100), ..facts() }, &result(), None), Ok(()));
+        assert_eq!(decide(&rules, &Facts { lines: None, ..facts() }, &result(), None), Err(vec!["lines changed unknown".into()]));
     }
 
     #[test]
     fn files_over_or_unknown_comment() {
         let rules = ApproveRules { max_files: Some(3), ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Err(vec!["4 files changed, limit 3".into()]));
-        assert_eq!(decide(&rules, &Facts { files: None, ..facts() }, &result()), Err(vec!["files changed unknown".into()]));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Err(vec!["4 files changed, limit 3".into()]));
+        assert_eq!(decide(&rules, &Facts { files: None, ..facts() }, &result(), None), Err(vec!["files changed unknown".into()]));
     }
 
     #[test]
     fn effort_over_or_missing_comments() {
         let rules = ApproveRules { max_effort: Some(1), ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Err(vec!["effort 2, limit 1".into()]));
-        assert_eq!(decide(&rules, &facts(), &ReviewResult { effort: None, ..result() }), Err(vec!["the review gave no effort".into()]));
-        assert_eq!(decide(&ApproveRules { max_effort: Some(2), ..on() }, &facts(), &result()), Ok(()));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Err(vec!["effort 2, limit 1".into()]));
+        assert_eq!(decide(&rules, &facts(), &ReviewResult { effort: None, ..result() }, None), Err(vec!["the review gave no effort".into()]));
+        assert_eq!(decide(&ApproveRules { max_effort: Some(2), ..on() }, &facts(), &result(), None), Ok(()));
     }
 
     #[test]
     fn findings_at_or_above_the_severity_comment() {
         let rules = ApproveRules { block_severity: Some("major".into()), ..on() };
         let minor = ReviewResult { findings: vec![finding("minor"), finding("nit")], ..result() };
-        assert_eq!(decide(&rules, &facts(), &minor), Ok(()));
+        assert_eq!(decide(&rules, &facts(), &minor, None), Ok(()));
         let major = ReviewResult { findings: vec![finding("major")], ..result() };
-        assert_eq!(decide(&rules, &facts(), &major), Err(vec!["a major finding".into()]));
+        assert_eq!(decide(&rules, &facts(), &major, None), Err(vec!["a major finding".into()]));
         let both = ReviewResult { findings: vec![finding("major"), finding("blocker")], ..result() };
-        assert_eq!(decide(&rules, &facts(), &both), Err(vec!["2 findings, the worst blocker".into()]));
+        assert_eq!(decide(&rules, &facts(), &both, None), Err(vec!["2 findings, the worst blocker".into()]));
         let any = ApproveRules { block_severity: Some("nit".into()), ..on() };
-        assert!(decide(&any, &facts(), &minor).is_err());
+        assert!(decide(&any, &facts(), &minor, None).is_err());
     }
 
     #[test]
     fn risk_over_or_missing_comments() {
         let rules = ApproveRules { max_risk: Some("low".into()), ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()), Ok(()));
-        let medium = ReviewResult { risk: Some("medium".into()), ..result() };
-        assert_eq!(decide(&rules, &facts(), &medium), Err(vec!["medium risk, limit low".into()]));
-        assert_eq!(decide(&ApproveRules { max_risk: Some("medium".into()), ..on() }, &facts(), &medium), Ok(()));
-        assert_eq!(decide(&rules, &facts(), &ReviewResult { risk: None, ..result() }), Err(vec!["the review gave no risk".into()]));
+        assert_eq!(decide(&rules, &facts(), &result(), None), Ok(()));
+        let medium = ReviewResult { risk: Some(graded_risk("large")), ..result() };
+        assert_eq!(decide(&rules, &facts(), &medium, None), Err(vec!["medium risk, limit low".into()]));
+        assert_eq!(decide(&ApproveRules { max_risk: Some("medium".into()), ..on() }, &facts(), &medium, None), Ok(()));
+        assert_eq!(decide(&rules, &facts(), &ReviewResult { risk: None, ..result() }, None), Err(vec!["the review gave no risk".into()]));
+    }
+
+    #[test]
+    fn missing_criteria_and_agent_context_never_auto_approve() {
+        let mut unmet = graded_risk("small");
+        unmet.criteria.push(crate::risk::Criterion { criterion: "Works".into(), issue: None, status: "missing".into(), evidence: None });
+        assert_eq!(decide(&on(), &facts(), &result(), Some(&unmet)), Err(vec!["an acceptance criterion isn't met".into()]));
+        let agent = graded_risk("small").assessed(&["CLAUDE.md".into()], &[]);
+        assert_eq!(decide(&on(), &facts(), &result(), Some(&agent)), Err(vec!["it changes files coding agents load".into()]));
     }
 
     #[test]
     fn every_failing_condition_is_given() {
         let rules = ApproveRules { max_lines: Some(10), max_effort: Some(1), ..on() };
-        assert_eq!(decide(&rules, &facts(), &result()).unwrap_err().len(), 2);
+        assert_eq!(decide(&rules, &facts(), &result(), None).unwrap_err().len(), 2);
     }
 
     #[test]

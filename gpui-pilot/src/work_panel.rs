@@ -30,7 +30,14 @@ impl WorkState {
             WorkState::Working => "Working",
             WorkState::NeedsYou => "Needs you",
             WorkState::YourTurn => "Your turn",
-            WorkState::Exited => "Claude exited",
+            WorkState::Exited => "Session exited",
+        }
+    }
+
+    pub fn label_for(self, provider: crate::agent::Provider) -> String {
+        match self {
+            WorkState::Exited => format!("{} exited", provider.name()),
+            other => other.label().to_string(),
         }
     }
 
@@ -105,6 +112,10 @@ pub struct WorkPr {
     pub passed: usize,
     pub failures_sent: bool,
     pub feedback: Vec<Feedback>,
+    /// What its description says it needs merged first (`pr_deps`).
+    pub needs: Vec<crate::pr_deps::Key>,
+    pub base: String,
+    pub head: String,
 }
 
 /// What claude is asking, over the terminal.
@@ -136,6 +147,9 @@ pub struct WorkData {
     pub folder: String,
     pub worktrees: Vec<Worktree>,
     pub prs: Vec<WorkPr>,
+    /// Open PRs between the session's own in a stack that aren't its own
+    /// (`work_live::gaps`): shown in the tree for the chain, nothing more.
+    pub linked: Vec<WorkPr>,
     pub ask: Option<Ask>,
     pub activity: Vec<(String, String)>,
     pub model: String,
@@ -208,9 +222,13 @@ enum Pane {
 pub enum WorkEvent {
     Resume,
     Forget,
+    /// Move to Server: a stopped session on this Mac, to resume on the
+    /// window's server.
+    MoveToServer,
 }
 
 impl gpui::EventEmitter<WorkEvent> for WorkPanel {}
+impl gpui::EventEmitter<crate::harness::OpenDoc> for WorkPanel {}
 
 /// A live session's launch and terminal, for its data and to send to it.
 struct Live {
@@ -240,6 +258,10 @@ pub struct WorkPanel {
     uncommitted: bool,
     file: Option<String>,
     composer: Entity<editor::Editor>,
+    /// Adds a todo about the issue (`note_editor::linked_section`).
+    linked_todo: Entity<editor::Editor>,
+    /// The team's prompt shortcuts beside the composer.
+    shortcuts: Entity<crate::shortcuts::ShortcutBar>,
     /// The question card, put away to answer in the terminal.
     ask_away: bool,
     /// Options picked per question.
@@ -247,6 +269,18 @@ pub struct WorkPanel {
     /// Feedback ticked to send, by PR and index.
     ticked: Vec<(i64, usize)>,
     auto_feedback: bool,
+    /// The pull request list's states to show; none is all.
+    pr_states: Vec<PrState>,
+    /// The checklists under open PRs (failing checks, comments) hidden.
+    pr_hide_items: bool,
+    /// Refresh asked for: the PRs are read on the poll's next tick, and
+    /// it shows as Refreshing until they're in.
+    pr_refreshing: bool,
+    /// The states menu open; merged and closed PRs shown (folded under the
+    /// open ones otherwise); comments opened to their full text.
+    state_menu: bool,
+    ended_open: bool,
+    expanded: std::collections::HashSet<(i64, usize)>,
     /// Feedback passed to claude already (failing checks and comments, by
     /// key), and what's waiting for its turn to end.
     feedback_sent: std::collections::HashSet<String>,
@@ -254,11 +288,19 @@ pub struct WorkPanel {
     /// No record of what was sent yet (a session from before this): the
     /// first look takes what's there as known, and sends nothing.
     feedback_seeding: bool,
+    /// The harness documents about or mentioning the issue or its PRs, once
+    /// looked for: Gannin's "Plans and requirements", with their progress.
+    plans: Option<Vec<(crate::harness::Doc, bool)>>,
 }
 
 /// A comment's gist for its row: the first line of words, with HTML
 /// comments and tags, Markdown markers and checkboxes taken out (bots'
 /// review bodies are mostly markup). The whole of it still goes to claude.
+impl gpui::EventEmitter<crate::pull_page::OpenPull> for WorkPanel {}
+
+/// The ticked key for a PR's failing checks (comments are ticked by index).
+const FAILURES: usize = usize::MAX;
+
 fn summary_line(body: &str) -> String {
     let mut text = body.to_string();
     while let Some(start) = text.find("<!--") {
@@ -288,9 +330,14 @@ impl WorkPanel {
     pub fn new(data: WorkData, terminal: Option<AnyView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             let mut editor = editor::Editor::auto_height(1, 5, window, cx);
-            editor.set_placeholder_text("Tell claude something", window, cx);
+            editor.set_placeholder_text("Tell the agent something", window, cx);
             editor
         });
+        let shortcuts = cx.new(|_| crate::shortcuts::ShortcutBar::new());
+        cx.subscribe(&shortcuts, |this, _, event: &crate::shortcuts::SendShortcut, cx| this.send(event.0.clone(), false, cx)).detach();
+        let linked_todo = crate::note_editor::todo_field(window, cx);
+        let notes = crate::notes::NotesStore::get(cx);
+        cx.observe(&notes, |_, _, cx| cx.notify()).detach();
         let file = data.worktrees.iter().flat_map(|w| w.files.first()).next().map(|f| f.path.clone());
         let picked = match &data.ask {
             Some(Ask::Questions(qs)) => vec![Vec::new(); qs.len()],
@@ -312,13 +359,22 @@ impl WorkPanel {
             uncommitted: false,
             file,
             composer,
+            linked_todo,
+            shortcuts,
             ask_away: false,
             picked,
             ticked: Vec::new(),
             auto_feedback: true,
+            pr_states: Vec::new(),
+            pr_hide_items: false,
+            pr_refreshing: false,
+            state_menu: false,
+            ended_open: false,
+            expanded: Default::default(),
             feedback_sent: Default::default(),
             feedback_queue: Vec::new(),
             feedback_seeding: false,
+            plans: None,
         }
     }
 
@@ -330,12 +386,13 @@ impl WorkPanel {
             reference: subject.as_ref().map(|s| format!("{}#{}", s.repo, s.number)).unwrap_or_default(),
             title: subject.as_ref().map(|s| s.title.clone()).unwrap_or_else(|| launch.title.clone()),
             issue_url: subject.as_ref().map(|s| s.url.clone()).unwrap_or_default(),
-            issue_body: subject.as_ref().and_then(|s| crate::detail::load_text(&s.id)).map(|t| t.body).unwrap_or_default(),
+            issue_body: subject.as_ref().and_then(|s| crate::detail::load_text(&launch.org, &s.id)).map(|t| t.body).unwrap_or_default(),
             state: WorkState::Starting,
             branch: launch.branch.clone(),
             folder: launch.folder().to_string_lossy().to_string(),
             worktrees: Vec::new(),
             prs: Vec::new(),
+            linked: Vec::new(),
             ask: None,
             activity: Vec::new(),
             model: String::new(),
@@ -346,7 +403,7 @@ impl WorkPanel {
             workflow: None,
         };
         let mut panel = Self::new(data, Some(view), window, cx);
-        let (folder, claude_id, dir) = (launch.folder(), launch.claude_id(), launch.dir());
+        let (folder, dir, launch_poll) = (launch.folder(), launch.dir(), launch.clone());
         panel.flow = crate::work_flow::read_workflow(&launch.dir());
         // New feedback goes to claude unless it's been turned off for this
         // session; an unattended one always has it.
@@ -356,23 +413,46 @@ impl WorkPanel {
         // what's on them now isn't new.
         panel.feedback_seeding = record.is_none() && !launch.pull_requests().is_empty();
         panel.feedback_sent = record.unwrap_or_default();
+        panel.shortcuts.update(cx, |bar, cx| bar.set_place(&launch.org, &launch.harness_repo, cx));
+        let name = launch.provider.name();
+        panel.composer.update(cx, |editor, cx| editor.set_placeholder_text(&format!("Tell {name} something"), window, cx));
         panel.live = Some(Live { launch, terminal });
         panel._poll = Some(cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
             loop {
-                let (folder, id) = (folder.clone(), claude_id.clone());
-                let local = cx.background_executor().spawn(async move { (crate::work_live::worktrees(&folder), crate::work_live::transcript(&id)) }).await;
-                let urls = this.update(cx, |this, _| this.live.as_ref().map(|l| l.launch.pull_requests()).unwrap_or_default()).ok();
+                let (folder, launch_tick) = (folder.clone(), launch_poll.clone());
+                let local = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let id = launch_tick.live_transcript_id();
+                        (crate::work_live::worktrees(&folder), crate::work_live::transcript(&id))
+                    })
+                    .await;
+                let Ok((urls, asked)) = this.update(cx, |this, _| (this.live.as_ref().map(|l| l.launch.pull_requests()).unwrap_or_default(), this.pr_refreshing)) else { return };
+                // Asked for now: read them, and the next is a minute after.
+                if asked {
+                    tick = 0;
+                }
+                let urls = Some(urls);
                 let prs = match urls {
                     Some(urls) if !urls.is_empty() && tick % 20 == 0 => Some(
                         cx.background_executor()
                             .spawn(async move {
                                 let token = crate::auth::token()?;
                                 let viewer = crate::auth::saved_viewer().map(|v| v.login).unwrap_or_default();
-                                Some(crate::work_live::pull_requests(&token, &urls, &viewer))
+                                let prs = crate::work_live::pull_requests(&token, &urls, &viewer);
+                                let linked = crate::work_live::gaps(&token, &prs, &viewer);
+                                Some((prs, linked))
                             })
                             .await,
                     ),
+                    _ => None,
+                };
+                // The plans linked to the issue and its PRs, every minute, as
+                // claude may commit or tick one off while it works.
+                let items = if tick % 20 == 0 { this.update(cx, |this, _| this.plan_items()).ok() } else { None };
+                let plans = match items {
+                    Some((org, items)) if !items.is_empty() => Some(cx.background_executor().spawn(async move { crate::harness::linked(&crate::harness::load(&org), &items) }).await),
                     _ => None,
                 };
                 let dir = dir.clone();
@@ -383,7 +463,11 @@ impl WorkPanel {
                         this.data.activity = transcript.activity;
                         this.data.model = transcript.model;
                         this.data.context = transcript.context;
-                        if let Some(Some(prs)) = prs {
+                        if asked || prs.is_some() {
+                            this.pr_refreshing = false;
+                        }
+                        if let Some(Some((prs, linked))) = prs {
+                            this.data.linked = linked;
                             // Keep what's been sent, by PR.
                             let sent: Vec<(i64, bool)> = this.data.prs.iter().map(|p| (p.number, p.failures_sent)).collect();
                             this.data.prs = prs;
@@ -391,6 +475,9 @@ impl WorkPanel {
                                 pr.failures_sent = sent.iter().any(|(n, s)| *n == pr.number && *s);
                             }
                             this.collect_feedback(&dir);
+                        }
+                        if let Some(plans) = plans {
+                            this.plans = Some(plans);
                         }
                         this.refresh_state(&dir, cx);
                         this.step_workflow(&dir, cx);
@@ -441,15 +528,17 @@ impl WorkPanel {
         write_run(&dir, &run);
         self.round_running = true;
         let round = run.local.round;
+        // A session on a server has its worktree there: the round runs there.
+        let server = self.live.as_ref().and_then(|l| l.launch.server.clone());
         cx.spawn(async move |this, cx| {
             let (results, clear) = cx
                 .background_executor()
                 .spawn({
-                    let (worktree, flow) = (worktree.clone(), flow.clone());
+                    let (worktree, flow, server) = (worktree.clone(), flow.clone(), server.clone());
                     async move {
                         let harness = worktree.ancestors().find(|p| p.join(".gannin").is_dir() || p.join("specialists").is_dir()).map(|p| p.to_path_buf());
                         let specialists = harness.map(|h| crate::workflows::specialists(&h)).unwrap_or_default();
-                        crate::work_flow::local_round(&worktree, &flow, &specialists, round, &earlier)
+                        crate::work_flow::local_round(&worktree, &flow, &specialists, round, &earlier, server.as_ref())
                     }
                 })
                 .await;
@@ -459,7 +548,8 @@ impl WorkPanel {
                 run.local.status = if clear { "clear".into() } else { "holding".into() };
                 write_run(&dir, &run);
                 if clear {
-                    crate::work_flow::clear(&dir, &sha);
+                    let server = this.live.as_ref().and_then(|l| l.launch.server.clone());
+                    crate::work_flow::clear(&dir, &sha, server.as_ref());
                 }
                 this.pending_message = Some(crate::work_flow::round_message(round, &sha, &results, clear));
                 this.round_running = false;
@@ -473,6 +563,7 @@ impl WorkPanel {
     /// The strip for a live session, from its workflow and where it's got.
     fn live_strip(&self, flow: &crate::workflows::Workflow, dir: &std::path::Path) -> WorkflowRun {
         use crate::workflows::When;
+        let session_provider = self.provider();
         let run = crate::work_flow::read_run(dir).unwrap_or_default();
         let mut stages = Vec::new();
         let prepare = flow.steps_when(When::Prepare);
@@ -486,12 +577,26 @@ impl WorkPanel {
                 title: "Prepare".into(),
                 status,
                 note: String::new(),
-                steps: prepare.iter().map(|s| StepRun { name: s.label(&[]), provider: "Claude Code".into(), status, summary: if status == StageStatus::Done { "Its notes are in the session's brief.".into() } else { String::new() }, findings: vec![] }).collect(),
+                steps: prepare
+                    .iter()
+                    .map(|s| StepRun {
+                        name: s.label(&[]),
+                        provider: s.provider.as_deref().and_then(crate::agent::Provider::parse).unwrap_or(session_provider).label().into(),
+                        status,
+                        summary: if status == StageStatus::Done { "Its notes are in the session's brief.".into() } else { String::new() },
+                        findings: vec![],
+                    })
+                    .collect(),
             });
         }
         let merged = !self.data.prs.is_empty() && self.data.prs.iter().all(|p| p.state == PrState::Merged);
         let session = if merged { StageStatus::Done } else if self.data.state == WorkState::Starting { StageStatus::Waiting } else { StageStatus::Running };
-        stages.push(StageRun { title: "Session".into(), status: session, note: self.data.state.label().into(), steps: vec![StepRun { name: "Session".into(), provider: "Claude Code".into(), status: session, summary: "The terminal on the left.".into(), findings: vec![] }] });
+        stages.push(StageRun {
+            title: "Session".into(),
+            status: session,
+            note: self.data.state.label_for(session_provider),
+            steps: vec![StepRun { name: "Session".into(), provider: session_provider.label().into(), status: session, summary: "The terminal on the left.".into(), findings: vec![] }],
+        });
         let local = flow.steps_when(When::Local);
         if !local.is_empty() {
             let status = match run.local.status.as_str() {
@@ -519,7 +624,20 @@ impl WorkPanel {
                 _ => String::new(),
             };
             let steps = if run.local.steps.is_empty() {
-                local.iter().map(|s| StepRun { name: s.label(&[]), provider: if s.command.is_some() { "Command".into() } else { "Claude Code".into() }, status: StageStatus::Waiting, summary: "Runs when the session first pushes.".into(), findings: vec![] }).collect()
+                local
+                    .iter()
+                    .map(|s| StepRun {
+                        name: s.label(&[]),
+                        provider: if s.command.is_some() {
+                            "Command".into()
+                        } else {
+                            s.provider.as_deref().and_then(crate::agent::Provider::parse).unwrap_or(session_provider).label().into()
+                        },
+                        status: StageStatus::Waiting,
+                        summary: "Runs when the session first pushes.".into(),
+                        findings: vec![],
+                    })
+                    .collect()
             } else {
                 run.local
                     .steps
@@ -577,7 +695,7 @@ impl WorkPanel {
         let Some(live) = &self.live else { return };
         let dir = live.launch.dir();
         let Some(mut run) = crate::work_flow::read_run(&dir) else { return };
-        crate::work_flow::clear(&dir, &run.local.sha);
+        crate::work_flow::clear(&dir, &run.local.sha, live.launch.server.as_ref());
         run.local.status = "clear".into();
         run.local.overridden = true;
         crate::work_flow::write_run(&dir, &run);
@@ -767,13 +885,22 @@ impl WorkPanel {
 
     /// Stop Claude: ends claude (Ctrl-C twice), keeping the shell and the
     /// worktree, to resume later.
-    fn stop_claude(&mut self, cx: &mut Context<Self>) {
+    fn provider(&self) -> crate::agent::Provider {
+        self.live.as_ref().map(|l| l.launch.provider).unwrap_or_else(crate::agent::default_provider)
+    }
+
+    fn esc_bytes(&self) -> &'static [u8] {
+        if self.provider() == crate::agent::Provider::Agy { b"\x1b" } else { b"\x1b[27u" }
+    }
+
+    fn stop_agent(&mut self, cx: &mut Context<Self>) {
         let Some(live) = &self.live else { return };
         let terminal = live.terminal.clone();
+        let bytes = if live.launch.provider == crate::agent::Provider::Agy { b"\x03".to_vec() } else { b"\x1b[99;5u".to_vec() };
         cx.spawn(async move |_, cx| {
-            terminal.update(cx, |t, _| t.input(b"\x1b[99;5u".to_vec()));
+            terminal.update(cx, |t, _| t.input(bytes.clone()));
             cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-            terminal.update(cx, |t, _| t.input(b"\x1b[99;5u".to_vec()));
+            terminal.update(cx, |t, _| t.input(bytes));
         })
         .detach();
     }
@@ -781,10 +908,11 @@ impl WorkPanel {
     /// Forget, after asking: the session leaves the pilot; its files stay.
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.data.folder.clone();
+        let agent = self.provider().name();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             "Forget this session?",
-            Some(&format!("Claude is ended and Gannin forgets the session. Its folder and worktrees stay at {folder} for you to remove with git worktree remove.")),
+            Some(&format!("{agent} is ended and Gannin forgets the session. Its folder and worktrees stay at {folder} for you to remove with git worktree remove.")),
             &["Forget Session", "Cancel"],
             cx,
         );
@@ -800,11 +928,12 @@ impl WorkPanel {
     /// pushed in them) and the session leaves the pilot.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.data.folder.clone();
+        let agent = self.provider().name();
         let worktrees: Vec<String> = self.data.worktrees.iter().map(|w| w.path.clone()).collect();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             "Finish this session?",
-            Some(&format!("Claude is ended, the worktrees in {folder} are removed with anything not pushed in them, and Gannin forgets the session.")),
+            Some(&format!("{agent} is ended, the worktrees in {folder} are removed with anything not pushed in them, and Gannin forgets the session.")),
             &["Finish and Remove Worktrees", "Cancel"],
             cx,
         );
@@ -949,12 +1078,12 @@ impl WorkPanel {
     fn workflow_pane(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(run) = &self.data.workflow else { return div().into_any_element() };
         let Some(stage) = run.stages.get(self.stage) else { return div().into_any_element() };
-        let caption = match stage.title.as_str() {
-            "Prepare" => "Ran once before the session started; what they wrote is in its brief.",
-            "Session" => "The Claude Code session you can talk to, in the terminal.",
-            "Local review" => "Checks the work in the worktree before it leaves this Mac. Pushing and opening the PR wait until blockers and majors are fixed or answered, and every command passes.",
-            "On the PR" => "Reviewers on the open pull request, and the bots' comments for the session to deal with.",
-            _ => "Done when the PR is open, its checks pass and the bots' comments are dealt with.",
+        let caption: String = match stage.title.as_str() {
+            "Prepare" => "Ran once before the session started; what they wrote is in its brief.".into(),
+            "Session" => format!("The {} session you can talk to, in the terminal.", self.provider().label()),
+            "Local review" => "Checks the work in the worktree before it leaves this Mac. Pushing and opening the PR wait until blockers and majors are fixed or answered, and every command passes.".into(),
+            "On the PR" => "Reviewers on the open pull request, and the bots' comments for the session to deal with.".into(),
+            _ => "Done when the PR is open, its checks pass and the bots' comments are dealt with.".into(),
         };
         let holding = stage.status == StageStatus::Holding;
         div()
@@ -989,7 +1118,7 @@ impl WorkPanel {
                         .p_2()
                         .rounded_md()
                         .bg(theme.orange().opacity(0.1))
-                        .child(div().flex_1().text_sm().child("Pushing waits for this review."))
+                        .child(div().flex_1().min_w_0().text_sm().child("Pushing waits for this review."))
                         .child(Self::button("push-anyway", "Push Anyway", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             // The gate lets this commit through; the review's
                             // findings stay for the session.
@@ -1088,12 +1217,43 @@ impl WorkPanel {
         div().flex_none().size(px(size)).rounded_full().bg(color)
     }
 
+    /// A group in the sidebar, in a well: the page's background in a
+    /// rounded, bordered box on the sidebar's tint, as the Done box is.
     fn section(title: &str, theme: &Theme) -> gpui::Div {
-        div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title.to_uppercase()))
+        div().flex().flex_col().gap_1p5().p_3().rounded_lg().bg(theme.bg).border_1().border_color(theme.border).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title.to_uppercase()))
     }
 
     fn fact(label: &str, value: impl IntoElement, theme: &Theme) -> gpui::Div {
         div().flex().flex_row().gap_3().text_sm().child(div().w(px(90.)).flex_none().text_color(theme.secondary).child(label.to_string())).child(div().flex_1().min_w_0().child(value))
+    }
+
+    /// The org whose harnesses to look in, and the issue and PRs a plan
+    /// may be linked to.
+    fn plan_items(&self) -> (String, Vec<(String, i64)>) {
+        let Some(live) = &self.live else { return (String::new(), Vec::new()) };
+        let mut items: Vec<(String, i64)> = live.launch.subject.iter().map(|s| (s.repo.clone(), s.number)).collect();
+        items.extend(self.data.prs.iter().map(|p| (p.repo.clone(), p.number)));
+        (live.launch.org.clone(), items)
+    }
+
+    /// "Plans and requirements": shown even when there are none yet, as
+    /// claude may be writing the plan.
+    fn plans_section(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let title = match &self.plans {
+            Some(plans) if !plans.is_empty() => format!("Plans and requirements · {}", plans.len()),
+            _ => "Plans and requirements".into(),
+        };
+        let section = Self::section(&title, theme);
+        match &self.plans {
+            None => section.child(div().text_sm().text_color(theme.secondary).child("Looking in the harness")),
+            Some(plans) if plans.is_empty() => section.child(
+                div().text_sm().text_color(theme.secondary).child(format!(
+                    "None in the harness yet. A plan {} commits there shows here once the harness is fetched again.",
+                    self.provider().name()
+                )),
+            ),
+            Some(plans) => section.children(crate::harness::plan_rows("work-plan", plans, theme, cx)),
+        }
     }
 
     fn file_count(&self) -> usize {
@@ -1153,7 +1313,7 @@ impl WorkPanel {
                                             this.ask_away = false;
                                             cx.notify();
                                         }))
-                                        .child("Claude is asking"),
+                                        .child(format!("{} is asking", self.provider().name())),
                                 ),
                             )
                         } else {
@@ -1166,9 +1326,12 @@ impl WorkPanel {
     }
 
     fn mock_terminal_lines(&self) -> Vec<String> {
+        let agent = self.live.as_ref().map(|l| l.launch.provider).unwrap_or_default();
+        let label = agent.label();
+        let cmd = agent.binary();
         match self.data.state {
-            WorkState::Starting => vec!["Cloning acme/api into projects/api".into(), "Making the worktree issue-412-retry-webhooks".into(), "Starting claude".into()],
-            WorkState::Exited => vec!["> The PR is open and its checks pass.".into(), "".into(), "Claude Code has exited. This shell is in the harness; run claude --resume to go on.".into()],
+            WorkState::Starting => vec!["Cloning acme/api into projects/api".into(), "Making the worktree issue-412-retry-webhooks".into(), format!("Starting {cmd}")],
+            WorkState::Exited => vec!["> The PR is open and its checks pass.".into(), "".into(), format!("{label} has exited. This shell is in the harness; run {cmd} --resume to go on.")],
             _ => vec![
                 "> Work on acme/api#412: Retry failed webhooks with backoff".into(),
                 "".into(),
@@ -1179,7 +1342,7 @@ impl WorkPanel {
                 "⏺ Bash(cargo test webhooks)".into(),
                 "  ⎿  test result: ok. 14 passed".into(),
                 "".into(),
-                "(Claude's terminal shows here in a real session.)".into(),
+                format!("({label}'s terminal shows here in a real session.)"),
             ],
         }
     }
@@ -1187,6 +1350,7 @@ impl WorkPanel {
     fn composer_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.data.state;
         let running = state.running();
+        self.shortcuts.update(cx, |bar, cx| bar.set_enabled(running && self.live.is_some(), cx));
         let gauge_tint = if self.data.context > 0.85 {
             theme.critical()
         } else if self.data.context > 0.7 {
@@ -1224,10 +1388,11 @@ impl WorkPanel {
                     }))
                     .child(self.composer.clone()),
             )
+            .child(self.shortcuts.clone())
             .child(Self::button("work-send", "Send", false, running, theme).when(running, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(window, cx)))))
             .child(Self::button("work-stop", "Stop", false, state == WorkState::Working, theme).when(state == WorkState::Working, |b| {
-                // Esc stops claude mid-turn, to say something else.
-                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\x1b[27u", cx)))
+                // Esc stops the agent mid-turn, to say something else.
+                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx)))
             }))
             .when_some(self.data.last_check, |d, passed| {
                 d.child(div().flex_none().text_xs().text_color(if passed { theme.good() } else { theme.critical() }).child(if passed { "Passed" } else { "Failed" }))
@@ -1266,15 +1431,16 @@ impl WorkPanel {
                 cx.notify();
             }))
             .child("Answer in Terminal");
+        let agent = self.provider().name();
         match ask {
             Ask::Permission { tool, text, choices } => {
                 let title = match tool.as_str() {
-                    "Bash" => "Claude wants to run a command".to_string(),
-                    "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "Claude wants to change a file".to_string(),
-                    "WebFetch" | "WebSearch" => "Claude wants to go online".to_string(),
-                    "ExitPlanMode" => "Claude wants to leave planning and start making changes".to_string(),
-                    "" => "Claude needs your permission".to_string(),
-                    other => format!("Claude wants to use {other}"),
+                    "Bash" => format!("{agent} wants to run a command"),
+                    "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => format!("{agent} wants to change a file"),
+                    "WebFetch" | "WebSearch" => format!("{agent} wants to go online"),
+                    "ExitPlanMode" => format!("{agent} wants to leave planning and start making changes"),
+                    "" => format!("{agent} needs your permission"),
+                    other => format!("{agent} wants to use {other}"),
                 };
                 card.child(
                     div()
@@ -1283,7 +1449,7 @@ impl WorkPanel {
                         .items_center()
                         .gap_2()
                         .child(Self::dot(orange, 10.))
-                        .child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(away),
                 )
                 .child(div().p_2().rounded_md().bg(theme.bg).font_family("SF Mono").text_sm().child(text.clone()))
@@ -1295,7 +1461,7 @@ impl WorkPanel {
                         .gap_2()
                         // The terminal's own choices, each picked by its digit;
                         // without them, Allow (Return) and Deny (Esc).
-                        .child(Self::button("perm-deny", "Deny", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\x1b[27u", cx))))
+                        .child(Self::button("perm-deny", "Deny", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(this.esc_bytes(), cx))))
                         .map(|row| {
                             if choices.is_empty() {
                                 row.child(Self::button("perm-allow", "Allow", true, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keys(b"\r", cx))))
@@ -1312,7 +1478,7 @@ impl WorkPanel {
             }
             Ask::Questions(questions) => {
                 let answered = self.picked.iter().filter(|p| !p.is_empty()).count();
-                let title = if questions.len() == 1 { "Claude is asking".to_string() } else { format!("Claude has {} questions", questions.len()) };
+                let title = if questions.len() == 1 { format!("{agent} is asking") } else { format!("{agent} has {} questions", questions.len()) };
                 card.child(
                     div()
                         .flex()
@@ -1320,7 +1486,7 @@ impl WorkPanel {
                         .items_center()
                         .gap_2()
                         .child(Self::dot(orange, 10.))
-                        .child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(away),
                 )
                 .children(questions.iter().enumerate().map(|(qi, q)| {
@@ -1332,18 +1498,21 @@ impl WorkPanel {
                             div()
                                 .flex()
                                 .flex_row()
-                                .items_center()
+                                .items_start()
                                 .gap_2()
-                                .child(div().px_1p5().rounded_full().text_xs().bg(orange.opacity(0.2)).child(q.header.clone()))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(q.question.clone()))
-                                .when(q.multi, |d| d.child(div().text_xs().text_color(theme.secondary).child("Pick any"))),
+                                .when(!q.header.is_empty(), |d| d.child(div().flex_none().mt(px(2.)).px_1p5().rounded_full().text_xs().bg(orange.opacity(0.2)).child(q.header.clone())))
+                                .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(q.question.clone()))
+                                .when(q.multi, |d| d.child(div().flex_none().mt(px(2.)).text_xs().text_color(theme.secondary).child("Pick any"))),
                         )
+                        // Short options side by side as cards; long ones (Antigravity's
+                        // carry their reasoning in the label) a row each, full width.
                         .child(div().flex().flex_row().flex_wrap().gap_2().children(q.options.iter().enumerate().map(|(oi, (label, desc, recommended))| {
+                            let long = q.options.iter().any(|(label, _, _)| label.chars().count() > 48);
                             let on = self.picked.get(qi).is_some_and(|p| p.contains(&oi));
                             let multi = q.multi;
                             div()
                                 .id(SharedString::from(format!("opt-{qi}-{oi}")))
-                                .w(px(240.))
+                                .map(|d| if long { d.w_full() } else { d.w(px(240.)) })
                                 .p_2()
                                 .rounded_lg()
                                 .cursor_pointer()
@@ -1368,13 +1537,13 @@ impl WorkPanel {
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .items_center()
+                                        .items_start()
                                         .gap_1p5()
-                                        .child(div().text_color(if on { theme.selected } else { theme.secondary }).child(if on { "◉" } else { "○" }))
-                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
-                                        .when(*recommended, |d| d.child(div().text_xs().text_color(theme.selected).child("Recommended"))),
+                                        .child(div().flex_none().text_color(if on { theme.selected } else { theme.secondary }).child(if on { "◉" } else { "○" }))
+                                        .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
+                                        .when(*recommended, |d| d.child(div().flex_none().mt(px(2.)).text_xs().text_color(theme.selected).child("Recommended"))),
                                 )
-                                .child(div().text_sm().text_color(theme.secondary).child(desc.clone()))
+                                .when(!desc.is_empty(), |d| d.child(div().text_sm().text_color(theme.secondary).child(desc.clone())))
                         })))
                 }))
                 .child(
@@ -1383,7 +1552,7 @@ impl WorkPanel {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().text_sm().text_color(theme.secondary).child(if answered == questions.len() {
+                        .child(div().flex_1().min_w_0().text_sm().text_color(theme.secondary).child(if answered == questions.len() {
                             "Ready to send.".to_string()
                         } else {
                             format!("{answered} of {} answered. Any left go as \"your call\".", questions.len())
@@ -1473,8 +1642,8 @@ impl WorkPanel {
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p_4()
+            .gap_3()
+            .p_3()
             .when(all_merged || stale, |el| {
                 // A neutral box with an edge in its colour: green when done.
                 let edge = if all_merged { theme.good() } else { theme.secondary };
@@ -1491,6 +1660,7 @@ impl WorkPanel {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .p_3()
                                 .flex()
                                 .flex_col()
@@ -1505,8 +1675,12 @@ impl WorkPanel {
                         ),
                 )
             })
-            // The pull requests first: where the work stands.
-            .when(!d.prs.is_empty(), |el| el.child(Self::section("Pull requests", theme).child(self.pr_cards(theme, cx))))
+            // Your notes and todos about the issue, where they won't be missed.
+            .when_some(crate::links::from_input(&d.issue_url), |el, link| el.child(div().p_3().rounded_lg().bg(theme.bg).border_1().border_color(theme.border).child(crate::note_editor::linked_section(&link, Some(&self.linked_todo), theme, cx))))
+            // The plans first: how far the work has got against them.
+            .when(self.live.is_some() && !d.reference.is_empty(), |el| el.child(self.plans_section(theme, cx)))
+            // Then the pull requests: where the work stands.
+            .when(!d.prs.is_empty(), |el| el.child(Self::section(&format!("Pull requests · {}", d.prs.len()), theme).child(self.pr_filters(theme, cx)).child(self.pr_cards(theme, cx))))
             .child(
                 Self::section("Issue", theme)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(d.title.clone()))
@@ -1523,44 +1697,43 @@ impl WorkPanel {
                     })
                     .child(markdown("work-issue-body", &d.issue_body, theme)),
             )
-            .child(
-                Self::section("Claude Code", theme)
-                    .child(Self::fact("State", div().flex().flex_row().items_center().gap_1p5().child(Self::dot(state.tint(theme), 8.)).child(state.label()), theme))
+            .child({
+                let provider = self.provider();
+                let name = provider.name();
+                let cmd = provider.binary();
+                Self::section(provider.label(), theme)
+                    .child(Self::fact("State", div().flex().flex_row().items_center().gap_1p5().child(Self::dot(state.tint(theme), 8.)).child(state.label_for(provider)), theme))
                     .child(Self::fact("Branch", div().font_family("SF Mono").text_xs().truncate().child(d.branch.clone()), theme))
                     .child(Self::fact("Worktree", div().text_xs().truncate().child(d.folder.clone()), theme))
-                    .when(!d.prs.is_empty(), |el| {
-                        el.child(Self::fact(
-                            "Pull request",
-                            div().flex().flex_col().children(d.prs.iter().map(|p| div().text_color(theme.selected).child(format!("{}#{}", p.repo.rsplit('/').next().unwrap_or(&p.repo), p.number)))),
-                            theme,
-                        ))
-                    })
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap_2()
                             .pt_1()
-                            .child(Self::button("work-finder", "Show in Finder", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, _| {
-                                let _ = std::process::Command::new("open").arg(&this.data.folder).spawn();
+                            .child(Self::button("work-finder", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Files" }, false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.open_with_system(std::path::Path::new(&this.data.folder));
                             })))
-                            .child(Self::button("work-stop-resume", if state.running() { "Stop Claude" } else { "Resume" }, false, true, theme).on_click(cx.listener(
+                            .child(Self::button("work-stop-resume", if state.running() { format!("Stop {name}") } else { "Resume".into() }, false, true, theme).on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     if state.running() {
-                                        this.stop_claude(cx)
+                                        this.stop_agent(cx)
                                     } else {
                                         cx.emit(WorkEvent::Resume)
                                     }
                                 },
                             )))
+                            .when(!state.running() && self.live.as_ref().is_some_and(|l| l.launch.server.is_none()), |d| {
+                                d.child(Self::button("work-move", "Move to Server", false, true, theme).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(WorkEvent::MoveToServer))))
+                            })
                             .child(Self::button("work-forget", "Forget", false, true, theme).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.forget(window, cx)))),
                     )
                     .child(div().text_xs().text_color(theme.secondary).child(if state.running() {
-                        "Stop Claude ends it and keeps the worktree, to resume later. Forget ends claude and takes the session out of Gannin; its files stay."
+                        format!("Stop {name} ends it and keeps the worktree, to resume later. Forget ends {name} and takes the session out of Gannin; its files stay.")
                     } else {
-                        "Resume starts claude again where the conversation left off. Forget takes the session out of Gannin; its files stay."
-                    })),
-            )
+                        format!("Resume starts {cmd} again where the conversation left off. Move to Server takes it, its worktrees and the conversation to the window's server, to resume there. Forget takes the session out of Gannin; its files stay.")
+                    }))
+            })
     }
 
     fn changes_pane(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1573,7 +1746,10 @@ impl WorkPanel {
                 .items_center()
                 .gap_2()
                 .child(div().font_weight(FontWeight::MEDIUM).child("No worktrees yet"))
-                .child(div().text_sm().text_center().text_color(theme.secondary).child("Claude adds a worktree for each repo the issue touches, and what it changes shows here as it works."))
+                .child(div().text_sm().text_center().text_color(theme.secondary).child(format!(
+                    "{} adds a worktree for each repo the issue touches, and what it changes shows here as it works.",
+                    self.provider().name()
+                )))
                 .into_any_element();
         }
         let uncommitted = self.uncommitted;
@@ -1632,7 +1808,7 @@ impl WorkPanel {
                             .gap_2()
                             .px_1()
                             .pb_1()
-                            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(w.name.clone()))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(w.name.clone()))
                             .child(div().text_xs().text_color(pushed.1).child(pushed.0))
                             .when(!uncommitted, |d| d.child(div().text_xs().text_color(theme.tertiary).child(format!("against {}", w.base)))),
                     )
@@ -1694,138 +1870,228 @@ impl WorkPanel {
             .into_any_element()
     }
 
-    /// The session's pull requests, one compact card each: state and
-    /// title on a line; review, checks and conflicts on the next; then
-    /// what's failing and the feedback to send, when there is any.
+    /// Above the pull requests: one menu of their states with counts, any
+    /// number of them picked (none picked is all); Refresh; Hide comments.
+    fn pr_filters(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        const STATES: [(PrState, &str); 4] = [(PrState::Open, "Open"), (PrState::Draft, "Draft"), (PrState::Merged, "Merged"), (PrState::Closed, "Closed")];
+        let prs = &self.data.prs;
+        let chip = |id: SharedString, label: String, on: bool| {
+            div()
+                .id(id)
+                .px_1p5()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if on { theme.fg } else { theme.secondary })
+                .when(on, |d| d.bg(theme.row_selected))
+                .hover(|s| s.bg(theme.row_selected))
+                .child(label)
+        };
+        let item = |id: SharedString, label: String, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.row_selected))
+                .child(div().w(px(10.)).child(if on { "✓" } else { "" }))
+                .child(label)
+        };
+        let picked = self.pr_states.clone();
+        let open_menu = self.state_menu;
+        let label = if picked.is_empty() {
+            format!("All {} ▾", prs.len())
+        } else {
+            let names: Vec<&str> = STATES.iter().filter(|(s, _)| picked.contains(s)).map(|(_, l)| *l).collect();
+            let n = prs.iter().filter(|p| picked.contains(&p.state)).count();
+            format!("{} {n} ▾", names.join(", "))
+        };
+        let hide_items = self.pr_hide_items;
+        let refreshing = self.pr_refreshing;
+        let any_items = prs.iter().any(|p| p.state == PrState::Open && (!p.failed.is_empty() || !p.feedback.is_empty()));
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            // On mouse down, as the menu's outside click is: both see the
+            // same open state, so a click on this closes it rather than
+            // closing and opening it again.
+            .child(chip("pr-state-menu".into(), label, open_menu || !picked.is_empty()).on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.state_menu = !open_menu;
+                    cx.notify();
+                }),
+            ))
+            .child(div().flex_1())
+            .child(
+                chip("pr-refresh".into(), if refreshing { "Refreshing".into() } else { "Refresh".into() }, false)
+                    .when(!refreshing, |c| {
+                        c.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.pr_refreshing = true;
+                            cx.notify();
+                        }))
+                    })
+                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Read the PRs from GitHub now. They're read every minute anyway.".into())).into()),
+            )
+            .when(any_items || hide_items, |d| {
+                d.child(chip("pr-hide-items".into(), "Hide comments".into(), hide_items).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pr_hide_items = !hide_items;
+                    cx.notify();
+                })))
+            })
+            .when(open_menu, |d| {
+                // Deferred so it paints over the PR rows that follow it.
+                d.child(
+                    gpui::deferred(
+                        div()
+                            .id("pr-state-list")
+                            .absolute()
+                            .top(px(22.))
+                            .left_0()
+                            .min_w(px(170.))
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.popover)
+                            .shadow_md()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                                this.state_menu = false;
+                                cx.notify();
+                            }))
+                            .child(item("pr-state-all".into(), format!("All {}", prs.len()), picked.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.pr_states.clear();
+                                cx.notify();
+                            })))
+                            .child(div().my_1().h(px(1.)).bg(theme.border))
+                            .children(STATES.iter().filter_map(|&(state, name)| {
+                                let n = prs.iter().filter(|p| p.state == state).count();
+                                (n > 0).then(|| {
+                                    item(SharedString::from(format!("pr-state-{name}")), format!("{name} {n}"), picked.contains(&state)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Some(at) = this.pr_states.iter().position(|s| *s == state) {
+                                            this.pr_states.remove(at);
+                                        } else {
+                                            this.pr_states.push(state);
+                                        }
+                                        cx.notify();
+                                    }))
+                                })
+                            })),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+
+    /// Sends what's ticked under a PR: its failing checks (when that line's
+    /// ticked) and the comments ticked, each as claude's message for it.
+    fn send_ticked(&mut self, number: i64, cx: &mut Context<Self>) {
+        let failures = self.ticked.contains(&(number, FAILURES));
+        let comments = self.ticked.iter().any(|(n, i)| *n == number && *i != FAILURES);
+        if failures {
+            self.send_failures(number, cx);
+        }
+        if comments {
+            self.send_feedback(number, cx);
+        }
+        self.ticked.retain(|(n, _)| *n != number);
+        cx.notify();
+    }
+
+    /// The session's PRs, a line each: the status as the Pull Requests
+    /// table's pill, repo and number, title, and its checks as one mark.
+    /// Open ones first; merged and closed folded beneath unless picked.
+    /// Under an open one, what needs acting on, a line each with a box to
+    /// tick (its failing checks, each comment), and one Send for them.
     fn pr_cards(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let d = &self.data;
         let running = d.state.running();
         let auto = self.auto_feedback;
         let any_open = d.prs.iter().any(|p| p.state == PrState::Open);
+        let shown: Vec<&WorkPr> = d.prs.iter().chain(&d.linked).filter(|p| self.pr_states.is_empty() || self.pr_states.contains(&p.state)).collect();
+        let ended = |p: &WorkPr| matches!(p.state, PrState::Merged | PrState::Closed);
+        // With no state picked, the ended ones fold under the rest.
+        let folding = self.pr_states.is_empty();
+        let mut active: Vec<&WorkPr> = shown.iter().copied().filter(|p| !folding || !ended(p)).collect();
+        let done: Vec<&WorkPr> = if folding { shown.iter().copied().filter(|p| ended(p)).collect() } else { Vec::new() };
+        // What each needs first, from stacked branches and written links.
+        let nodes: Vec<crate::pr_deps::Node> = d.prs.iter().chain(&d.linked).map(|p| crate::pr_deps::Node { key: (p.repo.clone(), p.number), base: p.base.clone(), head: p.head.clone(), needs: p.needs.clone() }).collect();
+        let deps = crate::pr_deps::graph(&nodes);
+        let mut depth: std::collections::HashMap<(String, i64), usize> = Default::default();
+        if !deps.is_empty() {
+            // What has to merge first on top, what needs it under it.
+            let keys: Vec<crate::pr_deps::Key> = active.iter().map(|p| (p.repo.clone(), p.number)).collect();
+            let ordered = crate::pr_deps::order(&keys, &deps);
+            for &(i, d) in &ordered {
+                depth.insert((active[i].repo.clone(), active[i].number), d);
+            }
+            active = ordered.into_iter().map(|(i, _)| active[i]).collect();
+        }
+        let ended_open = self.ended_open;
+        let merged_n = done.iter().filter(|p| p.state == PrState::Merged).count();
+        let fold_label = match (merged_n, done.len() - merged_n) {
+            (m, 0) => format!("{m} merged"),
+            (0, c) => format!("{c} closed"),
+            (m, c) => format!("{m} merged, {c} closed"),
+        };
+        let mut list: Vec<gpui::AnyElement> = Vec::new();
+        let rows = |prs: Vec<&WorkPr>, list: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>| {
+            // The last row at each depth, so a row knows the one it hangs under.
+            let mut at_depth: Vec<crate::pr_deps::Key> = Vec::new();
+            for pr in prs {
+                let needs = deps.get(&(pr.repo.clone(), pr.number)).cloned().unwrap_or_default();
+                let d = depth.get(&(pr.repo.clone(), pr.number)).copied().unwrap_or(0);
+                at_depth.truncate(d);
+                let above = at_depth.clone();
+                if at_depth.len() == d {
+                    at_depth.push((pr.repo.clone(), pr.number));
+                }
+                list.push(self.pr_line(pr, &needs, &above, d, running, theme, cx));
+            }
+        };
+        rows(active, &mut list, cx);
+        if !done.is_empty() {
+            list.push(
+                div()
+                    .id("pr-ended-fold")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(theme.secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.fg))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.ended_open = !ended_open;
+                        cx.notify();
+                    }))
+                    .child(div().w(px(10.)).child(if ended_open { "▾" } else { "▸" }))
+                    .child(fold_label)
+                    .into_any_element(),
+            );
+            if ended_open {
+                rows(done, &mut list, cx);
+            }
+        }
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .children(d.prs.iter().map(|pr| {
-                let (state, tint) = match pr.state {
-                    PrState::Open => ("Open", theme.good()),
-                    PrState::Draft => ("Draft", theme.secondary),
-                    PrState::Merged => ("Merged", gpui::rgb(0xA259FF).into()),
-                    PrState::Closed => ("Closed", theme.secondary),
-                };
-                let review = match pr.review.as_deref() {
-                    Some("APPROVED") => Some(("Approved", theme.good())),
-                    Some("CHANGES_REQUESTED") => Some(("Changes requested", theme.orange())),
-                    Some(_) => Some(("Review required", theme.secondary)),
-                    None => None,
-                };
-                let open = pr.state == PrState::Open;
-                let number = pr.number;
-                let ticked: Vec<usize> = self.ticked.iter().filter(|(n, _)| *n == number).map(|(_, i)| *i).collect();
-                let count = |n: usize, mark: &'static str, tint: Hsla| (n > 0).then(|| div().flex().flex_row().gap_0p5().text_color(tint).child(mark).child(n.to_string()));
-                let name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .p(px(10.))
-                    .rounded_lg()
-                    .bg(theme.bg)
-                    .border_1()
-                    .border_color(if open && (pr.conflicts || !pr.failed.is_empty()) { theme.critical().opacity(0.5) } else { theme.border })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(Self::dot(tint, 8.))
-                            .child(div().flex_none().text_sm().text_color(theme.secondary).child(format!("{name}#{number}")))
-                            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(pr.title.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .text_xs()
-                            .child(div().text_color(tint).child(state))
-                            .when_some(review.filter(|_| open), |d, (label, tint)| d.child(div().text_color(tint).child(label)))
-                            .when(open && pr.conflicts, |d| d.child(div().text_color(theme.critical()).child("Conflicts")))
-                            .child(div().flex_1())
-                            .children(count(pr.passed, "✓", theme.good()))
-                            .children(count(pr.failed.len(), "✕", theme.critical()))
-                            .children(count(pr.pending.len(), "◷", theme.orange()))
-                            .when(pr.passed + pr.failed.len() + pr.pending.len() == 0, |d| d.child(div().text_color(theme.tertiary).child("No checks"))),
-                    )
-                    .when(open && !pr.failed.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_x_2()
-                                .gap_y_1()
-                                .text_xs()
-                                .child(div().text_color(theme.critical()).child(pr.failed.join(", ")))
-                                .child(div().flex_1())
-                                .when(pr.failures_sent, |d| d.child(div().text_color(theme.secondary).child("Sent")))
-                                .child(Self::button(format!("send-failures-{number}"), "Send to Claude", false, running, theme).text_xs().when(running, |b| {
-                                    b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_failures(number, cx)))
-                                })),
-                        )
-                    })
-                    .when(open && !pr.feedback.is_empty(), |d| {
-                        d.children(pr.feedback.iter().enumerate().map(|(i, f)| {
-                            let on = ticked.contains(&i);
-                            div()
-                                .id(SharedString::from(format!("fb-{number}-{i}")))
-                                .flex()
-                                .flex_row()
-                                .items_start()
-                                .gap_2()
-                                .p_1p5()
-                                .rounded_md()
-                                .bg(theme.tile)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if let Some(at) = this.ticked.iter().position(|t| *t == (number, i)) {
-                                        this.ticked.remove(at);
-                                    } else {
-                                        this.ticked.push((number, i));
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(div().mt_0p5().size(px(13.)).flex_none().rounded(px(3.)).border_1().border_color(if on { theme.selected } else { theme.secondary }).when(on, |d| d.bg(theme.selected)).flex().items_center().justify_center().text_xs().text_color(theme.on_selected).child(if on { "✓" } else { "" }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .gap_1p5()
-                                                .child(div().font_weight(FontWeight::MEDIUM).child(format!("@{}", f.author)))
-                                                .when_some(f.location.clone(), |d, l| d.child(div().truncate().font_family("SF Mono").text_color(theme.secondary).child(l)))
-                                                .when_some(f.verdict.clone(), |d, v| d.child(div().text_color(theme.orange()).child(v)))
-                                                .when(f.sent, |d| d.child(div().text_color(theme.secondary).child("Sent"))),
-                                        )
-                                        .child(div().truncate().text_sm().text_color(if f.sent { theme.secondary } else { theme.fg }).child(summary_line(&f.body))),
-                                )
-                        }))
-                        .child(div().flex().flex_row().justify_end().child(Self::button(
-                            format!("send-fb-{number}"),
-                            if ticked.is_empty() { "Send to Claude".to_string() } else { format!("Send {} to Claude", ticked.len()) },
-                            true,
-                            running && !ticked.is_empty(),
-                            theme,
-                        ).text_xs().when(running && !ticked.is_empty(), |b| b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_feedback(number, cx))))))
-                    })
-            }))
+            .gap_0p5()
+            .when(shown.is_empty(), |d| d.child(div().text_sm().text_color(theme.secondary).child("None with these filters.")))
+            .children(list)
             .when(any_open, |d| {
                 d.child(
                     div()
@@ -1834,6 +2100,7 @@ impl WorkPanel {
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .pt_2()
                         .text_xs()
                         .text_color(theme.secondary)
                         .cursor_pointer()
@@ -1847,20 +2114,303 @@ impl WorkPanel {
                             cx.notify();
                         }))
                         .child(div().size(px(13.)).rounded(px(3.)).border_1().border_color(if auto { theme.selected } else { theme.secondary }).when(auto, |d| d.bg(theme.selected)).flex().items_center().justify_center().text_color(theme.on_selected).child(if auto { "✓" } else { "" }))
-                        .child("Send new feedback to Claude"),
+                        .child(format!("Send new feedback to {}", self.provider().name())),
                 )
             })
     }
 
+    /// How far the work's PRs have got, for its tab: changes requested on
+    /// any open one first, then merged once every one is (closed ones
+    /// aside), approved once every one still open is approved and none is
+    /// a draft.
+    pub fn outcome(&self) -> Option<crate::session::Outcome> {
+        let prs: Vec<&WorkPr> = self.data.prs.iter().filter(|p| p.state != PrState::Closed).collect();
+        if prs.is_empty() {
+            None
+        } else if prs.iter().any(|p| p.state == PrState::Open && p.review.as_deref() == Some("CHANGES_REQUESTED")) {
+            Some(crate::session::Outcome::ChangesRequested)
+        } else if prs.iter().all(|p| p.state == PrState::Merged) {
+            Some(crate::session::Outcome::Merged)
+        } else if prs.iter().all(|p| p.state == PrState::Merged || (p.state == PrState::Open && p.review.as_deref() == Some("APPROVED"))) {
+            Some(crate::session::Outcome::Approved)
+        } else {
+            None
+        }
+    }
+
+    /// One PR's line, and under it (open) what needs acting on.
+    /// The status of a PR as the Pull Requests table words and colours it.
+    fn pr_status(pr: &WorkPr, theme: &Theme) -> (&'static str, Hsla) {
+        match pr.state {
+            PrState::Merged => ("Merged", theme.slot(6)),
+            PrState::Closed => ("Closed", theme.critical()),
+            PrState::Draft => ("Draft", theme.secondary),
+            PrState::Open => match pr.review.as_deref() {
+                Some("APPROVED") => ("Approved", theme.good()),
+                Some("CHANGES_REQUESTED") => ("Changes requested", theme.orange()),
+                Some(_) => ("In review", theme.blue()),
+                None => ("Open", theme.good()),
+            },
+        }
+    }
+
+    /// Why a PR shouldn't merge yet, or shouldn't have: it merged, or is
+    /// approved, while something it needs is still open. Shown as a warning
+    /// mark on its line, so it counts what the tree's indent already says.
+    fn wait_warning(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key]) -> Option<&'static str> {
+        let waiting = needs.iter().any(|key| self.data.prs.iter().chain(&self.data.linked).find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key)).is_none_or(|dep| dep.state != PrState::Merged));
+        match pr.state {
+            PrState::Merged if waiting => Some("Merged before what it needs"),
+            PrState::Open if waiting && pr.review.as_deref() == Some("APPROVED") => Some("Approved, but wait for what it needs"),
+            _ => None,
+        }
+    }
+
+    /// What a PR needs merged first, each in its status's colour: "Needs
+    /// mono#1630 · Draft", or "After mono#1630" once merged. `above` is the
+    /// chain of rows it hangs under in the tree: those get no chip, as the
+    /// indent already says it.
+    fn needs_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: &[crate::pr_deps::Key], theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if needs.is_empty() {
+            return None;
+        }
+        let mut row = div().flex().flex_row().flex_wrap().items_center().gap_1().text_xs();
+        let mut chips = 0;
+        for (n, key) in needs.iter().enumerate() {
+            let listed = self.data.prs.iter().chain(&self.data.linked).find(|p| crate::pr_deps::same(&(p.repo.clone(), p.number), key));
+            let short = format!("{}#{}", key.0.rsplit('/').next().unwrap_or(&key.0), key.1);
+            let (text, tint) = match listed {
+                Some(dep) if dep.state == PrState::Merged => (format!("After {short} ✓"), theme.slot(6)),
+                Some(dep) => {
+                    let (status, tint) = Self::pr_status(dep, theme);
+                    (format!("Needs {short} · {status}"), tint)
+                }
+                None => (format!("Needs {short}"), theme.secondary),
+            };
+            if above.iter().any(|a| crate::pr_deps::same(a, key)) {
+                continue;
+            }
+            chips += 1;
+            let opened = crate::prs::PrItem::stub("", &key.0, key.1, "", &format!("https://github.com/{}/pull/{}", key.0, key.1));
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("needs-{}-{n}", pr.number)))
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(tint.opacity(0.5))
+                    .text_color(tint)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.row_selected))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::OpenPull(opened.clone()))))
+                    .child(text),
+            );
+        }
+        (chips > 0).then(|| row.into_any_element())
+    }
+
+    fn pr_line(&self, pr: &WorkPr, needs: &[crate::pr_deps::Key], above: &[crate::pr_deps::Key], depth: usize, running: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let number = pr.number;
+        let open = pr.state == PrState::Open;
+        // The status as the Pull Requests table words and colours it.
+        let (label, tint) = Self::pr_status(pr, theme);
+        let pill = div().flex_none().px_1p5().rounded_sm().text_xs().border_1().border_color(tint).text_color(tint).child(label);
+        // The checks as one mark: failing first, then running, then passed.
+        let checks = if !pr.failed.is_empty() {
+            Some(("✕", pr.failed.len(), theme.critical()))
+        } else if !pr.pending.is_empty() {
+            Some(("◷", pr.pending.len(), theme.orange()))
+        } else if pr.passed > 0 {
+            Some(("✓", pr.passed, theme.good()))
+        } else {
+            None
+        };
+        let name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
+        let warning = self.wait_warning(pr, needs);
+        // Not the session's own: in the tree for the chain, with nothing to act on.
+        let linked = self.data.linked.iter().any(|p| p.repo == pr.repo && p.number == number);
+        // It opens in its drawer, as a PR does everywhere else; the drawer
+        // has Open PR and Open on GitHub.
+        let opened = crate::prs::PrItem::stub("", &pr.repo, number, &pr.title, &format!("https://github.com/{}/pull/{number}", pr.repo));
+        let head = div()
+            .id(("work-pr-open", number as usize))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .py_0p5()
+            .text_sm()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(crate::pull_page::OpenPull(opened.clone()))))
+            .child(pill)
+            .child(div().flex_none().text_color(theme.secondary).child(format!("{name}#{number}")))
+            .child(div().flex_1().min_w_0().truncate().when(linked, |t| t.text_color(theme.secondary)).child(pr.title.clone()))
+            .when(linked, |d| {
+                d.child(
+                    div()
+                        .id(("work-pr-linked", number as usize))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.tertiary)
+                        .child("not this session's")
+                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Opened elsewhere, but in this stack: a PR here needs it, and it needs one here.".into())).into()),
+                )
+            })
+            .when_some(warning, |d, tip| {
+                d.child(
+                    div()
+                        .id(("work-pr-wait", number as usize))
+                        .flex_none()
+                        .child(gpui::svg().path("icons/warning.svg").size(px(14.)).text_color(theme.orange()))
+                        .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.to_string())).into()),
+                )
+            })
+            .when(open && pr.conflicts, |d| d.child(div().flex_none().text_xs().text_color(theme.critical()).child("Conflicts")))
+            .when_some(checks, |d, (mark, n, tint)| d.child(div().flex_none().flex().flex_row().gap_0p5().text_xs().text_color(tint).child(mark).child(n.to_string())));
+        // What to act on: the failing checks as one line, then each comment.
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let ticked_n = self.ticked.iter().filter(|(n, _)| *n == number).count();
+        let tick_box = |on: bool| div().flex_none().size(px(13.)).rounded(px(3.)).border_1().border_color(if on { theme.selected } else { theme.secondary }).when(on, |d| d.bg(theme.selected)).flex().items_center().justify_center().text_xs().text_color(theme.on_selected).child(if on { "✓" } else { "" });
+        let toggle_tick = move |key: usize| {
+            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if let Some(at) = this.ticked.iter().position(|t| *t == (number, key)) {
+                    this.ticked.remove(at);
+                } else {
+                    this.ticked.push((number, key));
+                }
+                cx.notify();
+            }
+        };
+        if open && !pr.failed.is_empty() {
+            let on = self.ticked.contains(&(number, FAILURES));
+            items.push(
+                div()
+                    .id(SharedString::from(format!("fail-{number}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(toggle_tick(FAILURES)))
+                    .child(tick_box(on))
+                    .child(div().flex_none().text_color(theme.critical()).child("✕"))
+                    .child(div().flex_1().min_w_0().truncate().text_color(if pr.failures_sent { theme.secondary } else { theme.fg }).child(format!("Failing: {}", pr.failed.join(", "))))
+                    .when(pr.failures_sent, |d| d.child(div().flex_none().text_color(theme.tertiary).child("Sent")))
+                    .into_any_element(),
+            );
+        }
+        if open {
+            for (i, f) in pr.feedback.iter().enumerate() {
+                let on = self.ticked.contains(&(number, i));
+                let full = self.expanded.contains(&(number, i));
+                let file = f.location.as_deref().map(|l| l.rsplit('/').next().unwrap_or(l).to_string());
+                let lead = match &file {
+                    Some(file) => format!("@{} {file}: ", f.author),
+                    None => format!("@{}: ", f.author),
+                };
+                items.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().id(SharedString::from(format!("fb-tick-{number}-{i}"))).mt_0p5().cursor_pointer().on_click(cx.listener(toggle_tick(i))).child(tick_box(on)))
+                        .child(gpui::svg().path("icons/chat.svg").mt_0p5().size(px(12.)).flex_none().text_color(theme.secondary))
+                        .child(
+                            // A click opens it to its full text, and closes it.
+                            div()
+                                .id(SharedString::from(format!("fb-{number}-{i}")))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .text_color(if f.sent { theme.secondary } else { theme.fg })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if !this.expanded.remove(&(number, i)) {
+                                        this.expanded.insert((number, i));
+                                    }
+                                    cx.notify();
+                                }))
+                                .map(|d| {
+                                    if full {
+                                        d.child(div().font_weight(FontWeight::MEDIUM).child(format!("{lead}{}", f.verdict.clone().unwrap_or_default())))
+                                            .when_some(f.location.clone(), |d, l| d.child(div().font_family("SF Mono").text_color(theme.secondary).child(l)))
+                                            .child(div().pt_0p5().child(f.body.clone()))
+                                    } else {
+                                        d.truncate().child(format!("{lead}{}", summary_line(&f.body)))
+                                    }
+                                }),
+                        )
+                        .when(f.sent, |d| d.child(div().flex_none().text_color(theme.tertiary).child("Sent")))
+                        .into_any_element(),
+                );
+            }
+        }
+        if self.pr_hide_items || linked {
+            items.clear();
+        }
+        let has_items = !items.is_empty();
+        let needs_line = self.needs_line(pr, needs, above, theme, cx);
+        // Under what it needs, joined to it.
+        let line = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(head)
+            .children(needs_line)
+            .when(has_items, |d| {
+                d.child(
+                    div()
+                        .ml(px(10.))
+                        .pl_3()
+                        .pb_1()
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(items)
+                        .child(div().flex().flex_row().justify_end().child(
+                            Self::button(
+                                format!("send-ticked-{number}"),
+                                {
+                                    let name = self.provider().name();
+                                    if ticked_n == 0 { format!("Send to {name}") } else { format!("Send {ticked_n} to {name}") }
+                                },
+                                ticked_n > 0,
+                                running && ticked_n > 0,
+                                theme,
+                            )
+                            .text_xs()
+                            .when(running && ticked_n > 0, |b| b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_ticked(number, cx)))),
+                        )),
+                )
+            });
+        if depth == 0 {
+            return line.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_row()
+            .pl(px(14. * (depth - 1) as f32))
+            .child(div().flex_none().w(px(14.)).pt_0p5().text_sm().text_color(theme.tertiary).child("↳"))
+            .child(line.flex_1().min_w_0())
+            .into_any_element()
+    }
+
     fn activity_pane(&self, theme: &Theme) -> impl IntoElement {
         let d = &self.data;
+        let provider = self.provider();
+        let name = provider.name();
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p_4()
+            .gap_3()
+            .p_3()
             .child(
-                Self::section("Claude Code", theme)
+                Self::section(provider.label(), theme)
                     .child(Self::fact("Model", d.model.clone(), theme))
                     .when_some(d.cost, |el, cost| el.child(Self::fact("Cost", format!("${cost:.2}"), theme)))
                     .child(Self::fact("Context", format!("{}%", (d.context * 100.).round()), theme))
@@ -1873,13 +2423,13 @@ impl WorkPanel {
             .child(Self::section("Activity", theme).map(|el| {
                 if d.activity.is_empty() {
                     el.child(div().text_sm().text_color(theme.secondary).child(if d.state.running() {
-                        "Claude's activity shows here as it works."
+                        format!("{name}'s activity shows here as it works.")
                     } else {
-                        "Start the session to see what claude has been doing."
+                        format!("Start the session to see what {name} has been doing.")
                     }))
                 } else {
                     el.children(d.activity.iter().map(|(at, what)| {
-                        div().flex().flex_row().gap_3().text_sm().child(div().w(px(44.)).flex_none().text_color(theme.tertiary).child(at.clone())).child(div().flex_1().child(what.clone()))
+                        div().flex().flex_row().gap_3().text_sm().child(div().w(px(44.)).flex_none().text_color(theme.tertiary).child(at.clone())).child(div().flex_1().min_w_0().child(what.clone()))
                     }))
                 }
             }))

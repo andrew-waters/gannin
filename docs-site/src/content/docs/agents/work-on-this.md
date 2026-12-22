@@ -15,7 +15,7 @@ If the harness records sessions, Gannin asks before committing the session's bri
 
 An issue that already has a session shows Open Session instead.
 
-The session runs through the project's coding [workflow](/docs/agents/workflows/). With none set up, it's the session described here. A workflow can have a [specialist](/docs/concepts/specialists-and-workflows/) run the session, on its own model, told who it is before the team's prompts. You and the project can route issues to a workflow by repo, labels or issue type, your rules first; with none matching, your default runs. Steps before the session prepare its brief first (shown as "Preparing the session" in the terminal), and steps after it review each pull request the session opens, in the background: the session's panel says when one has started.
+The session runs through the project's coding [workflow](/docs/agents/workflows/). With none set up, it's the session described here. A workflow can have a [specialist](/docs/concepts/specialists-and-workflows/) run the session, on its own model, told who it is before the team's prompts. You and the project can route issues to a workflow by repo, labels or issue type, your rules first; with none matching, your default runs. Steps before the session prepare its brief first (shown as "Preparing the session" in the terminal), and steps after it review each pull request the session opens, in the background: the session's panel says when one has started. A stage's `when` can change which is which: see [Workflows](/docs/agents/workflows/).
 
 ## The Claude Code window
 
@@ -31,7 +31,7 @@ Every session opens as a tab in the one Claude Code window. Tabs are remembered 
 - Review tabs sit together after the work tabs (issue work, plans, Asks, Quick Changes and new drafts), with a divider between the groups when both are open.
 - Drag tabs into order within their group; dropping one across the divider leaves it in its own group. Rename Tab (or double-click) names one; clearing the name goes back to the title.
 - When Claude has quit, whether its shell is still open or the terminal has ended, a Resume button over the terminal ends the shell and starts Claude again where the conversation left off.
-- Close Tab (or ⌘W) closes the tab and leaves Claude running. For an issue's own session or a quick change that's running, Gannin first shows a wrap-up sheet with Claude's state, its PRs, and uncommitted or unpushed work. It offers Keep Running (the default), Stop Claude, or, once every PR is merged, Finish and Clean Up. Turn the question off in Settings › General › Agent with Ask to wrap up when closing a session's tab.
+- Close Tab (or ⌘W) closes the tab and leaves Claude running. For an issue's own session or a quick change that's running, Gannin first shows a wrap-up sheet with Claude's state, its PRs, and uncommitted or unpushed work. It offers Keep Running (the default), Stop Claude, or, once every PR is merged or closed, Finish and Clean Up. Turn the question off in Settings › General › Agent with Ask to wrap up when closing a session's tab.
 - Show Beside puts two tabs side by side, and the grid in the tab bar shows every session, with your work, your reviews, and reviews awaiting their author in separate sections, as in the sidebar. Search at the top of the grid (⌘F to focus it, Esc to clear it) narrows it to sessions that match every word you type, in the kind of session, its issue or PR reference, title, repo, branch, or its pull requests' numbers and titles. The search clears when you leave the grid. The + menu's Open a Session filter matches the same things.
 
 Helpers (such as a reviewer) have no tab of their own. They appear inside their session's tab, under a switcher of Work and each helper by role.
@@ -56,7 +56,7 @@ A session that moves to Needs you, or finishes its turn while you aren't looking
 
 ## Finishing
 
-Once every PR is merged, or the session has been idle for three days, Finish and Clean Up removes its worktrees and forgets the session. Forget removes it without cleaning up.
+Once every PR is merged or closed, or the session has been idle for three days, Finish and Clean Up removes its worktrees and forgets the session. Forget removes it without cleaning up.
 
 ## Settings
 

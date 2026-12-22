@@ -97,7 +97,10 @@ extension SessionStore {
     /// project's review routing rules give the PR (`ReviewRuns.swift`).
     /// `automatic` marks it as an automatic run before any of its workflow's
     /// steps start, so they count against the cap from the first.
-    func startReview(of pr: PullRequestReference, harness setup: HarnessConfig, harnessPath: String, choice: PromptChoice? = nil, reveals: Bool = true, workflow picked: AgentWorkflow? = nil, automatic: Bool = false) async -> CodeSession {
+    /// `stack` is what to tell the reviewer about the stack of PRs this one is
+    /// in (`ReviewStack.brief`); it's added to the prompt of a review started
+    /// now, and a review already open for the PR keeps the prompt it has.
+    func startReview(of pr: PullRequestReference, harness setup: HarnessConfig, harnessPath: String, choice: PromptChoice? = nil, reveals: Bool = true, workflow picked: AgentWorkflow? = nil, automatic: Bool = false, stack: String? = nil) async -> CodeSession {
         if let existing = review(of: pr.id) {
             if reveals { reveal(existing.id) }
             return existing
@@ -126,6 +129,7 @@ extension SessionStore {
                 instructions: instructions.map(Self.reviewInstructions), isReviewer: true, reviewOf: pr
             )
             session.reviewConfig = config.isEmpty ? nil : config
+            if let stack { session.prompt = (session.prompt ?? "") + "\n\n" + stack }
             // A workflow of more than Gannin's one step: the lead runs its
             // first step, with the rest started beside and after it.
             let workflow: AgentWorkflow
@@ -204,9 +208,9 @@ extension SessionStore {
             Look for bugs, missed cases, security problems, and code that doesn't fit the repo or the issue it's for. Comment only on lines the diff changes or shows. Say what's good in the summary, not as findings.\(learned)\(configured)
 
             End your reply with one fenced ```json block, findings most important first:
-            {"headline": "<one line: what this PR does>", "summary": "<a few sentences for the PR's author. When writing lists, use bullet points. If it describes comments you left, give one bullet per issue, grouped under its severity (blocker, major, minor, nit) as in the findings. Do not duplicate text from your comments. Don't write that you approve or request changes: the summary can be posted as a comment, and approving is the reviewer's to give.>", "verdict": "approve" | "comment" | "request_changes", "effort": <1 to 5: how much work reviewing it by hand is, 1 a glance, 5 hours>, "walkthrough": [{"title": "<an area of the change>", "summary": "<what changes there and why, a sentence or two>", "files": ["<path in the repo>"]}], "flow": ["<one step of what happens when the changed code runs>"], "findings": [{"path": "<path in the repo>", "line": <line in the new file>, "severity": "blocker" | "major" | "minor" | "nit", "category": \(ReviewCategory.promptList), "comment": "<what's wrong and what to do>", "suggestion": "<optional: the replacement for that one line>"}], "resolved": ["<review thread ID>"], \(checksField)\(HarnessLearning.reviewJSONField)}
+            {"headline": "<one line: what this PR does>", "summary": "<a few sentences for the PR's author. When writing lists, use bullet points. If it describes comments you left, give one bullet per issue, grouped under its severity (blocker, major, minor, nit) as in the findings. Do not duplicate text from your comments. Don't write that you approve or request changes: the summary can be posted as a comment, and approving is the reviewer's to give.>", "verdict": "approve" | "comment" | "request_changes", "effort": <1 to 5: how much work reviewing it by hand is, 1 a glance, 5 hours>, "risk": "low" | "medium" | "high", "walkthrough": [{"title": "<an area of the change>", "summary": "<what changes there and why, a sentence or two>", "files": ["<path in the repo>"]}], "flow": ["<one step of what happens when the changed code runs>"], "findings": [{"path": "<path in the repo>", "line": <line in the new file>, "severity": "blocker" | "major" | "minor" | "nit", "category": \(ReviewCategory.promptList), "comment": "<what's wrong and what to do>", "suggestion": "<optional: the replacement for that one line>"}], "resolved": ["<review thread ID>"], \(checksField)\(HarnessLearning.reviewJSONField)}
 
-            `walkthrough` splits the change into a few areas in the order a reviewer should read them, every changed file in one. `flow` is only for a change with a path through the code worth tracing (a request, a sync, a job): its steps in order, else leave it empty. Each finding's `category`: correctness (it does the wrong thing or misses a case), data (data integrity, migrations, APIs and integrations), stability (errors, crashes, availability), security (security and privacy), performance (speed and scale), maintainability (readability, structure, tests, fit with the repo).
+            `risk` is what the change could break if it's wrong, not how big it is: low when a mistake stays small and easy to undo (copy, tests, docs, an isolated fix), medium when it touches shared code paths or behaviour people rely on, high when a mistake could lose or corrupt data, open a security hole, break a migration or a public API, or reach many users at once. `walkthrough` splits the change into a few areas in the order a reviewer should read them, every changed file in one. `flow` is only for a change with a path through the code worth tracing (a request, a sync, a job): its steps in order, else leave it empty. Each finding's `category`: correctness (it does the wrong thing or misses a case), data (data integrity, migrations, APIs and integrations), stability (errors, crashes, availability), security (security and privacy), performance (speed and scale), maintainability (readability, structure, tests, fit with the repo).
 
             \(HarnessLearning.reviewJSONInstructions)
 
@@ -216,6 +220,24 @@ extension SessionStore {
 }
 
 // MARK: - The PR from GitHub
+
+/// The last fetch of the most recently opened PRs, so reopening a review can
+/// show its diff while a fresh fetch runs. Each holds every file's diff, so
+/// it's capped. Not kept across launches.
+struct ReviewedPullRequestCache {
+    static let capacity = 8
+    private var entries: [(id: String, pullRequest: ReviewedPullRequest)] = []
+
+    subscript(id: String) -> ReviewedPullRequest? {
+        entries.first { $0.id == id }?.pullRequest
+    }
+
+    mutating func store(_ pullRequest: ReviewedPullRequest, for id: String) {
+        entries.removeAll { $0.id == id }
+        entries.append((id, pullRequest))
+        if entries.count > Self.capacity { entries.removeFirst(entries.count - Self.capacity) }
+    }
+}
 
 /// The PR as the review shows it: its facts and every file's diff.
 struct ReviewedPullRequest: Equatable {
@@ -279,6 +301,14 @@ struct ReviewedPullRequest: Equatable {
     /// Set by the caller, which already knows it.
     var viewer: String?
 
+    /// Whether `other` would show the same: files are compared by `headSHA`
+    /// rather than line by line, since a diff only changes with a push.
+    func hasSameContent(as other: ReviewedPullRequest) -> Bool {
+        headSHA == other.headSHA && title == other.title && body == other.body && state == other.state
+            && existingComments == other.existingComments && earlierReviews == other.earlierReviews
+            && existingCommentsError == other.existingCommentsError
+    }
+
     /// How far, in lines, a finding can be from a comment saying the same
     /// and still be covered by it: a push or a re-run often moves the
     /// point a line or two.
@@ -307,8 +337,7 @@ struct ReviewedPullRequest: Equatable {
         // This review, if it's already on GitHub (posted from another Mac,
         // or before a relaunch), isn't an earlier one: leaving out what it
         // said would shrink the body so `PostedReview.repeated` misses it.
-        let summary = review?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let earlier = earlierReviews.filter { summary.isEmpty || !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(summary) }
+        let earlier = earlierReviews(before: review)
         for finding in review?.findings ?? [] {
             let decision = draft.decisions[finding.key]
             if decision == .dismissed { continue }
@@ -331,10 +360,44 @@ struct ReviewedPullRequest: Equatable {
             }
             inline.append(["path": finding.path, "line": line, "side": "RIGHT", "body": text])
         }
-        for comment in draft.comments {
+        for comment in draft.comments where canPost(comment) {
             inline.append(["path": comment.path, "line": comment.line, "side": comment.isOld ? "LEFT" : "RIGHT", "body": comment.body])
         }
         return (inline, general, omitted)
+    }
+
+    /// Whether the diff still shows the line a comment of the reviewer's own
+    /// is on. After a push the line can be gone, and GitHub rejects the
+    /// whole review for an inline comment on a line it doesn't show.
+    func canPost(_ comment: ReviewDraft.Comment) -> Bool {
+        files.first { $0.path == comment.path }?.hasLine(comment.line, isOld: comment.isOld) ?? false
+    }
+
+    /// The PR's reviews other than `review`'s own post, if it's on GitHub.
+    private func earlierReviews(before review: SessionTranscript.ReviewResult?) -> [PostedReview] {
+        let summary = review?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return earlierReviews.filter { summary.isEmpty || !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(summary) }
+    }
+
+    /// Whether the PR already says what `finding` does, as `comments(for:draft:)`
+    /// decides for posting, so the review can leave it out of what it lists.
+    /// A dismissed finding isn't covered: it stays listed so it can be
+    /// restored. `earlier` is `earlierReviews(before:)`, passed in when
+    /// checking many findings.
+    func isAlreadySaid(_ finding: SessionTranscript.Finding, in review: SessionTranscript.ReviewResult?, draft: ReviewDraft, earlier: [PostedReview]? = nil) -> Bool {
+        var text = finding.comment
+        switch draft.decisions[finding.key] {
+        case .dismissed: return false
+        case .edited(let edited): text = edited
+        case nil: break
+        }
+        return said(text, path: finding.path, line: finding.line, earlier: earlier ?? earlierReviews(before: review)) != nil
+    }
+
+    /// The keys of the review's findings the PR already says.
+    func saidFindingKeys(in review: SessionTranscript.ReviewResult?, draft: ReviewDraft) -> Set<String> {
+        let earlier = earlierReviews(before: review)
+        return Set((review?.findings ?? []).filter { isAlreadySaid($0, in: review, draft: draft, earlier: earlier) }.map(\.key))
     }
 
     /// Who already said `text` about `path`, and where: a review comment on
@@ -345,7 +408,8 @@ struct ReviewedPullRequest: Equatable {
     /// that has since changed.
     private func said(_ text: String, path: String, line: Int?, earlier: [PostedReview]) -> (author: String, said: String, url: URL?)? {
         let comment = existingComments.first { comment in
-            guard !comment.isOld, comment.path == path, Self.isSameComment(existing: comment.body, finding: text) else { return false }
+            let onTheLine = line.map { abs(comment.line - $0) <= Self.lineLeeway } ?? false
+            guard !comment.isOld, comment.path == path, Self.isSameComment(existing: comment.body, finding: text, onTheLine: onTheLine && !comment.isOutdated) else { return false }
             if comment.isOutdated {
                 guard let viewer, comment.author.caseInsensitiveCompare(viewer) == .orderedSame else { return false }
                 return true
@@ -399,9 +463,13 @@ struct ReviewedPullRequest: Equatable {
     /// Case, punctuation and suggestion blocks are ignored, since people
     /// reword and Gannin adds the latter. A finding that adds to the comment
     /// isn't covered by it, so containment only works one way.
-    static func isSameComment(existing: String, finding: String) -> Bool {
+    /// `onTheLine` is whether the comment is already known to sit at the
+    /// finding's line. Only then does identical wording match however short it
+    /// is: matched anywhere in a file, "Nit." would swallow every other "Nit.".
+    static func isSameComment(existing: String, finding: String, onTheLine: Bool = false) -> Bool {
         let x = words(existing), y = words(finding)
         guard !x.isEmpty, !y.isEmpty else { return false }
+        if onTheLine, x == y { return true }
         let said = " " + x.joined(separator: " ") + " ", asked = y.joined(separator: " ")
         if asked.count >= 20, said.contains(" " + asked + " ") { return true }
         // Sharing a prefix isn't enough: "crashes" and "leaks memory" are different points.
@@ -1004,6 +1072,9 @@ struct PullRequestReviewView: View {
     @Environment(DetailStore.self) private var details
     let session: CodeSession
     @State private var pullRequest: ReviewedPullRequest?
+    /// `pullRequest` is from an earlier fetch and not yet confirmed: the
+    /// review can't be posted or approved from it, as it may be out of date.
+    @State private var showsEarlierFetch = false
     @State private var error: String?
     @State private var selectedFile: String?
     /// Nil until toggled: shown while claude runs or hasn't reviewed yet,
@@ -1011,6 +1082,8 @@ struct PullRequestReviewView: View {
     @State private var conversation: Bool?
     @State private var confirmingFinish = false
     @State private var posting = false
+    /// `postedAt` when Post Review opened, to tell whether the sheet posted.
+    @State private var postedAtWhenOpened: Date?
     /// While Review Again's files fetch is in flight: the button stays
     /// enabled until claude's state turns to working, so a second click in
     /// that gap would paste the prompt twice.
@@ -1051,6 +1124,15 @@ struct PullRequestReviewView: View {
         }
     }
 
+    /// The keys of the review's findings the PR already says. Posting leaves
+    /// these out, so the tab doesn't list them. Worked out once per body
+    /// evaluation: it compares every finding with every comment.
+    private func alreadySaid(_ review: SessionTranscript.ReviewResult?) -> Set<String> {
+        guard var pull = pullRequest else { return [] }
+        pull.viewer = auth.viewer?.login
+        return pull.saidFindingKeys(in: review, draft: sessions.reviewDrafts[session.id] ?? ReviewDraft())
+    }
+
     private func visible(_ findings: [SessionTranscript.Finding]) -> [SessionTranscript.Finding] {
         guard let filter else { return findings }
         return findings.filter(filter.admits)
@@ -1058,11 +1140,12 @@ struct PullRequestReviewView: View {
 
     private static let overviewTag = "\u{0}overview"
 
-    private func readiness(_ review: SessionTranscript.ReviewResult?) -> ReviewReadiness {
+    /// `said` is passed when the caller has already worked it out.
+    private func readiness(_ review: SessionTranscript.ReviewResult?, said: Set<String>? = nil) -> ReviewReadiness {
         let state = sessions.state(session.id)
         return ReviewReadiness(
-            status: status, pullRequest: pullRequest, review: review,
-            draft: sessions.reviewDrafts[session.id] ?? ReviewDraft(),
+            status: status, pullRequest: showsEarlierFetch ? nil : pullRequest, review: review,
+            draft: sessions.reviewDrafts[session.id] ?? ReviewDraft(), said: said ?? alreadySaid(review),
             isReviewing: sessions.isRunning(session.id) && (state == .working || state == .starting),
             config: session.reviewConfig,
             isStale: sessions.sessions[session.id]?.watch?.hasNewCommits == true
@@ -1071,16 +1154,18 @@ struct PullRequestReviewView: View {
 
     var body: some View {
         let transcript = sessions.transcripts[session.id]
-        let review = transcript?.review ?? session.reviewResult
+        let review = sessions.currentReview(of: session.id)
         let showsConversation = conversation ?? (session.archivedAt == nil && (sessions.isRunning(session.id) || session.reviewResult == nil))
+        let said = alreadySaid(review)
+        let unsaid = (review?.findings ?? []).filter { !said.contains($0.key) }
         VStack(spacing: 0) {
             header(review: review, transcript: transcript)
             Divider()
             VSplitView {
                 HSplitView {
-                    fileList(review: review)
+                    fileList(review: review, unsaid: unsaid, said: said)
                         .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
-                    diffColumn(review: review)
+                    diffColumn(review: review, unsaid: unsaid, said: said)
                         .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(minHeight: 260, maxHeight: .infinity)
@@ -1097,26 +1182,47 @@ struct PullRequestReviewView: View {
         }
         .task(id: session.id) { await load() }
         .task(id: review?.summary) { await loadStatus() }
-        .task(id: reference.id) { await details.load(reference.id) }
+        .task(id: reference.id) { await details.load(reference.id, org: reference.org) }
         .confirmationDialog("Finish this review?", isPresented: $confirmingFinish) {
             Button("Finish Review") { Task { await sessions.archiveReview(session.id) } }
         } message: {
             Text("The reviewer is ended and its checkout removed. The review, your decisions and comments stay in Agents › Reviews, to read again or resume.")
         }
-        .sheet(isPresented: $posting) {
-            if let pullRequest {
+        .onChange(of: unsaid.isEmpty) { _, empty in
+            // The filter bar goes with the last finding, taking the way to clear the filter.
+            if empty { filter = nil }
+        }
+        .onChange(of: posting) { _, isPosting in
+            if isPosting { postedAtWhenOpened = sessions.reviewDrafts[session.id]?.postedAt }
+        }
+        .sheet(isPresented: $posting, onDismiss: {
+            // A post is on GitHub now; Cancel has nothing new to fetch.
+            if sessions.reviewDrafts[session.id]?.postedAt != postedAtWhenOpened { Task { await load() } }
+        }) {
+            if let pullRequest, !showsEarlierFetch {
                 PostReviewSheet(session: session, pullRequest: pullRequest, review: review)
             }
         }
     }
 
+    private static var fetched = ReviewedPullRequestCache()
+
     private func load() async {
+        // Before the cache is shown: without a fetch to follow, nothing would clear `showsEarlierFetch`.
         guard let api = auth.api else { return }
+        if pullRequest == nil, let cached = Self.fetched[reference.id] {
+            pullRequest = cached
+            showsEarlierFetch = true
+            if selectedFile == nil { selectedFile = Self.overviewTag }
+        }
         do {
-            let fetched = try await RequestLimiter.interactive {
+            let fresh = try await RequestLimiter.interactive {
                 try await api.reviewedPullRequest(repo: reference.repo, number: reference.number)
             }
-            pullRequest = fetched
+            Self.fetched.store(fresh, for: reference.id)
+            // An unchanged PR keeps the open diff as it is, so it isn't rebuilt under the reader.
+            if pullRequest?.hasSameContent(as: fresh) != true { pullRequest = fresh }
+            showsEarlierFetch = false
             error = nil
             if selectedFile == nil { selectedFile = Self.overviewTag }
         } catch {
@@ -1124,10 +1230,24 @@ struct PullRequestReviewView: View {
         }
     }
 
+    /// Post Review's tooltip: what it does, or why it's disabled.
+    private func postReviewHelp(hasReview: Bool, hasComments: Bool) -> String {
+        if pullRequest == nil {
+            return error.map { "The pull request couldn't be loaded: \($0)" } ?? "Waiting for the pull request to load"
+        }
+        if showsEarlierFetch {
+            return error == nil
+                ? "Waiting for the latest fetch of the pull request, so nothing is posted from out-of-date data"
+                : "The pull request couldn't be fetched again, so what's shown may be out of date"
+        }
+        if !hasReview && !hasComments { return "Nothing to post yet: wait for the review to finish, or add a comment of your own" }
+        return "Choose what to post to GitHub, and confirm it"
+    }
+
     private func loadStatus() async {
         guard let api = auth.api else { return }
         let found = try? await chargingTo(.sessionPullRequests) {
-            try await api.sessionPullRequests(org: reference.org, branch: SessionStore.reviewBranch(reference), urls: [reference.url])
+            try await api.sessionPullRequests(org: reference.org, branches: [SessionStore.reviewBranch(reference)], urls: [reference.url])
         }
         if let found { status = found.pullRequests.first { $0.id == reference.id } }
     }
@@ -1206,6 +1326,10 @@ struct PullRequestReviewView: View {
                     Text("-\(pullRequest.deletions)").foregroundStyle(ChartPalette.critical)
                     Text("\(pullRequest.files.count) files")
                     if pullRequest.state != "open" { Text(pullRequest.state.capitalized).foregroundStyle(.purple) }
+                    if showsEarlierFetch {
+                        Text(error == nil ? "From an earlier fetch, updating…" : "From an earlier fetch: \(error ?? "")")
+                            .foregroundStyle(error == nil ? Color.secondary : Color.orange)
+                    }
                 }
             }
             .font(.callout)
@@ -1226,6 +1350,10 @@ struct PullRequestReviewView: View {
             }
             .buttonStyle(.bordered)
             ExplainPullRequestButton(reference: reference, walkthrough: review?.walkthrough ?? [])
+                .buttonStyle(.bordered)
+            // This PR's own review is already open, so Review Stack uses it as it
+            // is and starts reviews only for the PRs it is stacked with.
+            ReviewStackButton(reference: reference)
                 .buttonStyle(.bordered)
             Button("Check for Changes") {
                 checkingForChanges = true
@@ -1310,11 +1438,13 @@ struct PullRequestReviewView: View {
                 .help("Take it out of the history and pick the conversation back up")
             } else {
                 Button("Finish") { confirmingFinish = true }
-                    .help("End the reviewer and keep the review in your history")
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .help("End the reviewer and keep the review in your history (⇧⌘F)")
             }
             Button("Post Review") { posting = true }
                 .buttonStyle(.borderedProminent)
-                .disabled(pullRequest == nil || (review == nil && draft.comments.isEmpty))
+                .disabled(pullRequest == nil || showsEarlierFetch || (review == nil && draft.comments.isEmpty))
+                .help(postReviewHelp(hasReview: review != nil, hasComments: !draft.comments.isEmpty))
         }
         // The status is its own column so a wrapped button line starts under
         // the buttons, not under the status.
@@ -1426,17 +1556,17 @@ struct PullRequestReviewView: View {
 
     // MARK: Files
 
-    private func fileList(review: SessionTranscript.ReviewResult?) -> some View {
-        let findings = visible(review?.findings ?? [])
+    private func fileList(review: SessionTranscript.ReviewResult?, unsaid: [SessionTranscript.Finding], said: Set<String>) -> some View {
+        let findings = visible(unsaid)
         let drafts = sessions.reviewDrafts[session.id] ?? ReviewDraft()
         return VStack(spacing: 0) {
-            if !(review?.findings ?? []).isEmpty {
-                filterBar(review?.findings ?? [])
+            if !unsaid.isEmpty {
+                filterBar(unsaid)
                 Divider()
             }
             List(selection: $selectedFile) {
                 if let pullRequest {
-                    let ready = readiness(review)
+                    let ready = readiness(review, said: said)
                     Label {
                         Text("Overview")
                     } icon: {
@@ -1602,13 +1732,13 @@ struct PullRequestReviewView: View {
     }
 
     @ViewBuilder
-    private func diffColumn(review: SessionTranscript.ReviewResult?) -> some View {
-        let findings = visible(review?.findings ?? [])
+    private func diffColumn(review: SessionTranscript.ReviewResult?, unsaid: [SessionTranscript.Finding], said: Set<String>) -> some View {
+        let findings = visible(unsaid)
         if let pullRequest {
             if selectedFile == Self.overviewTag {
                 ReviewOverview(
                     session: session, reference: reference, pullRequest: pullRequest, review: review,
-                    readiness: readiness(review), status: status, canAsk: sessions.isRunning(session.id),
+                    readiness: readiness(review, said: said), status: status, canAsk: sessions.isRunning(session.id),
                     open: open, ask: askReviewer
                 )
             } else if selectedFile == "\u{0}conversation" {
@@ -1659,10 +1789,12 @@ extension PullRequestReviewView {
 
     /// The harness's learnings for the repo whose scope covers a file the PR
     /// changes, on the lines its diff shows when a learning names lines.
+    /// Whole-repo learnings are left out: they'd cover every PR and file
+    /// whether or not the reviewer used them.
     func applied(to pullRequest: ReviewedPullRequest) -> [HarnessLearning] {
         let learnings = harnessIndex?.learnings(for: reference.repo) ?? []
         guard !learnings.isEmpty else { return [] }
-        return learnings.filter { learning in pullRequest.files.contains { learning.covers($0.path, lines: $0.shownLines) } }
+        return learnings.filter { learning in pullRequest.files.contains { learning.coversForDisplay($0.path, lines: $0.shownLines) } }
     }
 
     /// The learning an `applied` entry names, by its path in the harness.
@@ -1673,9 +1805,10 @@ extension PullRequestReviewView {
         return document.flatMap(HarnessLearning.init(document:))
     }
 
-    /// The learnings covering one file, on the lines its diff shows.
+    /// The learnings covering one file, on the lines its diff shows; not
+    /// whole-repo ones, which cover every file.
     func learnings(on file: ReviewedPullRequest.File) -> [HarnessLearning] {
-        (harnessIndex?.learnings(for: reference.repo) ?? []).filter { $0.covers(file.path, lines: file.shownLines) }
+        (harnessIndex?.learnings(for: reference.repo) ?? []).filter { $0.coversForDisplay(file.path, lines: file.shownLines) }
     }
 
     func learningsColumn(pullRequest: ReviewedPullRequest, review: SessionTranscript.ReviewResult?) -> some View {
@@ -1917,6 +2050,9 @@ private struct ReviewDiff: View {
         let placed = Set(file.lines.compactMap(\.newLine))
         let unplaced = findings.filter { $0.line.map { !placed.contains($0) } ?? true }
         let unplacedExisting = existingComments.filter { comment in !file.lines.contains { matches(comment, $0) } }
+        // The reviewer's own comments on lines a push has removed from the
+        // diff: kept visible so they can be removed, and left out of the post.
+        let strandedOwn = drafts.comments.filter { comment in comment.path == file.path && !file.hasLine(comment.line, isOld: comment.isOld) }
         VStack(spacing: 0) {
             HStack {
                 Text(file.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
@@ -1953,6 +2089,10 @@ private struct ReviewDiff: View {
                     }
                     ForEach(unplacedExisting) { comment in
                         ExistingCommentCard(comment: comment, showsLocation: true)
+                            .padding(8)
+                    }
+                    ForEach(strandedOwn) { comment in
+                        OwnCommentCard(session: session, comment: comment, isStranded: true)
                             .padding(8)
                     }
                     if file.lines.isEmpty {
@@ -2306,14 +2446,24 @@ private struct OwnCommentCard: View {
     @Environment(SessionStore.self) private var sessions
     let session: CodeSession
     let comment: ReviewDraft.Comment
+    /// The comment's line is no longer in the diff, so it won't be posted.
+    var isStranded = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "text.bubble.fill").foregroundStyle(Color.accentColor)
-            Text(comment.body)
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+            Image(systemName: isStranded ? "exclamationmark.triangle.fill" : "text.bubble.fill")
+                .foregroundStyle(isStranded ? Color.orange : Color.accentColor)
+            VStack(alignment: .leading, spacing: 4) {
+                if isStranded {
+                    Text("Line \(comment.line) is no longer in the diff, so this comment won't be posted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(comment.body)
+                    .font(.callout)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
             Button {
                 sessions.reviewDrafts[session.id]?.comments.removeAll { $0.id == comment.id }
             } label: {

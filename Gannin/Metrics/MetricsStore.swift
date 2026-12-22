@@ -9,9 +9,17 @@ final class MetricsStore {
     static let defaultWindowDays = 30
     static let windowOptions = [7, 14, 30, 90]
 
-    private(set) var histories: [String: MetricsHistory] = [:]
+    private(set) var histories: [String: MetricsHistory] = [:] {
+        didSet { revision &+= 1 }
+    }
+    /// Bumped on every change to `histories`, so a value derived from them
+    /// can tell it is stale without comparing the (large) histories.
+    private(set) var revision = 0
     private(set) var syncing: Set<String> = []
     private(set) var errors: [String: String] = [:]
+
+    /// How far before the last sync a top-up's merged-PR search starts.
+    private static let topUpOverlap: TimeInterval = 60 * 60
 
     private let auth: AuthStore
     private let activity: SyncActivity
@@ -35,6 +43,7 @@ final class MetricsStore {
     }
 
     func sync(_ org: String, windowDays: Int, force: Bool = false) async {
+        await pullRequestStore.prepare(org)
         loadCached(org)
         guard let api = auth.api, !syncing.contains(org), SyncSettings.isOn(.metrics) else { return }
 
@@ -56,10 +65,13 @@ final class MetricsStore {
         if auth.shouldWaitForBudget(force: force, hasData: histories[org] != nil) { return }
 
         // Backfill anything older than we hold, then top up since the last
-        // sync with a day of overlap, a week per search.
+        // sync with a short overlap, a week per search.
         let backfill = history.coveredFrom > start ? GitHubAPI.weeklyChunks(from: start, to: history.coveredFrom) : []
         // The first top-up search starts at `topUpSince` itself, not its day.
-        let topUpSince = history.syncedAt.addingTimeInterval(-24 * 60 * 60)
+        // `syncedAt` is when the last sync began, so the overlap only covers
+        // search indexing lag; a day's overlap refetched every PR merged in
+        // the last day on each sync.
+        let topUpSince = history.syncedAt.addingTimeInterval(-Self.topUpOverlap)
         let topUp = history.syncedAt != .distantPast ? GitHubAPI.weeklyChunks(from: topUpSince, to: now) : []
         // Opened counts are cheap: fetch missing weeks and refresh the last
         // two, which may still be changing.
@@ -204,7 +216,7 @@ final class MetricsStore {
         return parts.joined(separator: ", ")
     }
 
-    static func weeks(from start: Date, to end: Date) -> [Date] {
+    nonisolated static func weeks(from start: Date, to end: Date) -> [Date] {
         var weeks: [Date] = []
         var week = Calendar.metrics.startOfWeek(for: start)
         while week <= end {

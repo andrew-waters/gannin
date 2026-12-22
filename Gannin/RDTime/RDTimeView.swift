@@ -407,22 +407,19 @@ struct RDTimeView: View {
         func number(_ id: String, _ title: String, _ help: String, _ value: @escaping (RDReport.PersonRow) -> Double) -> StatsColumn<RDReport.PersonRow> {
             StatsColumn(id: id, title: title, help: help, width: 110, alignment: .trailing,
                         sortKey: { .number(value($0)) },
-                        cell: { row in AnyView(Text(Self.hours(value(row))).monospacedDigit()) })
+                        content: { row in .text(Self.hours(value(row)), style: .digits) })
         }
         return [
             StatsColumn(id: "who", title: "Person", help: "Who", minWidth: 200,
                         sortKey: { .text(names[$0.login] ?? $0.login) },
-                        cell: { row in AnyView(VStack(alignment: .leading, spacing: 2) {
-                            Text(names[row.login] ?? row.login)
-                            if names[row.login] != nil { Text(row.login).font(.caption).foregroundStyle(.secondary) }
-                        }) }),
+                        content: { row in .twoLine(names[row.login] ?? row.login, detail: names[row.login] != nil ? row.login : nil) }),
             number("available", "Working hours", "Their working days' hours in the range, less bank holidays and leave", \.available),
             number("allocated", "Allocated", "Hours placed on issues and pull requests", \.allocated),
             number("unallocated", "Unallocated", "Working hours with nothing to place them on", \.unallocated),
             number("rd", "\(name) hours", "Allocated hours on work that counts, times its share", \.rdHours),
             StatsColumn(id: "share", title: "\(name) share", help: "\(name) hours as a share of working hours", width: 90, alignment: .trailing,
                         sortKey: { .number($0.rdShare) },
-                        cell: { row in AnyView(Text(RDExport.percent(row.rdShare)).monospacedDigit()) }),
+                        content: { row in .text(RDExport.percent(row.rdShare), style: .digits) }),
         ]
     }
 

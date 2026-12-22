@@ -1,13 +1,13 @@
 import Foundation
 
-struct StoredLabel: Codable, Hashable {
+nonisolated struct StoredLabel: Codable, Hashable, Sendable {
     let name: String
     /// Nil when the label came from a fetch that reads names only.
     var color: String?
 }
 
 /// What every store that fetches an issue shares, so an issue is kept once.
-struct IssueCore: Codable, Hashable, Identifiable {
+nonisolated struct IssueCore: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -56,14 +56,14 @@ struct IssueCore: Codable, Hashable, Identifiable {
 }
 
 /// What only the workload fetch reads, kept beside the core.
-struct WorkloadIssueExtras: Codable, Hashable {
+nonisolated struct WorkloadIssueExtras: Codable, Hashable, Sendable {
     /// The issue's `updatedAt` when this was fetched (see `HistoryIssueExtras`).
     var updatedAt: Date?
     let linkedPullRequests: [LinkedItem]
 }
 
 /// What only the issue history fetch reads, kept beside the core.
-struct HistoryIssueExtras: Codable, Hashable {
+nonisolated struct HistoryIssueExtras: Codable, Hashable, Sendable {
     /// The issue's `updatedAt` when this was fetched. The core's is the newest
     /// any store has seen, so it can't say whether these are current.
     var updatedAt: Date?
@@ -78,19 +78,40 @@ struct HistoryIssueExtras: Codable, Hashable {
     let linkedPullRequests: [IssueLinkedPullRequest]
     let mentionedInPullRequests: [IssueLinkedPullRequest]?
     var projectFields: [IssueProjectFields]
+    /// Nil on an issue stored before the sub-issues were kept.
+    var subIssuesAdded: [IssueSubIssueAdded]? = nil
 }
 
-struct StoredIssue: Codable, Hashable, Identifiable {
+/// What only the work log fetch reads, kept beside the core.
+nonisolated struct WorkLogIssueExtras: Codable, Hashable, Sendable {
+    /// The issue's `updatedAt` when this was fetched (see `HistoryIssueExtras`).
+    /// Nil on an issue carried over from an old cache, which is fetched once
+    /// when the change feed next reports it changed.
+    var updatedAt: Date?
+    /// The last comments on it (up to 30), oldest first.
+    let comments: [WorkLogIssueComment]
+}
+
+nonisolated struct StoredIssue: Codable, Hashable, Identifiable, Sendable {
     /// The part of a stored issue one store owns.
-    enum Slot { case workload, history }
+    enum Slot { case workload, history, workLog }
 
     var core: IssueCore
     /// Nil until a workload refresh has fetched the issue.
     var workload: WorkloadIssueExtras?
     /// Nil until an issue history sync has fetched the issue.
     var history: HistoryIssueExtras?
+    /// Nil until a work log sync has fetched the issue.
+    var workLog: WorkLogIssueExtras?
 
     var id: String { core.id }
+}
+
+typealias IssueWorkloadDelta = WorkloadDelta<StoredIssue>
+
+nonisolated extension StoredIssue: WorkloadStoredValue {
+    var coreUpdatedAt: Date? { core.updatedAt }
+    var workloadUpdatedAt: Date? { workload?.updatedAt }
 }
 
 /// Every issue the app has fetched, per org and keyed by node ID, in one file
@@ -99,20 +120,29 @@ struct StoredIssue: Codable, Hashable, Identifiable {
 final class SharedIssueStore {
     static let shared = SharedIssueStore()
     /// Bumped when the stored shape changes, so older files are dropped.
-    static let currentFormat = 1
+    nonisolated static let currentFormat = 1
 
-    private struct File: Codable {
+    private nonisolated struct File: Codable, Sendable {
         var formatVersion: Int
         var issues: [String: StoredIssue]
     }
 
     private let cache: OrgJSONCache
+    private let writer: AsyncFileWriter
+    /// Set only from a read of the org's file, or by a merge that began from
+    /// one, never from a placeholder: a store that held an empty copy and then
+    /// saved would overwrite the file with less than it held.
     private var loaded: [String: [String: StoredIssue]] = [:]
+    /// Bumped by `clear()` and by clearing the workload's part, so a `prepare`
+    /// or a save's `apply` that began before it can't bring back what was
+    /// cleared.
+    private var epoch = 0
     /// Saves waiting for a burst of edits to end, by org.
     private var delayedSaves: [String: SaveCoalescer] = [:]
 
     init(folder: String = "StoredIssues") {
         cache = OrgJSONCache(folder: folder)
+        writer = AsyncFileWriter(cache: cache)
     }
 
     var cacheDirectory: URL { cache.directory }
@@ -131,6 +161,29 @@ final class SharedIssueStore {
             var next = issue
             if let existing = held[issue.id] {
                 next = existing.merged(with: issue)
+                guard next != existing else { continue }
+            }
+            held[issue.id] = next
+            changed = true
+        }
+        guard changed else { return }
+        loaded[org] = held
+        save(org)
+    }
+
+    /// Adds issues carried over from an old cache, which have no `updatedAt`,
+    /// assignees, labels or `closedAt` of their own. A held issue keeps its
+    /// core, since the incoming one could empty its lists when the held core
+    /// has no `updatedAt` either; only the incoming work log part is laid over it.
+    func mergeCarriedOver(_ incoming: [StoredIssue], org: String) {
+        var held = load(org)
+        var changed = false
+        for issue in incoming {
+            var next = issue
+            if let existing = held[issue.id] {
+                var workLogOnly = existing
+                workLogOnly.workLog = issue.workLog
+                next = existing.merged(with: workLogOnly)
                 guard next != existing else { continue }
             }
             held[issue.id] = next
@@ -170,21 +223,68 @@ final class SharedIssueStore {
         saveSoon(org)
     }
 
-    /// Writes any save still waiting.
+    /// The org's issues and the store's epoch, for working out a change away
+    /// from the main actor that `apply` then installs. Hold the dictionary
+    /// only until the work is done: while a copy is alive, `apply`'s first
+    /// write copies the whole dictionary on the main actor.
+    func capture(org: String) -> (held: [String: StoredIssue], epoch: Int) {
+        (load(org), epoch)
+    }
+
+    /// Installs what a workload save worked out against the issues `capture`
+    /// returned (see `WorkloadDelta.apply(to:)` for an issue that has changed
+    /// since). Does nothing and returns false when the workload's part or the
+    /// whole store was cleared since `epoch`.
+    @discardableResult
+    func apply(_ delta: IssueWorkloadDelta, org: String, epoch started: Int) -> Bool {
+        guard epoch == started else { return false }
+        guard !delta.entries.isEmpty else { return true }
+        _ = load(org)
+        if delta.apply(to: &loaded[org, default: [:]]) { save(org) }
+        return true
+    }
+
+    /// Hands any save still waiting to the writer and blocks until it has
+    /// written everything handed over; at quit, where nothing can await.
     func flush() {
         delayedSaves.values.forEach { $0.flush() }
+        writer.flush()
+    }
+
+    /// Reads `org`'s file away from the main actor, so the first use of its
+    /// issues doesn't decode it there. Does nothing once the org is held, and
+    /// drops what it read if the org was loaded meanwhile or the store was
+    /// cleared.
+    func prepare(_ org: String) async {
+        guard loaded[org] == nil else { return }
+        // A clear still removing the folder leaves nothing to read.
+        if writer.isResetting {
+            loaded[org] = [:]
+            return
+        }
+        let started = epoch
+        let cache = cache
+        let held = await Task.detached { Self.read(cache, org) }.value
+        guard epoch == started, loaded[org] == nil else { return }
+        loaded[org] = held
     }
 
     func clear() {
+        epoch += 1
         loaded = [:]
         delayedSaves.values.forEach { $0.cancel() }
-        cache.clear()
+        writer.reset()
     }
 
     /// Removes what one store fetched, in every org, and any issue left with
     /// nothing from a store. The other store's part stays.
     func clear(_ slot: StoredIssue.Slot) {
-        for org in cache.orgs() {
+        // A workload save working out its change against what was held before
+        // this must not install it over the cleared part. The other slots'
+        // clears leave the workload's part alone, so they don't concern it.
+        if slot == .workload { epoch += 1 }
+        // Orgs held but not yet written have no file to list.
+        for org in Set(cache.orgs()).union(loaded.keys) {
             var held = load(org)
             var changed = false
             for (id, var issue) in held where issue.has(slot) {
@@ -198,16 +298,24 @@ final class SharedIssueStore {
         }
     }
 
+    /// Reads the file here if `prepare` hasn't, for callers that can't wait.
+    /// The sync entry points of the issue history, work log and workload
+    /// stores call `prepare` first; a reader with no async entry still
+    /// decodes on the main actor if it comes first.
     private func load(_ org: String) -> [String: StoredIssue] {
         if let held = loaded[org] { return held }
-        let file = cache.load(File.self, org: org)
-        let held = file?.formatVersion == Self.currentFormat ? file?.issues ?? [:] : [:]
+        let held = writer.isResetting ? [:] : Self.read(cache, org)
         loaded[org] = held
         return held
     }
 
+    private nonisolated static func read(_ cache: OrgJSONCache, _ org: String) -> [String: StoredIssue] {
+        let file = cache.load(File.self, org: org)
+        return file?.formatVersion == currentFormat ? file?.issues ?? [:] : [:]
+    }
+
     private func save(_ org: String) {
-        cache.save(File(formatVersion: Self.currentFormat, issues: loaded[org] ?? [:]), org: org)
+        writer.save(File(formatVersion: Self.currentFormat, issues: loaded[org] ?? [:]), org: org)
     }
 
     private func saveSoon(_ org: String) {
@@ -217,11 +325,12 @@ final class SharedIssueStore {
     }
 }
 
-extension StoredIssue {
+nonisolated extension StoredIssue {
     mutating func remove(_ slot: Slot) {
         switch slot {
         case .workload: workload = nil
         case .history: history = nil
+        case .workLog: workLog = nil
         }
     }
 
@@ -229,11 +338,12 @@ extension StoredIssue {
         switch slot {
         case .workload: workload != nil
         case .history: history != nil
+        case .workLog: workLog != nil
         }
     }
 
     /// Whether no store has a part of it.
-    var isEmpty: Bool { workload == nil && history == nil }
+    var isEmpty: Bool { workload == nil && history == nil && workLog == nil }
 
     /// This issue with `incoming` laid over it: core field by field, and each
     /// store's part replaced only by a part fetched at least as recently.
@@ -242,6 +352,7 @@ extension StoredIssue {
         next.core = core.merged(with: incoming.core)
         next.workload = Self.newer(workload, incoming.workload) { $0.updatedAt }
         next.history = Self.newer(history, incoming.history) { $0.updatedAt }
+        next.workLog = Self.newer(workLog, incoming.workLog) { $0.updatedAt }
         return next
     }
 
@@ -299,6 +410,31 @@ extension StoredIssue {
         core.assignees = people
     }
 
+    /// An issue as the work log fetch has it. A log carried over from before
+    /// issues were shared has no `updatedAt`, so its core never outranks one
+    /// a fetch saved.
+    init(workLog issue: WorkLogIssue) {
+        core = IssueCore(
+            id: issue.id, number: issue.number, title: issue.title, url: issue.url, repo: issue.repo,
+            author: issue.author.map { Person(login: $0, name: nil, avatarUrl: nil) },
+            createdAt: issue.createdAt, closedAt: issue.closedAt, updatedAt: issue.updatedAt,
+            assignees: (issue.assignees ?? []).map { Person(login: $0, name: nil, avatarUrl: nil) },
+            labels: (issue.labels ?? []).map { StoredLabel(name: $0, color: nil) }
+        )
+        workLog = WorkLogIssueExtras(updatedAt: issue.updatedAt, comments: issue.comments)
+    }
+
+    /// Nil until a work log sync has fetched it.
+    var workLogIssue: WorkLogIssue? {
+        guard let workLog else { return nil }
+        return WorkLogIssue(
+            id: core.id, number: core.number, title: core.title, url: core.url, repo: core.repo,
+            author: core.author?.login, createdAt: core.createdAt, comments: workLog.comments,
+            closedAt: core.closedAt, updatedAt: workLog.updatedAt,
+            assignees: core.assignees.map(\.login), labels: core.labels.map(\.name)
+        )
+    }
+
     /// An issue as the issue history fetch has it.
     init(history record: IssueRecord) {
         core = IssueCore(
@@ -313,7 +449,7 @@ extension StoredIssue {
             stateReason: record.stateReason, statusChanges: record.statusChanges, assignedAt: record.assignedAt,
             reopenedAt: record.reopenedAt, subIssuesAddedAt: record.subIssuesAddedAt,
             linkedPullRequests: record.linkedPullRequests, mentionedInPullRequests: record.mentionedInPullRequests,
-            projectFields: record.projectFields
+            projectFields: record.projectFields, subIssuesAdded: record.subIssuesAdded
         )
     }
 
@@ -328,7 +464,7 @@ extension StoredIssue {
             statusChanges: history.statusChanges, assignedAt: history.assignedAt, reopenedAt: history.reopenedAt,
             subIssuesAddedAt: history.subIssuesAddedAt, linkedPullRequests: history.linkedPullRequests,
             mentionedInPullRequests: history.mentionedInPullRequests, projectFields: history.projectFields,
-            updatedAt: history.updatedAt
+            updatedAt: history.updatedAt, subIssuesAdded: history.subIssuesAdded
         )
     }
 }

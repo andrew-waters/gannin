@@ -1,7 +1,7 @@
 import Foundation
 
 /// What every store that fetches a PR shares, so a PR is kept once.
-struct PullRequestCore: Codable, Hashable, Identifiable {
+nonisolated struct PullRequestCore: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -44,7 +44,7 @@ struct PullRequestCore: Codable, Hashable, Identifiable {
 }
 
 /// What only the metrics fetch reads, kept beside the core.
-struct MetricsExtras: Codable, Hashable {
+nonisolated struct MetricsExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched. The core's is the newest
     /// any store has seen, so it can't say whether these are current.
     var updatedAt: Date?
@@ -57,7 +57,7 @@ struct MetricsExtras: Codable, Hashable {
 }
 
 /// What only the work log fetch reads, kept beside the core.
-struct WorkLogExtras: Codable, Hashable {
+nonisolated struct WorkLogExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched (see `MetricsExtras`).
     var updatedAt: Date?
     let closedAt: Date?
@@ -69,7 +69,7 @@ struct WorkLogExtras: Codable, Hashable {
 }
 
 /// What only the workload fetch reads, kept beside the core.
-struct WorkloadExtras: Codable, Hashable {
+nonisolated struct WorkloadExtras: Codable, Hashable, Sendable {
     /// The PR's `updatedAt` when this was fetched. Open PRs are fetched again
     /// at the same `updatedAt` (their checks change without it moving), and
     /// the newer fetch wins.
@@ -90,7 +90,7 @@ struct WorkloadExtras: Codable, Hashable {
     var requestedTeams: [String]?
 }
 
-struct StoredPullRequest: Codable, Hashable, Identifiable {
+nonisolated struct StoredPullRequest: Codable, Hashable, Identifiable, Sendable {
     /// The part of a stored PR one store owns.
     enum Slot { case metrics, workLog, workload }
 
@@ -105,6 +105,13 @@ struct StoredPullRequest: Codable, Hashable, Identifiable {
     var id: String { core.id }
 }
 
+typealias PullRequestWorkloadDelta = WorkloadDelta<StoredPullRequest>
+
+nonisolated extension StoredPullRequest: WorkloadStoredValue {
+    var coreUpdatedAt: Date? { core.updatedAt }
+    var workloadUpdatedAt: Date? { workload?.updatedAt }
+}
+
 /// Every PR the app has fetched, per org and keyed by node ID, in one file
 /// per org. Stores write what they fetched through `merge` and read what's
 /// held, rather than each keeping its own copy.
@@ -112,20 +119,29 @@ final class PullRequestStore {
     static let shared = PullRequestStore()
     /// Bumped when the stored shape changes, so older files are dropped and
     /// fetched again rather than half-filled.
-    static let currentFormat = 1
+    nonisolated static let currentFormat = 1
 
-    private struct File: Codable {
+    private nonisolated struct File: Codable, Sendable {
         var formatVersion: Int
         var pullRequests: [String: StoredPullRequest]
     }
 
     private let cache: OrgJSONCache
+    private let writer: AsyncFileWriter
+    /// Set only from a read of the org's file, or by a merge that began from
+    /// one, never from a placeholder: a store that held an empty copy and then
+    /// saved would overwrite the file with less than it held.
     private var loaded: [String: [String: StoredPullRequest]] = [:]
+    /// Bumped by `clear()` and by clearing the workload's part, so a `prepare`
+    /// or a save's `apply` that began before it can't bring back what was
+    /// cleared.
+    private var epoch = 0
     /// Saves waiting for a burst of writes to end, by org.
     private var delayedSaves: [String: SaveCoalescer] = [:]
 
     init(folder: String = "PullRequests") {
         cache = OrgJSONCache(folder: folder)
+        writer = AsyncFileWriter(cache: cache)
     }
 
     var cacheDirectory: URL { cache.directory }
@@ -170,9 +186,50 @@ final class PullRequestStore {
         save(org)
     }
 
-    /// Writes any save still waiting.
+    /// The org's PRs and the store's epoch, for working out a change away from
+    /// the main actor that `apply` then installs. Hold the dictionary only
+    /// until the work is done: while a copy is alive, `apply`'s first write
+    /// copies the whole dictionary on the main actor.
+    func capture(org: String) -> (held: [String: StoredPullRequest], epoch: Int) {
+        (load(org), epoch)
+    }
+
+    /// Installs what a workload save worked out against the PRs `capture`
+    /// returned (see `WorkloadDelta.apply(to:)` for a PR that has changed
+    /// since). Does nothing and returns false when the workload's part or the
+    /// whole store was cleared since `epoch`.
+    @discardableResult
+    func apply(_ delta: PullRequestWorkloadDelta, org: String, epoch started: Int) -> Bool {
+        guard epoch == started else { return false }
+        guard !delta.entries.isEmpty else { return true }
+        _ = load(org)
+        if delta.apply(to: &loaded[org, default: [:]]) { save(org) }
+        return true
+    }
+
+    /// Hands any save still waiting to the writer and blocks until it has
+    /// written everything handed over; at quit, where nothing can await.
     func flush() {
         delayedSaves.values.forEach { $0.flush() }
+        writer.flush()
+    }
+
+    /// Reads `org`'s file away from the main actor, so the first use of its
+    /// PRs doesn't decode it there. Does nothing once the org is held, and
+    /// drops what it read if the org was loaded meanwhile or the store was
+    /// cleared.
+    func prepare(_ org: String) async {
+        guard loaded[org] == nil else { return }
+        // A clear still removing the folder leaves nothing to read.
+        if writer.isResetting {
+            loaded[org] = [:]
+            return
+        }
+        let started = epoch
+        let cache = cache
+        let held = await Task.detached { Self.read(cache, org) }.value
+        guard epoch == started, loaded[org] == nil else { return }
+        loaded[org] = held
     }
 
     /// Changes a held PR, as after a write to GitHub, so it shows before the
@@ -187,15 +244,21 @@ final class PullRequestStore {
     }
 
     func clear() {
+        epoch += 1
         loaded = [:]
         delayedSaves.values.forEach { $0.cancel() }
-        cache.clear()
+        writer.reset()
     }
 
     /// Removes what one store fetched, in every org, and any PR left with
     /// nothing from a store. The other stores' parts stay.
     func clear(_ slot: StoredPullRequest.Slot) {
-        for org in cache.orgs() {
+        // A workload save working out its change against what was held before
+        // this must not install it over the cleared part. The other slots'
+        // clears leave the workload's part alone, so they don't concern it.
+        if slot == .workload { epoch += 1 }
+        // Orgs held but not yet written have no file to list.
+        for org in Set(cache.orgs()).union(loaded.keys) {
             var held = load(org)
             for (id, var pr) in held {
                 pr.remove(slot)
@@ -206,16 +269,24 @@ final class PullRequestStore {
         }
     }
 
+    /// Reads the file here if `prepare` hasn't, for callers that can't wait.
+    /// The sync entry points of the metrics, work log and workload stores
+    /// call `prepare` first; readers with no async entry (the approval queue,
+    /// the command palette) still decode on the main actor if they come first.
     private func load(_ org: String) -> [String: StoredPullRequest] {
         if let held = loaded[org] { return held }
-        let file = cache.load(File.self, org: org)
-        let held = file?.formatVersion == Self.currentFormat ? file?.pullRequests ?? [:] : [:]
+        let held = writer.isResetting ? [:] : Self.read(cache, org)
         loaded[org] = held
         return held
     }
 
+    private nonisolated static func read(_ cache: OrgJSONCache, _ org: String) -> [String: StoredPullRequest] {
+        let file = cache.load(File.self, org: org)
+        return file?.formatVersion == currentFormat ? file?.pullRequests ?? [:] : [:]
+    }
+
     private func save(_ org: String) {
-        cache.save(File(formatVersion: Self.currentFormat, pullRequests: loaded[org] ?? [:]), org: org)
+        writer.save(File(formatVersion: Self.currentFormat, pullRequests: loaded[org] ?? [:]), org: org)
     }
 
     private func saveSoon(_ org: String) {
@@ -225,7 +296,7 @@ final class PullRequestStore {
     }
 }
 
-extension StoredPullRequest {
+nonisolated extension StoredPullRequest {
     mutating func remove(_ slot: Slot) {
         switch slot {
         case .metrics: metrics = nil

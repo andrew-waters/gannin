@@ -114,6 +114,15 @@ enum ReviewRunMerge {
         return !added(last, after: Array(step.results.dropLast())).isEmpty
     }
 
+    /// Whether `review` is one the lead's own step already gave to a run
+    /// that has finished. The lead's transcript is read again after the run
+    /// ends, and that review must not replace the run's merged result with
+    /// the lead's alone. A later review from Look Again is a new one.
+    static func isRound(_ review: SessionTranscript.ReviewResult, ofFinishedRunLedBy lead: UUID, in run: ReviewRun?) -> Bool {
+        guard let run, run.finishedAt != nil else { return false }
+        return run.steps.first { $0.session == lead }?.results.contains(review) ?? false
+    }
+
     /// The strictest of the steps' verdicts.
     static func strictest(_ verdicts: [String?]) -> String? {
         let order = ["request_changes", "comment", "approve"]
@@ -127,8 +136,7 @@ enum ReviewRunMerge {
     static func combined(_ run: ReviewRun, lead: UUID) -> SessionTranscript.ReviewResult {
         let answered = run.steps.filter { !$0.results.isEmpty }
         // The lead's rounds, latest first, then everyone else's: a later
-        // round asks only for what's new, so its headline or walkthrough
-        // may be missing.
+        // round's reply may leave out its headline or walkthrough.
         let leadRounds = (answered.first { $0.session == lead } ?? answered.first)?.results.reversed() ?? []
         func latest<T>(_ field: (SessionTranscript.ReviewResult) -> T?) -> T? {
             leadRounds.lazy.compactMap(field).first ?? answered.lazy.flatMap { $0.results.reversed() }.compactMap(field).first
@@ -157,6 +165,8 @@ enum ReviewRunMerge {
         result.applied = latest(\.applied)
         result.headline = latest(\.headline)
         result.effort = answered.flatMap { $0.results.compactMap(\.effort) }.max()
+        // The riskiest any step judged it, as with effort.
+        result.risk = answered.flatMap { $0.results.compactMap(\.riskLevel) }.max()?.rawValue
         result.walkthrough = latest(\.walkthrough)
         result.flow = latest(\.flow)
         result.checks = latest(\.checks)
@@ -181,7 +191,7 @@ extension SessionStore {
         let specialists = specialists(org: org, setup: setup)
         var steps: [ReviewStepRun] = []
         for (stage, workflowStage) in workflow.stages.enumerated() {
-            for step in workflowStage.steps {
+            for step in workflowStage.steps where !step.isCommand {
                 let specialist = step.specialist.flatMap { specialists[$0.lowercased()] }
                 var run = ReviewStepRun(
                     id: step.id, stage: stage, title: specialist?.title ?? step.specialist ?? "Gannin's review", specialist: step.specialist,
@@ -241,18 +251,41 @@ extension SessionStore {
     }
 
     /// Asks a step's session to look again for what its rounds so far
-    /// missed. Nothing is edited.
+    /// missed. Nothing is edited. The reply's JSON carries the earlier
+    /// findings too, so a review read from the session's last reply alone
+    /// is complete; `ReviewRunMerge` drops the repeats by `Finding.key`.
     static func roundPrompt(_ pr: PullRequestReference, round: Int, of rounds: Int, found: [SessionTranscript.Finding]) -> String {
-        let list = found.isEmpty ? "Nothing yet." : findingList(found)
+        guard !found.isEmpty else {
+            return """
+                Round \(round) of \(rounds): look at \(pr.repo)#\(pr.number) again for what you've missed so far, keeping to your focus. \
+                This is still a review: don't edit any files. Your earlier rounds found nothing. End the same way with the fenced JSON block \
+                and a summary of this round.
+                """
+        }
         return """
             Round \(round) of \(rounds): look at \(pr.repo)#\(pr.number) again for what you've missed so far, keeping to your focus. \
-            This is still a review: don't edit any files. Your earlier rounds found:
+            This is still a review: don't edit any files. Your earlier rounds found these, as the JSON objects you gave:
 
-            \(list)
+            \(findingObjects(found))
 
-            Don't repeat those. End the same way with the fenced JSON block, with only new findings in `findings` (an empty list \
-            if there are none) and a summary of this round.
+            Don't look for those again, but keep them: end the same way with the fenced JSON block, with each of those objects \
+            copied exactly as written (same `path`, `line`, `comment` and `severity`) and any new findings after them in `findings`, \
+            and a summary of this round.
             """
+    }
+
+    /// Findings as the JSON objects a review's `findings` holds, one per
+    /// line, so a reviewer asked to keep them copies each one exactly. The
+    /// reviewer label is left off: it's added when steps are merged, not by
+    /// the reviewer.
+    static func findingObjects(_ findings: [SessionTranscript.Finding]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return findings.map { finding in
+            var finding = finding
+            finding.reviewer = nil
+            return (try? encoder.encode(finding)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }.joined(separator: "\n")
     }
 
     // MARK: Moving a run on
@@ -466,11 +499,8 @@ extension SessionStore {
         guard var run = sessions[lead]?.reviewRun, run.finishedAt == nil else { return }
         run.finishedAt = .now
         let result = ReviewRunMerge.combined(run, lead: lead)
-        update(lead) {
-            $0.reviewRun = run
-            $0.reviewResult = result
-        }
-        reviewDrafts[lead, default: sessions[lead]?.reviewDraft ?? ReviewDraft()].resultAt = .now
+        update(lead) { $0.reviewRun = run }
+        setReviewResult(result, for: lead)
         save()
         reviewFinished(lead)
         advanceWaitingRuns()

@@ -1,7 +1,7 @@
 import Foundation
 
 /// A merged PR with the timestamps cycle-time metrics are built from.
-struct MetricPullRequest: Codable, Hashable, Identifiable {
+nonisolated struct MetricPullRequest: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let number: Int
     let title: String
@@ -50,14 +50,14 @@ struct MetricPullRequest: Codable, Hashable, Identifiable {
     }
 }
 
-struct MetricReviewRequest: Codable, Hashable {
+nonisolated struct MetricReviewRequest: Codable, Hashable, Sendable {
     let login: String
     let requestedAt: Date
     /// Set when the request was withdrawn before they reviewed.
     var removedAt: Date?
 }
 
-struct MetricReview: Codable, Hashable {
+nonisolated struct MetricReview: Codable, Hashable, Sendable {
     let login: String
     let state: String
     let submittedAt: Date
@@ -65,7 +65,7 @@ struct MetricReview: Codable, Hashable {
 
 /// Per-org metrics history kept on disk. Merged PRs are fetched once and
 /// topped up on each sync; opened counts are cheap and refetched.
-struct MetricsHistory: Codable {
+nonisolated struct MetricsHistory: Codable {
     /// Bumped when the stored PR shape gains fields, so older histories are
     /// dropped and fetched again rather than half-filled.
     static let currentFormat = 5

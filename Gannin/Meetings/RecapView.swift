@@ -2,7 +2,7 @@ import SwiftUI
 
 /// How often the team recaps: periods of `days`, back and forward from a
 /// day one started on, so "every other Monday" lands on the right Mondays.
-struct RecapCadence: Codable, Hashable {
+nonisolated struct RecapCadence: Codable, Hashable {
     var days = 14
     /// A day a period started on, at local midnight.
     var anchor = RecapCadence.defaultAnchor
@@ -248,7 +248,7 @@ struct RecapView: View {
     var body: some View {
         let config = configs.config(for: org)
         let period = config.recapCadence.period(containing: .now, offset: offset)
-        let members = orgs.snapshot(for: org)?.members ?? []
+        let members = orgs.members(for: org)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 Section {

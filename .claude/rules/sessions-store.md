@@ -1,11 +1,11 @@
 ---
 paths:
-  - "Gannin/Sessions/SessionStore*"
-  - "Gannin/Sessions/SessionScript*"
-  - "Gannin/Sessions/SessionLaunch*"
-  - "Gannin/Sessions/WrapUp*"
-  - "Gannin/Sessions/QuitGuard*"
-  - "Gannin/Sessions/ScriptRunner*"
+  - "Gannin/Sessions/**/SessionStore*"
+  - "Gannin/Sessions/**/SessionScript*"
+  - "Gannin/Sessions/**/SessionLaunch*"
+  - "Gannin/Sessions/**/WrapUp*"
+  - "Gannin/Sessions/**/QuitGuard*"
+  - "Gannin/Sessions/**/ScriptRunner*"
 ---
 
 # SessionStore, scripts, wrap-up, quit, ScriptRunner
@@ -24,20 +24,28 @@ paths:
 ## Tabs
 - Insert a tab only through `insertionIndex` and walk them through `displayedTabs`, never `tabs` directly: `tabs` is the one stored order, and the groups (work, then reviews) are derived from it by `tabGroups`, so a writer that skips the helper leaves reviews among work. `SessionTabBar` likewise renders from `tabGroups`, with the group divider only when both groups are non-empty.
 
+## Per-session state
+- Keep a value that changes while a session works in a `PerSession` (`@ObservationIgnored let`), not a `[UUID: Value]` property: `@Observable` tracks the property, not the key, so one session's change re-runs every view that read any session's. `transcripts` and `states` are; the other per-session dictionaries still aren't.
+- Never iterate or filter a `PerSession`: it has no whole-collection read. Walk `sessions` and read each by ID.
+
 ## Wrap-up on close (`WrapUp.swift`)
 - Measure unpushed commits against the upstream, else `origin/<branch>`: a sandbox records no upstream. Read it with its own `SessionChanges`, whatever mode the pane is in (`WorktreeChanges.notPushed`).
 - Ask only for an issue's own session or a quick change's, and only while `isClaudeRunning` (claude or a helper, not its leftover shell). Never ask on Close Other Tabs.
 - Tick `- [ ]` items only in plans and requirements about the issue (not mere mentions), matched by their words, outside front matter and code. Commit one commit per file at the head; the button naming the harness is the confirmation.
-- Keep Running stays the default. Finish and Clean Up is offered only once every PR is merged, and is confirmed.
+- Keep Running stays the default. Finish and Clean Up is offered only once every PR is merged or closed (a closed one never merges, so waiting on it would block Finish for good), and is confirmed.
 
 ## Feedback sent to claude
 - New PR feedback is pasted now if claude awaits a prompt, else queued in `pendingFeedback` until its turn ends. Mark it sent only once pasted, and drop it if claude exits first; never mark it sent early.
 
+## Saving
+- Never write `Sessions.json` or delete a session's folder on the main actor: the folder of a sandboxed session holds its claude home and transcripts, and removing it froze the app. Both go through `AsyncFileWriter`, which keeps them in order, so the folder goes only after the save without its session has landed. Never wait on it from the main actor except through `flushSave`, which blocks for its task at quit, for a few seconds at most.
+
 ## Quit
 - Sandboxes stop only after the quit question is answered (`stopSandboxesForQuit`).
+- Call `flushSave` on every way out (`applicationWillTerminate` and the SIGTERM handler): `saveNow` only hands the file to the writer, and `flushSave` is what waits for it.
 
 ## One-off questions
 - `ClaudeCodeProvider.ask` runs `claude -p` locally if installed, else on the Connect with server with only the tools given; follow-ups use `--resume` in the same folder. `ScriptRunner` runs the script on its box and strips inherited `CLAUDE_CODE_*` variables.
 
 ## Testing
-- `SessionTabGroupsTests.swift`, `WrapUpTests.swift`, `SessionBriefGoalsTests.swift`, `SessionModeTests.swift`, `SessionRulesTests.swift`. `SandboxLaunchTests.swift` covers script generation for sandboxes. Nothing covers `SessionStore.record` or the quit guard.
+- `SessionTabGroupsTests.swift`, `SessionSidebarGroupsTests.swift` (the sidebar's grouping, `SessionSidebarGroups`), `WrapUpTests.swift`, `SessionBriefGoalsTests.swift`, `SessionModeTests.swift`, `SessionRulesTests.swift`. `SandboxLaunchTests.swift` covers script generation for sandboxes. Nothing covers `SessionStore.record` or the quit guard.

@@ -54,6 +54,30 @@ struct RESTCacheTests {
         #expect(await cache.entry(for: "e")?.etag == "6")
     }
 
+    /// Counts how many times its deallocator has run.
+    private final class Released: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func increment() { lock.withLock { count += 1 } }
+    }
+
+    @Test func doesNotKeepTheCallersBuffersAlive() async {
+        let cache = RESTCache(byteLimit: 1000)
+        let released = Released()
+        do {
+            let pointer = UnsafeMutableRawPointer.allocate(byteCount: 10, alignment: 1)
+            pointer.initializeMemory(as: UInt8.self, repeating: 1, count: 10)
+            let original = Data(bytesNoCopy: pointer, count: 10, deallocator: .custom { pointer, _ in
+                pointer.deallocate()
+                released.increment()
+            })
+            await cache.store(original, etag: "1", for: "a")
+        }
+        #expect(released.value == 1)
+        #expect(await cache.entry(for: "a")?.data == bytes(10))
+    }
+
     @Test func removeAllEmptiesIt() async {
         let cache = RESTCache(byteLimit: 100)
         await cache.store(bytes(10), etag: "1", for: "a")

@@ -9,10 +9,11 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 #[derive(Clone)]
 pub struct Pr {
+    /// GitHub's node id, which starting a review needs; empty if unknown.
+    pub id: String,
     pub repo: String,
     pub number: i64,
     pub title: String,
@@ -29,12 +30,10 @@ pub struct Pr {
 /// An issue assigned to you, from the live query.
 #[derive(Clone)]
 pub struct Issue {
-    pub id: String,
     pub repo: String,
     pub number: i64,
     pub title: String,
     pub url: String,
-    pub updated: DateTime<Utc>,
 }
 
 impl Pr {
@@ -77,7 +76,6 @@ impl Pr {
 
 #[derive(Default, Clone)]
 pub struct Work {
-    pub login: Option<String>,
     pub reviews: Vec<Pr>,
     pub mine: Vec<Pr>,
     /// Live: issues assigned to you in every org. Nil from the cache,
@@ -89,13 +87,14 @@ pub struct Work {
 const LIVE_PR_FIELDS: &str = "id number title url isDraft createdAt updatedAt reviewDecision mergeable author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
 /// `EngineerWatch.engineerWork()`: one query, three searches, every org.
-pub fn load_live(token: &str, login: Option<String>) -> Result<Work, crate::github::Error> {
+pub fn load_live(token: &str) -> Result<Work, crate::github::Error> {
     let query = format!(
         "query {{ reviews: search(type: ISSUE, query: \"is:open is:pr review-requested:@me archived:false sort:updated-desc\", first: 40) {{ nodes {{ __typename ... on PullRequest {{ {LIVE_PR_FIELDS} }} }} }} mine: search(type: ISSUE, query: \"is:open is:pr author:@me archived:false sort:updated-desc\", first: 40) {{ nodes {{ __typename ... on PullRequest {{ {LIVE_PR_FIELDS} }} }} }} issues: search(type: ISSUE, query: \"is:open is:issue assignee:@me archived:false sort:updated-desc\", first: 25) {{ nodes {{ __typename ... on Issue {{ id number title url updatedAt repository {{ nameWithOwner }} }} }} }} }}"
     );
     let data = crate::github::graphql(token, &query, serde_json::json!({}))?;
     let pr = |node: &serde_json::Value| -> Option<Pr> {
         Some(Pr {
+            id: node["id"].as_str().unwrap_or_default().to_string(),
             repo: node["repository"]["nameWithOwner"].as_str()?.to_string(),
             number: node["number"].as_i64()?,
             title: node["title"].as_str()?.to_string(),
@@ -113,38 +112,19 @@ pub fn load_live(token: &str, login: Option<String>) -> Result<Work, crate::gith
         .iter()
         .filter_map(|node| {
             Some(Issue {
-                id: node["id"].as_str()?.to_string(),
                 repo: node["repository"]["nameWithOwner"].as_str()?.to_string(),
                 number: node["number"].as_i64()?,
                 title: node["title"].as_str()?.to_string(),
                 url: node["url"].as_str()?.to_string(),
-                updated: node["updatedAt"].as_str()?.parse().ok()?,
             })
         })
         .collect();
     Ok(Work {
-        login,
         reviews: list("reviews").iter().filter_map(pr).collect(),
         mine: list("mine").iter().filter_map(pr).collect(),
         issues: Some(issues),
         live: true,
     })
-}
-
-/// The signed-in login from Gannin's `viewer` preference (JSON in a data
-/// value), read with the system's tools.
-fn viewer() -> Option<String> {
-    #[derive(Deserialize)]
-    struct Viewer {
-        login: String,
-    }
-    let output = Command::new("/bin/sh")
-        .arg("-c")
-        .arg("/usr/bin/defaults export dev.andon.gannin - | /usr/bin/plutil -extract viewer raw -o - - | /usr/bin/base64 -d")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    serde_json::from_slice::<Viewer>(&output.stdout).ok().map(|v| v.login)
 }
 
 #[derive(Deserialize)]
@@ -162,6 +142,8 @@ struct Stored {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Core {
+    #[serde(default)]
+    id: String,
     number: i64,
     title: String,
     url: String,
@@ -191,12 +173,11 @@ fn store_path(org: &str) -> PathBuf {
     crate::cache::path(crate::cache::Kind::PullRequests, org)
 }
 
-/// Reads the org's PR cache as `login` (the pilot's signed-in viewer),
-/// else as whoever Gannin is signed in as; call off the main thread (it
-/// can be tens of MB).
+/// Reads the org's PR cache as `login`, else as the pilot's signed-in
+/// viewer; call off the main thread (it can be tens of MB).
 pub fn load(org: &str, login: Option<String>) -> Work {
-    let login = login.or_else(viewer);
-    let mut work = Work { login: login.clone(), ..Default::default() };
+    let login = login.or_else(|| crate::auth::saved_viewer().map(|v| v.login));
+    let mut work = Work::default();
     let Some(login) = login else { return work };
     let Ok(bytes) = std::fs::read(store_path(org)) else { return work };
     let Ok(store) = serde_json::from_slice::<Store>(&bytes) else { return work };
@@ -208,6 +189,7 @@ pub fn load(org: &str, login: Option<String>) -> Work {
         let author = stored.core.author.map(|a| a.login);
         let asked = workload.requested_reviewers.iter().any(|p| p.login == login);
         let pr = Pr {
+            id: stored.core.id,
             repo: stored.core.repo,
             number: stored.core.number,
             title: stored.core.title,

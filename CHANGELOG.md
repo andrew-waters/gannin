@@ -9,6 +9,78 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ## [Unreleased]
 
+### Added
+- The Inbox marks a PR that is stacked with another PR in it with a stack icon after its title; hover it for the PRs it merges after and the ones that merge after it. It reads the PR's branches and its "Depends on", "Blocked by" or "Needs" lines, and leaves out a PR it names that isn't in the Inbox, since that one may have merged. The Inbox now asks GitHub for each of its PRs' branches and description once, as it does for their checks
+- A review's button row has **Review Stack**, beside Explain, so a PR already being reviewed can be reviewed with the PRs it's stacked with without going back to its drawer. The review that's open is kept as it is
+- **Review Stack** on a PR's drawer, window and right-click menu reviews it with the PRs it's stacked with. It finds what the PR needs merged first and what needs it (PRs stacked on its branch, and PRs whose description names it), shows them in merge order to untick, then reviews the ticked ones in that order, each starting once the one before has a result and told the stack and what the earlier reviews found. Merged and closed PRs are shown but not followed, and nothing is posted to GitHub
+- A session's PRs pane lists its pull requests in merge order and shows **Merge after** on an open PR that needs others merged first, read from a PR stacked on another's branch in the same repo or a "Depends on", "Blocked by" or "Needs" line (or a "Dependencies" list) in its description. Work sessions are now told to write that line when a PR needs another
+- A workflow's `local` stage checks the work before it leaves your Mac. When a Work on This session runs `git push`, `gh pr create` or `gh pr ready`, Gannin holds it, runs the stage's reviewers (Claude Code or Junie, in a throwaway copy of the worktree) and commands in the worktree as it stands, and tells the session what they found. A worktree with changes that aren't committed isn't cleared and gets no reviewers that round: the session is told to commit them first (a `.DS_Store`, `.claude/settings.local.json` or a submodule's own content doesn't count; a command that rewrites a tracked file holds every round, and Push Anyway is the way out). A push is reviewed at its repository's top level, so one from a subfolder is reviewed whole. A command or Claude Code reviewer that runs past 15 minutes is stopped, and a Junie reviewer past 10. A commit is let through once the commands pass and no blocker or major is open, or when no reviewer has a round left (three rounds if its step sets none, counted per review: a push held by a failing command doesn't use one up); a reviewer that gives no answer holds the push only for findings of its own that an earlier round left open. A commit is held, not cleared, when the worktree's HEAD isn't the commit pushed, when its state can't be read, or when nothing has looked at it (no command, and every reviewer failed to run or never answered); a specialist that can't be found fails its step instead of holding every push for good; each repository of a harness session has its own check. The session's Activity pane has a Local review section showing where the check stands and each step's last result, with Stop for a round that is running and Push Anyway (after you confirm it) to let a held commit through, which is the way out of a hold the commands keep up. The session's brief lists its commands and reviewers. A push read while a round runs waits its turn and is answered once, and Push Anyway names the commit it lets through and stops only that commit's round. A push has to run inside the session's worktree to be reviewed; one from another directory (a plan pushed from the harness, say) is shown in the section too, and Push Anyway lets its commit through. It works for an issue's session on this Mac outside a sandbox, not for a Quick Change or a scheduled run, and a session whose Claude was started without the check (a scheduled run's session handed back to you) is not held until Claude is restarted, which the section says. A session with a reviewer Gannin can run in its `local` stage gets no separate pair review; one with commands alone keeps it. A session keeps the workflow it started with
+- Harness › Workflows has a **When** control for a stage other than the session's: select any step in it and choose before the session, on each push (Work on This only) or after the PR opens, or leave it on the default, which is shown and follows where the stage sits around the session. Until now only editing `.gannin/agent-workflows.json` by hand could set it, so a stage below the session always ran after the PR opened
+- Harness › Workflows offers **Rounds** for a reviewer step in a `local` stage, from 1 to 5, and its card shows them (three when the step sets none). A step set to 1 round keeps 1 instead of reading as unset, which means three. A finding holds the push only while some local reviewer has a round left after the current one, so a lone reviewer with 1 round sends the session its findings without holding the push
+
+### Changed
+- The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.
+- Changing an issue's labels, assignees, status or board fields now redraws only the pages showing that org's issues or that board, not every issue and board page, so the change shows straight away on large orgs.
+- Avatars are downloaded at the size they're shown (twice it, for Retina) instead of GitHub's 460px original, which cuts memory and network use on pages with many people.
+- Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.
+
+### Fixed
+- A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push (not `main` or `master`, and the newest four) and searches GitHub for each one.
+- A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included.
+- An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh
+- The Overview's attention list (Act now, Today, Keep an eye on) finds the workflows that are red on their default branch without working out every Actions insight each time the page redraws, which shortens the pause when its rows change.
+- The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
+- A comment you add to a PR review on a line that a later push removes from the diff no longer blocks posting. It's shown at the top of its file as one that won't be posted, with the button to remove it, and is left out of what Post Review sends
+
+## [0.0.7] - 2026-12-02
+
+### Added
+- Gannin GPUI (`Gannin-GPUI.dmg`) now ships alongside the Swift Mac app on every release, with its own built-in updater (`Check for Updates…`), Security › Scans, Security › SBOM (Go, JS/pnpm workspaces and Kustomize/Helm deployments), Harness Files, workflows and scheduler
+- Agent workflows keep the `when` on a stage and the `command` and `holds` on a step that another build of Gannin wrote into `.gannin/agent-workflows.json`, and skip command steps when starting sessions and reviews, instead of running them as empty steps. Gannin doesn't run them yet, and a Mac on an older build drops these keys when it saves the file
+- A workflow stage's `when` decides how Work on This uses it: `prepare` stages prepare the session's brief and `pr` stages review the pull requests it opens, wherever they sit around the session. A `local` stage is left out until Gannin can run it. A stage with no `when` is placed by where it sits, as before
+- A view with two or more filters can match Any filter instead of All, so it can say "assigned to me or labelled urgent"
+- PR reviews rate their merge risk (Low, Medium or High), shown on the Overview beside Effort and kept in the review record
+- ⇧⌘F finishes a PR review, asking first as the Finish button does
+- Review History, from the menu of the sidebar's Reviews heading or a finished review, lists finished PR reviews with search and removes several at once, opens a review's pull request on double-click, and can be resized
+
+### Changed
+- A PR review's Overview no longer says "Approved" when the reviewer who approved has been asked to review again: it waits on them, and a session's PR row says "Re-review requested"
+- A PR review's Overview says "Approved" when the PR has been approved on GitHub
+- Added and removed lines in code diffs have stronger green and red tints, so changes stand out more
+- The work log no longer keeps its own copy of each issue's title, repo and author: it shares the one the rest of the app holds, and takes issue changes from the change feed. Existing work log caches carry over without refetching
+
+### Fixed
+- Submitting a review or changing a PR's reviewers no longer makes the app lag: the edit changes only that PR, and only the views showing it, and the org it belongs to, update
+- A PR review's later rounds now keep the earlier rounds' findings in the review the session ends on, where they were told not to repeat them and so left them out of the final JSON
+- A session can be finished once every pull request is merged or closed, where a closed one used to keep Finish and Clean Up from being offered
+- The hook that records a session's pull request now reads the tool call as JSON where `jq` is available, so it no longer depends on the order of Claude Code's fields or on how a tool's result is escaped
+- A PR review run by a workflow with several agents now shows every agent's findings and the strictest verdict, in the review, the approval queue and the review record, instead of the lead agent's alone
+- A keychain access prompt no longer freezes Gannin, which could show it as "Not Responding" in the Dock: the GitHub token is read after the window opens, and starting a sandboxed session reads its credentials in the background
+- Finishing or removing a session no longer freezes Gannin while its folder is deleted and the session list is saved, which could show Gannin as "Not Responding" in the Dock
+- Saving fetched PRs and issues, and reading them back when an org's page first opens, no longer freezes Gannin while a large org's file is encoded or decoded. A save still waiting when Gannin is quit with SIGTERM, as the relaunch script does, is now written first
+- The work log no longer drops issues when a week has more than 1000 updated: that week is searched a day at a time
+- Syncing metrics refetches only PRs merged since the last sync (with an hour of overlap) instead of every PR merged in the last day
+- Syncing Actions no longer refetches a repo's whole window of workflow runs every time because one run is stuck as queued or waiting; only runs started in the last week hold the top-up back
+- A review from a workflow with several steps keeps every step's findings once the run finishes, instead of reverting to the first reviewer's alone when its session is read again
+- The "waiting" count in the sidebar and the Dock badge no longer include a review that has finished a turn but has nothing for you to post; reviews count while they need you or have a result you haven't posted
+- Finish Review closes the review's tab right away, instead of waiting on its harness record to be written first
+- A review that Claude re-runs with the same summary, verdict and findings no longer shows as Not Posted again after you've posted it
+- A review you finish no longer comes straight back under Needs your review in the Inbox; it returns only if you're asked to review the PR again
+
+### Changed
+- The brief now says ready-for-review is a script rather than a skill and only hands the note to Gannin, so a session doesn't wonder whether it also triggers reviews or comments
+- The brief now tells a session to run ready-for-review before CI is run on its pull request, not after CI passes
+- Reviewers (pull request reviews and pair-review reviewers) now run Claude Code's Concise output style, so their replies skip preamble and recap (needs Claude Code 2.1.237 or later)
+- Reviewers no longer connect to Claude Code's Remote Control, even when Enable Remote Control for all sessions is on in your Claude Code config
+- The session window's tab bar is shorter, so tabs have less empty space around their text
+- In a planning session, the Requirements pane is dimmed unless Requirements is being reviewed (or the plan is at Agree), and the Tasks stage is dimmed until the tasks are put to the room
+
+### Fixed
+- A review finding that the pull request already has a comment for is no longer listed in the review tab, and a review you've just posted shows its comments straight away instead of after Check for Changes
+- A review finding that repeats an existing comment word for word is now recognised as a duplicate even when it's only a few words long
+- `.vue` files get syntax highlighting in a pull request's diff and in a session's Changes pane, with the template, script and style sections each coloured in their own language
+- Opening a pull request's review again shows its diff at once from the last fetch, then updates it, instead of waiting for GitHub every time
+
 ## [0.0.6] - 2026-11-02
 
 ### Added
@@ -35,6 +107,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Model, in Settings › General, a specialist and a workflow step, is one menu: Gannin's list (now Claude Sonnet 5.5 and Claude Haiku 5.5 in place of Sonnet 5 and Haiku 4.5), the models Claude Code has run with on this Mac lately, the newest of each family (Latest Opus and so on), and Other to type any ID. A model picked before that isn't offered stays as typed, under Other
 
 ### Fixed
+- A learning that covers a whole repo no longer shows as covering every file and PR in a review tab; it shows there only when the reviewer applied it
 - The message box at the bottom of a session keeps what you've typed when you switch to another tab and back
 - A planning question's keyboard shortcuts (letters in One at a Time, arrows, Return and Space in Keyboard List) no longer fire while you type in its text box
 - When the buttons in a review session's header wrap onto a second line, they now start directly below the first line of buttons instead of under the status at the far left

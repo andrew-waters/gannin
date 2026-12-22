@@ -61,6 +61,22 @@ struct SessionPullRequest: Identifiable, Hashable {
     let feedback: [Feedback]
     /// The branch it merges into.
     var baseRef: String? = nil
+    /// Its own branch, which another PR's `baseRef` may name.
+    var headRef: String? = nil
+    /// What its description says must merge first. Only these are kept, not
+    /// the description: an edit to its text must not read as a change to the
+    /// PR, and a long one would be held and compared on every poll.
+    var dependsOn: [PRKey] = []
+    /// From a fork.
+    var isFork = false
+    /// Whether an approval still stands: one given by someone not asked to
+    /// review again. `reviewDecision` stays `APPROVED` through a re-request,
+    /// so it alone can't say the PR is still approved. Nil when not known.
+    var approvalStands: Bool? = nil
+
+    var dependencyItem: PullRequestDependencies.Item {
+        .init(key: PRKey(repo: repo, number: number), headRef: headRef, baseRef: baseRef, written: dependsOn, isFork: isFork, state: state)
+    }
 
     var failed: [Check] { checks.filter { $0.state == .failed } }
     var pending: [Check] { checks.filter { $0.state == .pending } }
@@ -187,8 +203,10 @@ struct SessionPullRequestsPane: View {
                     ))
                     .help("New failing checks and review comments are pasted into the session for Claude to address: now if it's waiting for you, else when it finishes its turn. Settings > General > Agent sets the default.")
                 }
-                ForEach(pullRequests) { pr in
-                    section(pr)
+                let entries = PullRequestDependencies.order(pullRequests.map(\.dependencyItem))
+                let byKey = Dictionary(pullRequests.map { (PRKey(repo: $0.repo, number: $0.number), $0) }, uniquingKeysWith: { first, _ in first })
+                ForEach(entries, id: \.key) { entry in
+                    if let pr = byKey[entry.key] { section(pr, entry: entry) }
                 }
                 if let error {
                     Text(error)
@@ -208,7 +226,7 @@ struct SessionPullRequestsPane: View {
     }
 
     @ViewBuilder
-    private func section(_ pr: SessionPullRequest) -> some View {
+    private func section(_ pr: SessionPullRequest, entry: PullRequestDependencies.Entry) -> some View {
         let running = sessions.isRunning(session.id)
         let sent = sessions.sent[session.id] ?? []
         Section {
@@ -229,6 +247,18 @@ struct SessionPullRequestsPane: View {
             }
             .font(.callout)
             .labelStyle(DotLabelStyle())
+
+            if pr.state == "OPEN", !entry.outstanding.isEmpty {
+                LabeledContent("Merge after", value: entry.outstanding.map { wait in
+                    wait.state == "CLOSED" ? "\(wait.key.text) (closed)" : wait.key.text
+                }.joined(separator: ", "))
+                    .font(.callout)
+                if entry.inCycle {
+                    Text("This PR waits on PRs that wait for each other, so there's no order to merge them in.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
 
             if !pr.checks.isEmpty {
                 LabeledContent("Checks", value: summary(pr.checks))
@@ -379,7 +409,7 @@ struct SessionPullRequestsPane: View {
 
     private func reviewLabel(_ pr: SessionPullRequest) -> String? {
         switch pr.reviewDecision {
-        case "APPROVED": "Approved"
+        case "APPROVED": pr.approvalStands == false ? "Re-review requested" : "Approved"
         case "CHANGES_REQUESTED": "Changes requested"
         case "REVIEW_REQUIRED": pr.state == "OPEN" ? "Review required" : nil
         default: nil
@@ -426,23 +456,32 @@ extension GitHubAPI {
             .joined(separator: " ")
     }
 
-    /// The org's PRs from the branch, and those at the URLs given, each
-    /// once: newest first, with the URLs of those the branch search found.
+    /// The org's PRs from the branches, and those at the URLs given, each
+    /// once: newest first, with the URLs of those a branch search found.
     /// `repos` are the session's own, so one outside the account still has
-    /// its branch searched (R13). GitHub charges for what's asked, not what
-    /// comes back, so the search asks for five PRs and 50 threads each,
-    /// which a session's branch never needs more of.
-    func sessionPullRequests(org: String, branch: String, urls: [URL], repos: Set<String> = []) async throws -> (pullRequests: [SessionPullRequest], searched: Set<URL>) {
+    /// its branches searched (R13). Each branch is its own search, as one
+    /// search can't match several `head:` values. GitHub charges for what's
+    /// asked, not what comes back, so each search asks for as many PRs as
+    /// `SessionPRLimits.searchResults(tracking:)` gives and 50 threads each.
+    /// `tracking` is how many PRs the session already has.
+    func sessionPullRequests(org: String, branches: [String], urls: [URL], repos: Set<String> = [], tracking: Int = 0) async throws -> (pullRequests: [SessionPullRequest], searched: Set<URL>) {
         let known = urls.prefix(SessionPRLimits.urls).enumerated().map { ("u\($0.offset)", $0.element) }
-        let definitions = (["$q: String!"] + known.map { "$\($0.0): URI!" }).joined(separator: ", ")
+        let outside = Self.outsideRepoQualifiers(repos, org: org)
+        let scope = outside.isEmpty ? GitHubAccounts.scope(org) : "\(GitHubAccounts.scope(org)) \(outside)"
+        let limit = SessionPRLimits.searchResults(tracking: tracking)
+        let branches = Array(branches.prefix(SessionPRLimits.branches))
+        let definitions = (branches.indices.map { "$q\($0): String!" } + known.map { "$\($0.0): URI!" }).joined(separator: ", ")
+        let searches = branches.indices.map { "s\($0): search(type: ISSUE, query: $q\($0), first: \(limit)) { nodes { ...SessionPR } }" }.joined(separator: "\n")
         let lookups = known.map { "\($0.0): resource(url: $\($0.0)) { ...SessionPR }" }.joined(separator: "\n")
         let query = """
             query(\(definitions)) {
-              search(type: ISSUE, query: $q, first: \(SessionPRLimits.searchResults)) { nodes { ...SessionPR } }
+              \(searches)
               \(lookups)
             }
             fragment SessionPR on PullRequest {
-              id number title url state isDraft reviewDecision mergeable baseRefName
+              id number title url state isDraft reviewDecision mergeable baseRefName headRefName isCrossRepository body
+              latestOpinionatedReviews(first: 10) { nodes { state author { login } } }
+              reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
               author { login }
               repository { nameWithOwner }
               commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 80) { nodes {
@@ -456,9 +495,8 @@ extension GitHubAPI {
                 comments(last: 20) { nodes { author { login } body url } } } }
             }
             """
-        let outside = Self.outsideRepoQualifiers(repos, org: org)
-        let scope = outside.isEmpty ? GitHubAccounts.scope(org) : "\(GitHubAccounts.scope(org)) \(outside)"
-        var values: [String: Any] = ["q": "\(scope) is:pr head:\(branch)"]
+        var values: [String: Any] = [:]
+        for (index, branch) in branches.enumerated() { values["q\(index)"] = "\(scope) is:pr head:\(branch)" }
         for (name, url) in known { values[name] = url.absoluteString }
         let response: SessionPRResponse = try await self.query(query, values: values)
         var seen: Set<String> = []
@@ -474,10 +512,14 @@ extension GitHubAPI {
 struct SessionPRProbeRequest {
     let id: UUID
     let org: String
-    let branch: String
+    /// Every branch to search, as `CodeSession.searchedBranches` gives them.
+    let branches: [String]
     /// PRs known by URL that a branch search doesn't find.
     let urls: [URL]
     let repos: Set<String>
+    /// How many PRs the session already has, which sets the search's size
+    /// (`SessionPRLimits.searchResults(tracking:)`).
+    let tracking: Int
 }
 
 extension GitHubAPI {
@@ -496,9 +538,12 @@ extension GitHubAPI {
         for (index, request) in requests.enumerated() {
             let outside = Self.outsideRepoQualifiers(request.repos, org: request.org)
             let scope = outside.isEmpty ? GitHubAccounts.scope(request.org) : "\(GitHubAccounts.scope(request.org)) \(outside)"
-            definitions.append("$q\(index): String!")
-            values["q\(index)"] = "\(scope) is:pr head:\(request.branch)"
-            fields.append("s\(index): search(type: ISSUE, query: $q\(index), first: \(SessionPRLimits.searchResults)) { nodes { ...Probe } }")
+            let limit = SessionPRLimits.searchResults(tracking: request.tracking)
+            for (offset, branch) in request.branches.prefix(SessionPRLimits.branches).enumerated() {
+                definitions.append("$q\(index)_\(offset): String!")
+                values["q\(index)_\(offset)"] = "\(scope) is:pr head:\(branch)"
+                fields.append("s\(index)_\(offset): search(type: ISSUE, query: $q\(index)_\(offset), first: \(limit)) { nodes { ...Probe } }")
+            }
             for (offset, url) in request.urls.prefix(SessionPRLimits.urls).enumerated() {
                 definitions.append("$u\(index)_\(offset): URI!")
                 values["u\(index)_\(offset)"] = url.absoluteString
@@ -511,6 +556,7 @@ extension GitHubAPI {
             }
             fragment Probe on PullRequest {
               id state updatedAt mergeable reviewDecision
+              reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
               commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
             }
             """
@@ -535,11 +581,24 @@ private struct DynamicKey: CodingKey {
 /// never misses a PR the full read shows.
 enum SessionPRLimits {
     static let urls = 10
-    static let searchResults = 5
+    /// Branches searched for one session: its own and those the gate saw.
+    static let branches = 5
+    static let defaultSearchResults = 5
+    static let largeSearchResults = 20
+    /// A session with this many PRs or more gets the larger search: five
+    /// results can leave out a live PR when the branch also has closed ones.
+    static let largeSearchThreshold = 4
+
+    /// How many PRs one branch search asks for, given how many PRs the
+    /// session already has. The probe and the full read both use it.
+    static func searchResults(tracking: Int) -> Int {
+        tracking >= largeSearchThreshold ? largeSearchResults : defaultSearchResults
+    }
 }
 
 /// Each session's fingerprints from the probe, by the request's position:
-/// `s0`'s search nodes and `u0_0`, `u0_1` and so on for its URLs.
+/// `s0_0`, `s0_1` and so on for its branch searches' nodes and `u0_0`,
+/// `u0_1` and so on for its URLs.
 struct ProbeResponse: Decodable {
     let fingerprints: [Int: Set<String>]
 
@@ -563,12 +622,25 @@ struct ProbeResponse: Decodable {
         let updatedAt: String?
         let mergeable: String?
         let reviewDecision: String?
+        let reviewRequests: Requests?
         let commits: Commits?
+
+        /// Who is asked to review, which the full read turns into whether
+        /// an approval still stands: a re-request leaves `reviewDecision`
+        /// as it was, so only the requests tell the probe something changed.
+        struct Requests: Decodable {
+            struct Node: Decodable {
+                struct Reviewer: Decodable { let login: String? }
+                let requestedReviewer: Reviewer?
+            }
+            let nodes: [Node?]?
+        }
 
         var fingerprint: String? {
             guard let id else { return nil }
             let commit = commits?.nodes?.compactMap { $0 }.first?.commit
-            return [id, state, updatedAt, mergeable, reviewDecision, commit?.oid, commit?.statusCheckRollup?.state]
+            let asked = (reviewRequests?.nodes ?? []).compactMap { $0?.requestedReviewer?.login }.sorted().joined(separator: ",")
+            return [id, state, updatedAt, mergeable, reviewDecision, asked, commit?.oid, commit?.statusCheckRollup?.state]
                 .map { $0 ?? "-" }
                 .joined(separator: "|")
         }
@@ -579,7 +651,7 @@ struct ProbeResponse: Decodable {
         var found: [Int: Set<String>] = [:]
         for key in container.allKeys {
             let name = key.stringValue
-            if name.hasPrefix("s"), let index = Int(name.dropFirst()) {
+            if name.hasPrefix("s"), let index = Int(name.dropFirst().prefix { $0 != "_" }) {
                 let nodes = (try? container.decode(Search.self, forKey: key).nodes) ?? []
                 found[index, default: []].formUnion(nodes.compactMap(\.fingerprint))
             } else if name.hasPrefix("u"), let index = Int(name.dropFirst().prefix { $0 != "_" }),
@@ -592,7 +664,7 @@ struct ProbeResponse: Decodable {
 }
 
 /// The search's nodes and each looked-up URL, keyed `u0`, `u1` and so on.
-private struct SessionPRResponse: Decodable {
+struct SessionPRResponse: Decodable {
     let pullRequests: [SessionRawPullRequest]
     /// The search's alone.
     let searched: [SessionRawPullRequest]
@@ -604,9 +676,10 @@ private struct SessionPRResponse: Decodable {
         var found: [SessionRawPullRequest] = []
         var searched: [SessionRawPullRequest] = []
         for key in container.allKeys {
-            if key.stringValue == "search" {
-                searched = (try? container.decode(Search.self, forKey: key).nodes) ?? []
-                found += searched
+            if key.stringValue.hasPrefix("s"), Int(key.stringValue.dropFirst()) != nil {
+                let nodes = (try? container.decode(Search.self, forKey: key).nodes) ?? []
+                searched += nodes
+                found += nodes
             } else if key.stringValue.hasPrefix("u"), let pr = try? container.decode(SessionRawPullRequest.self, forKey: key) {
                 found.append(pr)
             }
@@ -675,6 +748,15 @@ struct SessionRawPullRequest: Decodable {
         let body: String
         let url: URL
     }
+    struct OpinionatedReview: Decodable {
+        let state: String
+        let author: Login?
+    }
+    /// A team (or other non-user) reviewer comes back as an empty object.
+    struct ReviewRequest: Decodable {
+        struct Reviewer: Decodable { let login: String? }
+        let requestedReviewer: Reviewer?
+    }
     struct Thread: Decodable {
         let id: String
         let isResolved: Bool
@@ -696,6 +778,11 @@ struct SessionRawPullRequest: Decodable {
     let reviewDecision: String?
     let mergeable: String?
     let baseRefName: String?
+    let headRefName: String?
+    let isCrossRepository: Bool?
+    let body: String?
+    let latestOpinionatedReviews: Connection<OpinionatedReview>?
+    let reviewRequests: Connection<ReviewRequest>?
     let author: Login?
     let repository: Repository?
     let commits: Connection<CommitNode>?
@@ -753,10 +840,16 @@ struct SessionRawPullRequest: Decodable {
                 comments: [.init(author: who, body: review.body, url: review.url)]
             ))
         }
+        let askedAgain = Set((reviewRequests?.nodes ?? []).compactMap { $0.requestedReviewer?.login })
+        let approvalStands = latestOpinionatedReviews.map { reviews in
+            reviews.nodes.contains { $0.state == "APPROVED" && !askedAgain.contains($0.author?.login ?? "") }
+        }
         return SessionPullRequest(
             id: id, number: number, title: title, url: url, repo: repository.nameWithOwner, author: prAuthor, state: state,
             isDraft: isDraft ?? false, reviewDecision: reviewDecision, mergeable: mergeable,
-            checks: checks.sorted { (order($0.state), $0.name) < (order($1.state), $1.name) }, feedback: feedback, baseRef: baseRefName
+            checks: checks.sorted { (order($0.state), $0.name) < (order($1.state), $1.name) }, feedback: feedback, baseRef: baseRefName,
+            headRef: headRefName, dependsOn: PullRequestDependencies.written(in: body ?? "", repo: repository.nameWithOwner),
+            isFork: isCrossRepository ?? false, approvalStands: approvalStands
         )
     }
 

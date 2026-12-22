@@ -12,8 +12,17 @@ struct SessionWorkflow: Codable, Hashable {
     var before: [PreparedStep]?
     /// The steps after the session, run as a review of each PR it opens.
     var after: AgentWorkflow?
+    /// The stages of its local review, which hold its pushes until the work
+    /// is clear (`LocalReview`); nil when its workflow has none.
+    var local: [AgentStage]?
     /// Steps that couldn't run as written, and why.
     var notes: [String]?
+    /// Whether one of `local`'s steps is a reviewer that can run
+    /// (`LocalReviewRunner.canRun`), decided with the harness's specialists
+    /// when the session started and kept like `local` itself, so the brief,
+    /// the start script, the settings and the pane all give the same answer for
+    /// the session's life. Nil for a session saved before this was kept.
+    var localHasReviewer: Bool?
 }
 
 /// A one-shot step before a session: its prompt, written whole when the
@@ -45,7 +54,7 @@ extension SessionStore {
     /// of Gannin's one plain step, built in or not, changes nothing.
     func applyWorkflow(_ activity: WorkflowActivity, to session: inout CodeSession, org: String, setup: HarnessConfig, subject: WorkflowSubject?, workflow picked: AgentWorkflow? = nil) {
         let workflow = picked ?? routedWorkflow(org: org, setup: setup, activity: activity, subject: subject)
-        guard !workflow.isPlain, let step = workflow.interactiveStep ?? workflow.steps.first else { return }
+        guard !workflow.isPlain, let step = workflow.interactiveStep ?? workflow.steps.first(where: { !$0.isCommand }) else { return }
         let specialists = specialists(org: org, setup: setup)
         var notes: [String] = []
         let specialist = step.specialist.flatMap { name in
@@ -79,11 +88,13 @@ extension SessionStore {
         }
         let after = workflow.stepsAfter.isEmpty ? nil : AgentWorkflow(
             id: workflow.id, name: workflow.name,
-            stages: Array(workflow.stages.drop { !$0.steps.contains(where: \.isInteractive) }.dropFirst())
+            stages: workflow.stages(running: .pr)
         )
+        let local = workflow.stages(running: .local)
         session.workflow = SessionWorkflow(
             activity: activity.rawValue, id: workflow.id, name: workflow.name,
-            before: before.isEmpty ? nil : before, after: after, notes: notes.isEmpty ? nil : notes
+            before: before.isEmpty ? nil : before, after: after, local: local.isEmpty ? nil : local, notes: notes.isEmpty ? nil : notes,
+            localHasReviewer: local.isEmpty ? nil : local.flatMap(\.steps).contains { LocalReviewRunner.canRun($0, specialists: specialists) }
         )
     }
 

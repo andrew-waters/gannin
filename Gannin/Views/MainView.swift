@@ -221,6 +221,7 @@ struct MainView: View {
     @Environment(HarnessStore.self) private var harnessStore
     @Environment(\.openWindow) private var openWindow
     @State private var teamID: String?
+    @State private var windowModel = WindowModel()
     @SceneStorage("selectedTab") private var tab: WorkloadTab = .dashboard
     /// The drill-down trail: each entry a page pushed over the one before,
     /// the last one showing.
@@ -601,14 +602,40 @@ struct MainView: View {
         }
     }
 
-    private var workload: Workload? {
+    /// The workload and metrics for this window, rebuilt only when one of
+    /// their inputs changes, not when selection, drawers or hover do.
+    private var built: WindowModel.Built {
+        let config = selectedOrg.map(config(for:)) ?? OrgConfig()
+        let inputs = WindowModel.Inputs(
+            org: selectedOrg,
+            teamID: teamID,
+            windowDays: windowDays,
+            showHidden: showHidden,
+            excludeDrafts: excludeDrafts,
+            hiddenKeys: hidden.keys,
+            config: config,
+            hour: WindowModel.Inputs.hour(),
+            historyRevision: metricsStore.revision,
+            snapshotRevision: selectedOrg.map(orgs.revision(for:)) ?? 0
+        )
+        return windowModel.built(for: inputs) {
+            let workload = buildWorkload(config: config)
+            return WindowModel.Built(workload: workload, metrics: buildMetrics(config: config, workload: workload))
+        }
+    }
+
+    private var workload: Workload? { built.workload }
+
+    private var metrics: OrgMetrics? { built.metrics }
+
+    private func buildWorkload(config: OrgConfig) -> Workload? {
         guard let selectedOrg, let snapshot = orgs.snapshot(for: selectedOrg) else { return nil }
         let team = teamID.flatMap { id in snapshot.teams.first { $0.id == id } }
         let options = Workload.Options(
             excludeDrafts: excludeDrafts,
             hidden: hidden.keys,
             showHidden: showHidden,
-            config: config(for: selectedOrg)
+            config: config
         )
         return Workload(snapshot: snapshot, team: team, options: options)
     }
@@ -624,17 +651,16 @@ struct MainView: View {
         return config
     }
 
-    private var metrics: OrgMetrics? {
+    private func buildMetrics(config: OrgConfig, workload: Workload?) -> OrgMetrics? {
         guard let selectedOrg, let history = metricsStore.history(for: selectedOrg) else { return nil }
-        let snapshot = orgs.snapshot(for: selectedOrg)
-        let team = teamID.flatMap { id in snapshot?.teams.first { $0.id == id } }
+        let team = teamID.flatMap { id in orgs.teams(for: selectedOrg).first { $0.id == id } }
         return OrgMetrics(
             history: history,
             window: MetricsWindow(code: windowDays),
             team: team,
-            members: snapshot?.members ?? [],
+            members: orgs.members(for: selectedOrg),
             hidden: showHidden ? [] : hidden.keys,
-            config: config(for: selectedOrg),
+            config: config,
             openPullRequests: workload?.openPullRequests ?? []
         )
     }
@@ -1104,6 +1130,7 @@ private struct PageStack: View {
                     Spacer()
                     if let reference = pullRequestReference(item) {
                         ReviewWithClaudeButton(reference: reference)
+                        ReviewStackButton(reference: reference)
                         ExplainPullRequestButton(reference: reference)
                     }
                     if let shown {
@@ -1186,7 +1213,7 @@ private struct PageStack: View {
         actionsStore.history(for: org).map {
             PullRequestCIMetrics(
                 history: $0, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                open: orgs.snapshot(for: org)?.openPullRequests ?? [], window: MetricsWindow(code: windowDays), config: configs.config(for: org)
+                open: orgs.openPullRequests(for: org), window: MetricsWindow(code: windowDays), config: configs.config(for: org)
             )
         }
     }
@@ -1273,7 +1300,7 @@ private struct PageStack: View {
         if let workload, let pr = workload.pullRequest(id: id) {
             PullRequestColumn(pr: pr, workload: workload, timing: metrics?.pullRequest(id: id), selection: selection)
         } else if let pr = metrics?.pullRequest(id: id) {
-            MetricPullRequestColumn(pr: pr, selection: selection)
+            MetricPullRequestColumn(pr: pr, org: org, selection: selection)
         } else if let reference {
             PullRequestWindow(reference: reference, isEmbedded: true)
         } else {
@@ -1326,6 +1353,7 @@ struct OrgSidebar: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(RoutineStore.self) private var routines
     @Environment(\.openWindow) private var openWindow
+    @State private var showingReviewHistory = false
 
     /// Documents of the kind that follow the harness's standard, as the page
     /// lists them.
@@ -1445,7 +1473,7 @@ struct OrgSidebar: View {
                     row(.agents)
                     row(.routines)
                     row(.agentQueue)
-                    SessionSidebarRows(org: selectedOrg)
+                    SessionSidebarRows(org: selectedOrg, showingReviewHistory: $showingReviewHistory)
                 }
 
             }
@@ -1456,6 +1484,11 @@ struct OrgSidebar: View {
                         .font(.caption)
                 }
             }
+        }
+        // On the list, which is always present, so the sheet outlives the
+        // session groups inside it.
+        .sheet(isPresented: $showingReviewHistory) {
+            if let selectedOrg { ReviewHistorySheet(org: selectedOrg) }
         }
         .task(id: selectedOrg) {
             if let selectedOrg { await projectStore.loadBoards(org: selectedOrg) }
@@ -1627,7 +1660,7 @@ struct OrgSidebar: View {
         case .pullRequests: return workload.openPullRequests.count
         case .inbox:
             guard let login = auth.viewer?.login else { return 0 }
-            let inbox = Inbox(login: login, workload: workload, history: nil, workflow: IssueWorkflow())
+            let inbox = Inbox(login: login, workload: workload, history: nil, workflow: IssueWorkflow(), isFinished: sessions.isFinishedReview)
             // Held approvals GitHub no longer lists as review requests are in the Inbox too.
             let listed = Set(inbox.reviews.map(\.pr.id))
             return inbox.count + sessions.approvalQueue(in: workload.openPullRequests, login: login).filter { !listed.contains($0.pr.id) }.count

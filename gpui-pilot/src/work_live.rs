@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    // A session on a server: its worktrees are there.
+    if let Some(server) = crate::servers::server_for(dir) {
+        return crate::servers::git(&server, dir, args).ok().map(|o| String::from_utf8_lossy(&o).to_string());
+    }
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -25,6 +29,11 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// The worktrees in the session's folder: each folder in it that git
 /// knows as a checkout.
 pub fn worktrees(folder: &Path) -> Vec<Worktree> {
+    if let Some(server) = crate::servers::server_for(folder) {
+        let mut names = crate::servers::checkouts(&server, folder);
+        names.sort();
+        return names.iter().filter_map(|name| worktree(&folder.join(name))).collect();
+    }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -136,28 +145,31 @@ pub struct Transcript {
 pub fn transcript(claude_id: &str) -> Transcript {
     let mut out = Transcript { activity: Vec::new(), model: String::new(), context: 0. };
     let Some(path) = crate::review::transcript_path(claude_id) else { return out };
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
-    for entry in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        if entry["type"] != "assistant" || entry["isSidechain"] == true {
+    let Some(entries) = crate::agent::read_transcript_entries(&path) else { return out };
+    for entry in entries {
+        if entry.role != crate::agent::Role::Assistant {
             continue;
         }
-        let message = &entry["message"];
-        if let Some(model) = message["model"].as_str() {
-            out.model = model.to_string();
+        if let Some(model) = entry.model {
+            out.model = model;
         }
-        let usage = &message["usage"];
-        let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[*k].as_i64()).sum::<i64>();
-        if used > 0 {
-            let limit = if out.model.contains("[1m]") { 1_000_000. } else { 200_000. };
-            out.context = (used as f32 / limit).min(1.);
+        if entry.input_tokens > 0 {
+            let limit = if out.model.contains("[1m]") || out.model.starts_with("gemini-") { 1_000_000. } else { 200_000. };
+            out.context = (entry.input_tokens as f32 / limit).min(1.);
         }
-        let at = entry["timestamp"].as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
-        for block in message["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
-            let input = &block["input"];
-            let what = ["description", "file_path", "pattern", "command", "url", "query"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
-            let what: String = what.lines().next().unwrap_or("").chars().take(100).collect();
-            let name = block["name"].as_str().unwrap_or("Tool");
-            out.activity.push((at.clone(), if what.is_empty() { name.to_string() } else { format!("{name}: {what}") }));
+        let at = entry.timestamp.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
+        for block in entry.blocks {
+            if let crate::agent::Block::ToolUse { name, input, .. } = block {
+                let what = crate::agent::tool_detail(&name, &input)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                out.activity.push((at.clone(), if what.is_empty() { name } else { format!("{name}: {what}") }));
+            }
         }
     }
     let keep = out.activity.len().saturating_sub(200);
@@ -165,39 +177,70 @@ pub fn transcript(claude_id: &str) -> Transcript {
     out
 }
 
-/// What claude's asking: the tool it last asked to use (saved by the
+/// What the agent is asking: the tool it last asked to use (saved by the
 /// PreToolUse hook) and the numbered choices on its screen.
 pub fn ask(session_dir: &Path, screen: &str) -> Ask {
     let tool: Value = std::fs::read(session_dir.join("tool.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let name = tool["tool_name"].as_str().unwrap_or("").to_string();
     let input = &tool["tool_input"];
-    if name == "AskUserQuestion" {
-        let questions: Vec<Question> = input["questions"]
+    if crate::agent::is_question_tool(&name) {
+        let questions = questions_in(input);
+        if !questions.is_empty() {
+            return Ask::Questions(questions);
+        }
+    }
+    let text = crate::agent::tool_detail(&name, input)
+        .or_else(|| input["plan"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "Look at the terminal for what it wants to do.".into());
+    Ask::Permission { tool: name, text, choices: screen_choices(screen) }
+}
+
+/// A question tool's questions, from its input: Claude's AskUserQuestion
+/// (options as `{label, description}`, `multiSelect`, "(Recommended)" at
+/// the label's end) or Antigravity's ask_question (options as plain
+/// strings, `is_multi_select`, "(Recommended)" at the start).
+pub fn questions_in(input: &Value) -> Vec<Question> {
+    input["questions"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|q| Question {
                 header: q["header"].as_str().unwrap_or("").to_string(),
                 question: q["question"].as_str().unwrap_or("").to_string(),
-                multi: q["multiSelect"].as_bool().unwrap_or(false),
+                multi: q["multiSelect"].as_bool().or(q["is_multi_select"].as_bool()).unwrap_or(false),
                 options: q["options"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(|o| {
-                        let label = o["label"].as_str().unwrap_or("").to_string();
+                        let label = o.as_str().or(o["label"].as_str()).unwrap_or("").trim();
                         let recommended = label.contains("(Recommended)");
-                        (label.replace(" (Recommended)", ""), o["description"].as_str().unwrap_or("").to_string(), recommended)
+                        let label = label.replace("(Recommended)", "").split_whitespace().collect::<Vec<_>>().join(" ");
+                        (label, o["description"].as_str().unwrap_or("").to_string(), recommended)
                     })
                     .collect(),
             })
-            .collect();
-        if !questions.is_empty() {
-            return Ask::Questions(questions);
+            .collect()
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    #[test]
+    fn claude_and_antigravity_questions_read_the_same() {
+        let claude = serde_json::json!({ "questions": [{ "question": "Q?", "header": "H", "multiSelect": true, "options": [
+            { "label": "A (Recommended)", "description": "why" }, { "label": "B", "description": "" }
+        ] }] });
+        let agy = serde_json::json!({ "questions": [{ "question": "Q?", "is_multi_select": true, "options": [
+            "(Recommended) A", "B"
+        ] }] });
+        for (input, description) in [(claude, "why"), (agy, "")] {
+            let q = &questions_in(&input)[0];
+            assert!(q.multi);
+            assert_eq!(q.options, vec![("A".to_string(), description.to_string(), true), ("B".to_string(), String::new(), false)]);
         }
     }
-    let text = ["command", "file_path", "url", "query", "plan"].iter().find_map(|k| input[*k].as_str()).map(str::to_string).unwrap_or_else(|| "Look at the terminal for what it wants to do.".into());
-    Ask::Permission { tool: name, text, choices: screen_choices(screen) }
 }
 
 /// The numbered choices at the end of the screen, as "1. Yes" and so on,
@@ -221,13 +264,83 @@ pub fn screen_choices(screen: &str) -> Vec<String> {
 /// checks, and the feedback others left (reviews with words, and the first
 /// comment of each unresolved thread).
 pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> {
-    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { title state isDraft reviewDecision mergeable commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } reviews(last: 30) { nodes { author { login } state body } } reviewThreads(last: 50) { nodes { isResolved path line comments(first: 1) { nodes { author { login } body } } } } } } }";
-    let mut out = Vec::new();
-    for url in urls {
-        let Some((repo, number)) = parse_pr(url) else { continue };
-        let Some((owner, name)) = repo.split_once('/') else { continue };
-        let Ok(data) = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })) else { continue };
+    urls.iter().filter_map(|u| parse_pr(u)).filter_map(|(repo, number)| one(token, &repo, number, viewer)).collect()
+}
+
+/// The open PRs that sit between a session's own in a stack without being
+/// its own (opened by another session, say): needed by one of them, and
+/// needing one of them in turn, by a written link or a stacked branch.
+/// Shown in the tree so the chain doesn't break where they'd be.
+pub fn gaps(token: &str, listed: &[WorkPr], viewer: &str) -> Vec<WorkPr> {
+    use crate::pr_deps::{same, Key};
+    let key = |p: &WorkPr| (p.repo.clone(), p.number);
+    let has = |set: &[WorkPr], k: &Key| set.iter().any(|p| same(&key(p), k));
+    let mut found: Vec<WorkPr> = Vec::new();
+    let mut tried: Vec<Key> = Vec::new();
+    let mut looked: Vec<Key> = Vec::new();
+    for _ in 0..4 {
+        let mut missing: Vec<Key> = Vec::new();
+        for p in listed.iter().chain(&found) {
+            let mut wants = p.needs.clone();
+            // A branch stacked on one that isn't listed: the PR for that branch.
+            let base_listed = listed.iter().chain(&found).any(|o| o.repo == p.repo && !o.head.is_empty() && o.head == p.base);
+            // Only for one that says nothing it needs and isn't on a usual
+            // default branch: this runs every refresh.
+            let usual = matches!(p.base.as_str(), "main" | "master" | "develop" | "trunk");
+            if !base_listed && !usual && p.needs.is_empty() && !p.base.is_empty() && matches!(p.state, PrState::Open | PrState::Draft) && !looked.iter().any(|l| same(l, &key(p))) {
+                looked.push(key(p));
+                let owner = p.repo.split('/').next().unwrap_or("");
+                let path = format!("repos/{}/pulls?state=open&per_page=1&head={owner}:{}", p.repo, p.base);
+                if let Ok(v) = crate::github::rest_get(token, &path) {
+                    wants.extend(v[0]["number"].as_i64().map(|n| (p.repo.clone(), n)));
+                }
+            }
+            for k in wants {
+                if !has(listed, &k) && !has(&found, &k) && !tried.iter().any(|t| same(t, &k)) && !missing.iter().any(|m| same(m, &k)) {
+                    missing.push(k);
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        for k in missing {
+            tried.push(k.clone());
+            if let Some(pr) = one(token, &k.0, k.1, viewer).filter(|p| matches!(p.state, PrState::Open | PrState::Draft)) {
+                found.push(pr);
+            }
+        }
+    }
+    // Only those that lead back to the session's own.
+    let mut kept: Vec<WorkPr> = Vec::new();
+    loop {
+        let before = kept.len();
+        for p in &found {
+            if has(&kept, &key(p)) {
+                continue;
+            }
+            let leads = p.needs.iter().any(|k| has(listed, k) || has(&kept, k)) || listed.iter().chain(&kept).any(|o| o.repo == p.repo && !o.head.is_empty() && o.head == p.base);
+            if leads {
+                kept.push(p.clone());
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// One PR, read from GitHub; None when it isn't one (an issue, say).
+fn one(token: &str, repo: &str, number: i64, viewer: &str) -> Option<WorkPr> {
+    let repo = repo.to_string();
+    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { title body baseRefName headRefName state isDraft reviewDecision mergeable commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } reviews(last: 30) { nodes { author { login } state body } } reviewThreads(last: 50) { nodes { isResolved path line comments(first: 1) { nodes { author { login } body } } } } } } }";
+    {
+        let (owner, name) = repo.split_once('/')?;
+        let data = crate::github::graphql(token, query, json!({ "owner": owner, "name": name, "number": number })).ok()?;
         let pr = &data["repository"]["pullRequest"];
+        if !pr.is_object() {
+            return None;
+        }
         let mut failed = Vec::new();
         let mut pending = Vec::new();
         let mut passed = 0;
@@ -270,7 +383,7 @@ pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> 
                 sent: false,
             });
         }
-        out.push(WorkPr {
+        Some(WorkPr {
             repo: repo.clone(),
             number,
             title: pr["title"].as_str().unwrap_or("").into(),
@@ -287,9 +400,11 @@ pub fn pull_requests(token: &str, urls: &[String], viewer: &str) -> Vec<WorkPr> 
             passed,
             failures_sent: false,
             feedback,
-        });
+            needs: crate::pr_deps::needs(pr["body"].as_str().unwrap_or(""), &repo),
+            base: pr["baseRefName"].as_str().unwrap_or("").into(),
+            head: pr["headRefName"].as_str().unwrap_or("").into(),
+        })
     }
-    out
 }
 
 /// "owner/name" and the number from a PR's link.

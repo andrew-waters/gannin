@@ -4,7 +4,7 @@ import SwiftUI
 /// other periods it reports on (a claim period, a short first year). Kept
 /// org-wide in the home harness (`.gannin/accounting.json`), since a company
 /// has one year whichever project is looking.
-struct AccountingCalendar: Codable, Hashable {
+nonisolated struct AccountingCalendar: Codable, Hashable {
     var yearStart: AccountingYearStart?
     var periods: [AccountingPeriod]?
 
@@ -17,7 +17,7 @@ struct AccountingCalendar: Codable, Hashable {
 }
 
 /// The first day of the accounting year, which claims usually follow.
-struct AccountingYearStart: Codable, Hashable {
+nonisolated struct AccountingYearStart: Codable, Hashable {
     var month = 1
     var day = 1
 
@@ -47,7 +47,7 @@ struct AccountingYearStart: Codable, Hashable {
 }
 
 /// A named stretch of days the org reports on, first and last day included.
-struct AccountingPeriod: Codable, Hashable, Identifiable {
+nonisolated struct AccountingPeriod: Codable, Hashable, Identifiable {
     var id = UUID()
     var name: String
     var start: Date

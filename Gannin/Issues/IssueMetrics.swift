@@ -1,7 +1,7 @@
 import Foundation
 
 /// One issue's time in progress under the org's workflow.
-struct IssueTiming: Identifiable {
+nonisolated struct IssueTiming: Identifiable {
     let record: IssueRecord
     /// Spells in an in-progress status (or, falling back, from the first
     /// linked PR to the close). An open spell runs to now.
@@ -87,7 +87,7 @@ struct IssueTiming: Identifiable {
 }
 
 /// Issue metrics for one window, optionally scoped to a team (by assignee).
-struct IssueMetrics {
+nonisolated struct IssueMetrics {
     enum Grouping: String, CaseIterable, Identifiable {
         case type = "Type"
         case label = "Label"
@@ -96,7 +96,7 @@ struct IssueMetrics {
         var id: Self { self }
     }
 
-    enum Granularity: String, CaseIterable, Identifiable {
+    nonisolated enum Granularity: String, CaseIterable, Identifiable {
         case day = "Day"
         case week = "Week"
         case month = "Month"

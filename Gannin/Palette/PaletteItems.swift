@@ -295,7 +295,7 @@ struct PaletteSources {
 
     /// Orgs with neither a snapshot nor an issue history cached.
     var unloadedOrgs: [Organisation] {
-        orgs.orgs.filter { orgs.snapshot(for: $0.login) == nil && issues.history(for: $0.login) == nil }
+        orgs.orgs.filter { !orgs.hasSnapshot(for: $0.login) && issues.history(for: $0.login) == nil }
     }
 
     func items() -> [PaletteItem] {
