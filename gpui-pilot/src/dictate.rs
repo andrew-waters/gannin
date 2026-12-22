@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -74,7 +74,61 @@ pub fn preset_shortcuts() -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// User preferences for voice dictation, saved at `~/.gannin/dictation.json`.
+/// Speed / backend choice for Voice Command Bar & continuous Voice Conversation mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceEngine {
+    /// Local OpenAI-compatible / Ollama server (e.g. Ollama, LM Studio, llama.cpp).
+    LocalModel,
+    /// Direct HTTPS API to Gemini Flash or Claude Haiku (~0.4s, needs API key).
+    DirectApi,
+    /// Warm persistent local Haiku/Flash CLI (~1s, uses existing CLI login, £0 extra).
+    #[default]
+    FastCli,
+    /// Full Marra / Sonnet conversational tier (~2-4s, deeper context).
+    Marra,
+}
+
+impl VoiceEngine {
+    pub const ALL: [VoiceEngine; 4] = [VoiceEngine::LocalModel, VoiceEngine::DirectApi, VoiceEngine::FastCli, VoiceEngine::Marra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceEngine::LocalModel => "Local Model",
+            VoiceEngine::DirectApi => "Direct API (Fast)",
+            VoiceEngine::FastCli => "Fast CLI (Haiku)",
+            VoiceEngine::Marra => "Deep (Marra)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            VoiceEngine::LocalModel => "100% local via Ollama, LM Studio, or any OpenAI-compatible endpoint (private, offline, ultra-low latency on Apple Silicon).",
+            VoiceEngine::DirectApi => "Sub-second direct HTTPS to Gemini Flash or Claude Haiku (uses GEMINI_API_KEY / ANTHROPIC_API_KEY or saved key).",
+            VoiceEngine::FastCli => "Warm local Haiku / Flash CLI process (~1s). Uses your existing CLI sign-in with no extra API key.",
+            VoiceEngine::Marra => "Deeper Sonnet/Marra conversational turn (~2–4s) with full live session, PR, and blueprint awareness.",
+        }
+    }
+}
+
+fn default_local_endpoint() -> String {
+    "http://localhost:11434".into()
+}
+
+fn default_local_model() -> String {
+    "llama3.2".into()
+}
+
+fn default_tts_rate() -> f32 {
+    1.05
+}
+
+fn default_silence_ms() -> u64 {
+    1300
+}
+
+/// User preferences for voice dictation & continuous Voice Mode, saved at
+/// `~/.gannin/dictation.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DictatePrefs {
     /// Send the dictated prompt to the LLM automatically once dictation stops.
@@ -94,6 +148,24 @@ pub struct DictatePrefs {
     /// without waiting for Enter confirmation.
     #[serde(default)]
     pub command_auto_run: bool,
+    /// Speed / backend choice for continuous Voice Mode ("Talk to Gannin").
+    #[serde(default)]
+    pub voice_engine: VoiceEngine,
+    /// Preferred macOS `AVSpeechSynthesisVoice` identifier (`None` = system default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice: Option<String>,
+    /// Speech rate multiplier (`1.0` = Normal, `1.12` = Brisk, `1.25` = Fast).
+    #[serde(default = "default_tts_rate")]
+    pub tts_rate: f32,
+    /// Silence duration (ms) after speaking before Voice Mode submits a turn.
+    #[serde(default = "default_silence_ms")]
+    pub silence_ms: u64,
+    /// Base URL for a local OpenAI-compatible / Ollama server (e.g. `http://localhost:11434`).
+    #[serde(default = "default_local_endpoint")]
+    pub local_endpoint: String,
+    /// Model name on the local server (e.g. `llama3.2`, `qwen2.5:7b`, `gemma3:4b`).
+    #[serde(default = "default_local_model")]
+    pub local_model: String,
 }
 
 impl Default for DictatePrefs {
@@ -104,6 +176,12 @@ impl Default for DictatePrefs {
             shortcut: default_shortcut(),
             command_shortcut: default_command_shortcut(),
             command_auto_run: false,
+            voice_engine: VoiceEngine::FastCli,
+            tts_voice: None,
+            tts_rate: default_tts_rate(),
+            silence_ms: default_silence_ms(),
+            local_endpoint: default_local_endpoint(),
+            local_model: default_local_model(),
         }
     }
 }
@@ -402,6 +480,8 @@ pub struct Snapshot {
     pub transcript: String,
     pub level: f32,
     pub error: Option<String>,
+    /// Elapsed milliseconds since the transcript last changed (None until speech arrives).
+    pub silent_ms: Option<u64>,
 }
 
 struct SharedState {
@@ -409,13 +489,22 @@ struct SharedState {
     generation: u64,
     status: Status,
     transcript: String,
+    last_speech_at: Option<Instant>,
     level: f32,
     error: Option<String>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
-        Self { owner: None, generation: 0, status: Status::Idle, transcript: String::new(), level: 0.0, error: None }
+        Self {
+            owner: None,
+            generation: 0,
+            status: Status::Idle,
+            transcript: String::new(),
+            last_speech_at: None,
+            level: 0.0,
+            error: None,
+        }
     }
 }
 
@@ -443,6 +532,7 @@ pub fn start(owner: u64) -> u64 {
         s.generation = gen;
         s.status = Status::Starting;
         s.transcript.clear();
+        s.last_speech_at = None;
         s.level = 0.0;
         s.error = None;
         prev
@@ -494,10 +584,74 @@ pub fn snapshot(owner: u64) -> Snapshot {
             transcript: s.transcript.clone(),
             level: s.level,
             error: s.error.clone(),
+            silent_ms: s.last_speech_at.map(|t| t.elapsed().as_millis() as u64),
         }
     } else {
-        Snapshot { active: false, status: Status::Idle, transcript: String::new(), level: 0.0, error: None }
+        Snapshot { active: false, status: Status::Idle, transcript: String::new(), level: 0.0, error: None, silent_ms: None }
     }
+}
+
+// MARK: - Text-to-Speech (TTS)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TtsVoice {
+    pub id: String,
+    pub name: String,
+    pub language: String,
+    /// 3 = Premium, 2 = Enhanced, 1 = Default
+    pub quality: u8,
+}
+
+static TTS_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// True while Gannin is currently speaking via native TTS.
+pub fn is_speaking() -> bool {
+    TTS_SPEAKING.load(Ordering::SeqCst)
+}
+
+/// Speaks `text` aloud using the user's configured voice & speech rate.
+/// Queues after any currently playing sentence so streamed sentences play smoothly.
+pub fn speak(text: &str) {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    let _ = state(); // ensures callbacks are initialized
+    let p = prefs();
+    TTS_SPEAKING.store(true, Ordering::SeqCst);
+    platform::tts_speak(cleaned, p.tts_voice.as_deref(), p.tts_rate);
+}
+
+/// Speaks a sample with an explicit voice & rate (for Settings preview).
+pub fn preview_voice(voice_id: Option<&str>, rate: f32) {
+    let _ = state();
+    platform::tts_stop();
+    TTS_SPEAKING.store(true, Ordering::SeqCst);
+    platform::tts_speak("Gannin voice mode is ready.", voice_id, rate);
+}
+
+/// Immediately interrupts any ongoing speech (for barge-in or ending Voice Mode).
+pub fn stop_speaking() {
+    let _ = state();
+    TTS_SPEAKING.store(false, Ordering::SeqCst);
+    platform::tts_stop();
+}
+
+/// Lists installed native voices, preferring English Premium/Enhanced voices first.
+pub fn available_voices() -> Vec<TtsVoice> {
+    let mut voices = platform::tts_list_voices();
+    // Keep English voices (plus any currently selected voice) sorted best-quality first.
+    voices.retain(|v| v.language.to_ascii_lowercase().starts_with("en"));
+    voices.sort_by(|a, b| b.quality.cmp(&a.quality).then_with(|| a.name.cmp(&b.name)));
+    // Deduplicate same name+language keeping highest quality.
+    let mut out: Vec<TtsVoice> = Vec::new();
+    for v in voices {
+        if !out.iter().any(|e| e.name == v.name && e.language == v.language) {
+            out.push(v);
+        }
+    }
+    out.truncate(14);
+    out
 }
 
 /// Combines text that was already in a composer before dictation began with the
@@ -823,8 +977,10 @@ pub fn mic_button(
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{state, Status};
-    use std::ffi::{c_char, CStr};
+    use super::{state, Status, TtsVoice, TTS_SPEAKING};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     extern "C" {
         fn gannin_dictate_set_callbacks(
@@ -835,6 +991,13 @@ mod platform {
         fn gannin_dictate_start(gen: u64);
         fn gannin_dictate_stop(gen: u64);
         fn gannin_dictate_cancel(gen: u64);
+        fn gannin_tts_set_callback(cb: extern "C" fn(i32));
+        fn gannin_tts_speak(text: *const c_char, voice_id: *const c_char, rate: f32);
+        fn gannin_tts_stop();
+        fn gannin_tts_list_voices(
+            cb: extern "C" fn(*const c_char, *const c_char, *const c_char, i32, *mut c_void),
+            ctx: *mut c_void,
+        );
     }
 
     extern "C" fn on_text(gen: u64, text: *const c_char, is_final: i32) {
@@ -844,6 +1007,9 @@ mod platform {
         let spoken = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
         if let Ok(mut s) = state().lock() {
             if s.generation == gen {
+                if spoken != s.transcript && !spoken.trim().is_empty() {
+                    s.last_speech_at = Some(Instant::now());
+                }
                 s.transcript = spoken;
                 if is_final != 0 {
                     s.status = Status::Idle;
@@ -889,9 +1055,33 @@ mod platform {
         }
     }
 
+    extern "C" fn on_tts_state(speaking: i32) {
+        TTS_SPEAKING.store(speaking != 0, Ordering::SeqCst);
+    }
+
+    extern "C" fn on_voice_item(
+        id: *const c_char,
+        name: *const c_char,
+        lang: *const c_char,
+        quality: i32,
+        ctx: *mut c_void,
+    ) {
+        if ctx.is_null() || id.is_null() || name.is_null() || lang.is_null() {
+            return;
+        }
+        let list = unsafe { &mut *(ctx as *mut Vec<TtsVoice>) };
+        list.push(TtsVoice {
+            id: unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned(),
+            name: unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned(),
+            language: unsafe { CStr::from_ptr(lang) }.to_string_lossy().into_owned(),
+            quality: quality.clamp(1, 3) as u8,
+        });
+    }
+
     pub fn init() {
         unsafe {
             gannin_dictate_set_callbacks(on_text, on_level, on_state);
+            gannin_tts_set_callback(on_tts_state);
         }
     }
 
@@ -912,11 +1102,34 @@ mod platform {
             gannin_dictate_cancel(gen);
         }
     }
+
+    pub fn tts_speak(text: &str, voice_id: Option<&str>, rate: f32) {
+        let Ok(c_text) = CString::new(text) else { return };
+        let c_voice = voice_id.and_then(|v| CString::new(v).ok());
+        unsafe {
+            gannin_tts_speak(c_text.as_ptr(), c_voice.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), rate);
+        }
+    }
+
+    pub fn tts_stop() {
+        unsafe {
+            gannin_tts_stop();
+        }
+    }
+
+    pub fn tts_list_voices() -> Vec<TtsVoice> {
+        let mut out = Vec::new();
+        unsafe {
+            gannin_tts_list_voices(on_voice_item, &mut out as *mut Vec<TtsVoice> as *mut c_void);
+        }
+        out
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    use super::{state, Status};
+    use super::{state, Status, TtsVoice, TTS_SPEAKING};
+    use std::sync::atomic::Ordering;
 
     pub fn init() {}
 
@@ -932,6 +1145,15 @@ mod platform {
 
     pub fn stop(_gen: u64) {}
     pub fn cancel(_gen: u64) {}
+    pub fn tts_speak(_text: &str, _voice_id: Option<&str>, _rate: f32) {
+        TTS_SPEAKING.store(false, Ordering::SeqCst);
+    }
+    pub fn tts_stop() {
+        TTS_SPEAKING.store(false, Ordering::SeqCst);
+    }
+    pub fn tts_list_voices() -> Vec<TtsVoice> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -986,6 +1208,12 @@ mod tests {
             shortcut: "alt-space".into(),
             command_shortcut: "cmd-k".into(),
             command_auto_run: true,
+            voice_engine: VoiceEngine::LocalModel,
+            tts_voice: Some("com.apple.voice.enhanced.en-GB.Daniel".into()),
+            tts_rate: 1.15,
+            silence_ms: 900,
+            local_endpoint: "http://localhost:1234".into(),
+            local_model: "qwen2.5:7b".into(),
         };
         let json = serde_json::to_string(&custom).unwrap();
         let read: DictatePrefs = serde_json::from_str(&json).unwrap();

@@ -113,6 +113,7 @@ mod todo_editor;
 mod todos;
 mod updater;
 mod voice_cmd;
+mod voice_convo;
 mod work;
 mod zed;
 

@@ -71,6 +71,14 @@ pub struct SettingsPage {
     picking_sound: Option<crate::sounds::SoundEvent>,
     auto_approve_max_risk: Option<String>,
     dictate: crate::dictate::DictatePrefs,
+    available_voices: Vec<crate::dictate::TtsVoice>,
+    api_key_input: Entity<editor::Editor>,
+    api_key_note: Option<String>,
+    local_endpoint_input: Entity<editor::Editor>,
+    local_model_input: Entity<editor::Editor>,
+    local_models: Vec<String>,
+    local_models_loading: bool,
+    local_models_note: Option<String>,
     recording_shortcut: Option<RecordingTarget>,
     shortcut_note: Option<String>,
     focus: FocusHandle,
@@ -136,6 +144,24 @@ impl SettingsPage {
             editor.set_placeholder_text("Search repositories, or type owner/name", window, cx);
             editor
         });
+        let api_key_input = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_placeholder_text("Paste Gemini (AIza…) or Anthropic (sk-ant-…) API key", window, cx);
+            editor
+        });
+        let dictate_prefs = crate::dictate::prefs();
+        let local_endpoint_input = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_placeholder_text("http://localhost:11434", window, cx);
+            editor.set_text(dictate_prefs.local_endpoint.clone(), window, cx);
+            editor
+        });
+        let local_model_input = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_placeholder_text("llama3.2, qwen2.5:7b, gemma3:4b…", window, cx);
+            editor.set_text(dictate_prefs.local_model.clone(), window, cx);
+            editor
+        });
         let notify = |_: &mut Self, _: Entity<editor::Editor>, event: &editor::EditorEvent, cx: &mut Context<Self>| {
             if matches!(event, editor::EditorEvent::BufferEdited) {
                 cx.notify();
@@ -164,7 +190,15 @@ impl SettingsPage {
             available_sounds: crate::sounds::available(),
             picking_sound: None,
             auto_approve_max_risk: crate::schedule::Schedule::load().settings.auto_approve_max_risk,
-            dictate: crate::dictate::prefs(),
+            dictate: dictate_prefs,
+            available_voices: crate::dictate::available_voices(),
+            api_key_input,
+            api_key_note: None,
+            local_endpoint_input,
+            local_model_input,
+            local_models: Vec::new(),
+            local_models_loading: false,
+            local_models_note: None,
             recording_shortcut: None,
             shortcut_note: None,
             focus: cx.focus_handle(),
@@ -1074,6 +1108,39 @@ impl SettingsPage {
             .when_some(caption, |d, c| d.child(c))
     }
 
+    fn refresh_local_models(&mut self, cx: &mut Context<Self>) {
+        let endpoint = self.local_endpoint_input.read(cx).text(cx).trim().to_string();
+        let endpoint = if endpoint.is_empty() {
+            self.dictate.local_endpoint.clone()
+        } else {
+            endpoint
+        };
+        self.local_models_loading = true;
+        self.local_models_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { crate::voice_convo::discover_local_models(&endpoint) })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.local_models_loading = false;
+                match found {
+                    Ok(models) => {
+                        page.local_models_note = Some(format!("Found {} local model{}.", models.len(), if models.len() == 1 { "" } else { "s" }));
+                        page.local_models = models;
+                    }
+                    Err(err) => {
+                        page.local_models.clear();
+                        page.local_models_note = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn set_dictate_shortcut(&mut self, target: RecordingTarget, canonical: String, cx: &mut Context<Self>) {
         self.recording_shortcut = None;
         crate::dictate::set_recording_shortcut(false);
@@ -1239,6 +1306,228 @@ impl SettingsPage {
                         crate::dictate::save_prefs(&page.dictate);
                         cx.notify();
                     }))),
+            )
+            .child(div().mt_1().h(px(1.)).bg(theme.border))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Voice Conversation (Talk to Gannin)"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Speed / engine"))
+                    .children(crate::dictate::VoiceEngine::ALL.into_iter().enumerate().map(|(i, engine)| {
+                        let on = self.dictate.voice_engine == engine;
+                        Self::button(format!("voice-engine-{i}"), engine.label(), on, theme)
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(engine.description().into())).into())
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                page.dictate.voice_engine = engine;
+                                crate::dictate::save_prefs(&page.dictate);
+                                if engine == crate::dictate::VoiceEngine::LocalModel && page.local_models.is_empty() {
+                                    page.refresh_local_models(cx);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.secondary).child(self.dictate.voice_engine.description()))
+            .when(self.dictate.voice_engine == crate::dictate::VoiceEngine::LocalModel, |d| {
+                let current_model = self.dictate.local_model.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.tile)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(72.)).flex_none().text_xs().text_color(theme.secondary).child("Endpoint"))
+                                .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(theme.border).bg(theme.bg).child(self.local_endpoint_input.clone()))
+                                .child(Self::button("local-model-save", "Save", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    let ep = page.local_endpoint_input.read(cx).text(cx).trim().to_string();
+                                    let model = page.local_model_input.read(cx).text(cx).trim().to_string();
+                                    if !ep.is_empty() {
+                                        page.dictate.local_endpoint = crate::voice_convo::normalize_local_base(&ep);
+                                    }
+                                    if !model.is_empty() {
+                                        page.dictate.local_model = model;
+                                    }
+                                    crate::dictate::save_prefs(&page.dictate);
+                                    page.local_models_note = Some(format!("Saved: {} @ {}", page.dictate.local_model, page.dictate.local_endpoint));
+                                    cx.notify();
+                                })))
+                                .child(
+                                    Self::button(
+                                        "local-model-refresh",
+                                        if self.local_models_loading { "Checking…" } else { "Detect" },
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.refresh_local_models(cx))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(72.)).flex_none().text_xs().text_color(theme.secondary).child("Model"))
+                                .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(theme.border).bg(theme.bg).child(self.local_model_input.clone()))
+                                .child(Self::button("local-ep-ollama", "Ollama :11434", false, theme).on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+                                    page.dictate.local_endpoint = "http://localhost:11434".into();
+                                    page.local_endpoint_input.update(cx, |e, cx| e.set_text("http://localhost:11434", window, cx));
+                                    crate::dictate::save_prefs(&page.dictate);
+                                    page.refresh_local_models(cx);
+                                })))
+                                .child(Self::button("local-ep-lmstudio", "LM Studio :1234", false, theme).on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+                                    page.dictate.local_endpoint = "http://localhost:1234".into();
+                                    page.local_endpoint_input.update(cx, |e, cx| e.set_text("http://localhost:1234", window, cx));
+                                    crate::dictate::save_prefs(&page.dictate);
+                                    page.refresh_local_models(cx);
+                                }))),
+                        )
+                        .when(!self.local_models.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(self.local_models.iter().take(12).enumerate().map(|(i, name)| {
+                                        let on = current_model.eq_ignore_ascii_case(name);
+                                        let picked = name.clone();
+                                        Self::button(format!("local-model-pick-{i}"), name.clone(), on, theme).on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                                            page.dictate.local_model = picked.clone();
+                                            page.local_model_input.update(cx, |e, cx| e.set_text(picked.clone(), window, cx));
+                                            crate::dictate::save_prefs(&page.dictate);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                        })
+                        .when_some(self.local_models_note.clone(), |d, n| d.child(div().text_xs().text_color(theme.secondary).child(n))),
+                )
+            })
+            .when(self.dictate.voice_engine == crate::dictate::VoiceEngine::DirectApi, |d| {
+                let status_text = match crate::voice_convo::active_direct_api() {
+                    Some((prov, _, src)) => format!("Active: {prov} ({src})"),
+                    None => "No key set yet — falls back to Fast CLI until a Gemini or Anthropic key is saved or exported.".into(),
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.tile)
+                        .child(div().text_xs().text_color(theme.secondary).child(status_text))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(theme.border).bg(theme.bg).child(self.api_key_input.clone()))
+                                .child(Self::button("voice-api-save", "Save Key", false, theme).on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+                                    let raw = page.api_key_input.read(cx).text(cx).trim().to_string();
+                                    if raw.is_empty() {
+                                        return;
+                                    }
+                                    let mut keys = crate::voice_convo::load_api_keys();
+                                    if raw.starts_with("sk-ant-") {
+                                        keys.anthropic_api_key = Some(raw);
+                                        page.api_key_note = Some("Saved Anthropic API key to ~/.gannin/voice-api.json.".into());
+                                    } else {
+                                        keys.gemini_api_key = Some(raw);
+                                        page.api_key_note = Some("Saved Gemini API key to ~/.gannin/voice-api.json.".into());
+                                    }
+                                    crate::voice_convo::save_api_keys(&keys);
+                                    page.api_key_input.update(cx, |e, cx| e.set_text("", window, cx));
+                                    cx.notify();
+                                })))
+                                .child(Self::button("voice-api-clear", "Clear", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                    crate::voice_convo::save_api_keys(&crate::voice_convo::VoiceApiKeys::default());
+                                    page.api_key_note = Some("Cleared saved API keys.".into());
+                                    cx.notify();
+                                }))),
+                        )
+                        .when_some(self.api_key_note.clone(), |d, n| d.child(div().text_xs().text_color(theme.selected).child(n))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Voice"))
+                    .child(Self::button("tts-voice-default", "System", self.dictate.tts_voice.is_none(), theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                        page.dictate.tts_voice = None;
+                        crate::dictate::save_prefs(&page.dictate);
+                        crate::dictate::preview_voice(None, page.dictate.tts_rate);
+                        cx.notify();
+                    })))
+                    .children(self.available_voices.iter().take(8).enumerate().map(|(i, voice)| {
+                        let selected = self.dictate.tts_voice.as_deref() == Some(voice.id.as_str());
+                        let id = voice.id.clone();
+                        let label = if voice.quality >= 2 { format!("{} ★", voice.name) } else { voice.name.clone() };
+                        Self::button(format!("tts-voice-{i}"), label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.tts_voice = Some(id.clone());
+                            crate::dictate::save_prefs(&page.dictate);
+                            crate::dictate::preview_voice(Some(&id), page.dictate.tts_rate);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(Self::button("tts-voice-test", "Test", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, _| {
+                        crate::dictate::preview_voice(page.dictate.tts_voice.as_deref(), page.dictate.tts_rate);
+                    }))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Speech speed"))
+                    .children([(1.0_f32, "Normal"), (1.12_f32, "Brisk"), (1.25_f32, "Fast")].into_iter().enumerate().map(|(i, (rate, label))| {
+                        let on = (self.dictate.tts_rate - rate).abs() < 0.05;
+                        Self::button(format!("tts-rate-{i}"), label, on, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.tts_rate = rate;
+                            crate::dictate::save_prefs(&page.dictate);
+                            crate::dictate::preview_voice(page.dictate.tts_voice.as_deref(), rate);
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Turn pause"))
+                    .children([(900_u64, "Short (0.9s)"), (1300_u64, "Normal (1.3s)"), (2000_u64, "Relaxed (2.0s)")].into_iter().enumerate().map(|(i, (ms, label))| {
+                        let on = self.dictate.silence_ms == ms;
+                        Self::button(format!("tts-silence-{i}"), label, on, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.silence_ms = ms;
+                            crate::dictate::save_prefs(&page.dictate);
+                            cx.notify();
+                        }))
+                    })),
             )
             .when_some(self.shortcut_note.clone(), |d, note| {
                 d.child(div().text_xs().text_color(theme.orange()).child(note))

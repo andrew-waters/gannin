@@ -763,13 +763,19 @@ fn query_agy_fallback(prompt: &str) -> Result<String, String> {
 }
 
 /// Routes a spoken or typed command using Tier 1 (instant local match) first,
-/// falling back to Tier 2 (warm Haiku / Agy JSON router). Run off the main thread.
+/// falling back to Tier 2 (local Ollama/OpenAI model when selected in Settings,
+/// else warm Haiku / Agy JSON router). Run off the main thread.
 pub fn route(utterance: &str, ctx: &ContextSnapshot) -> Result<RouteResult, String> {
     if let Some(cmd) = parse_fast(utterance, ctx) {
         return Ok(RouteResult::Command(cmd));
     }
     let prompt = build_user_prompt(utterance, ctx);
-    let raw = query_warm_claude(&prompt).or_else(|claude_err| query_agy_fallback(&prompt).map_err(|_| claude_err))?;
+    let prefs = crate::dictate::prefs();
+    let raw = if prefs.voice_engine == crate::dictate::VoiceEngine::LocalModel {
+        crate::voice_convo::call_local_model(&prefs.local_endpoint, &prefs.local_model, SYSTEM_PROMPT, &prompt)?
+    } else {
+        query_warm_claude(&prompt).or_else(|claude_err| query_agy_fallback(&prompt).map_err(|_| claude_err))?
+    };
     parse_llm_json(&raw, ctx)
 }
 

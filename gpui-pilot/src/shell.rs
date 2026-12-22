@@ -605,6 +605,8 @@ pub struct Workspace {
     /// Spotlight-style Voice Command Bar overlay for navigating, filtering, and
     /// launching sessions by speech or text.
     voice_hud: Option<VoiceHud>,
+    /// Continuous two-way hands-free Voice Conversation mode ("Talk to Gannin").
+    voice_mode: Option<VoiceMode>,
     /// Brief confirmation toast after a voice command runs: `(message, is_error, id)`.
     voice_toast: Option<(String, bool, u64)>,
     voice_toast_gen: u64,
@@ -1109,6 +1111,7 @@ impl Workspace {
             paused_sessions: Default::default(),
             broadcast: None,
             voice_hud: None,
+            voice_mode: None,
             voice_toast: None,
             voice_toast_gen: 0,
             sync: SyncStatus { prefs: sync_prefs, ..SyncStatus::default() },
@@ -6235,6 +6238,38 @@ impl Workspace {
                     .child(gpui::svg().path(crate::icons::MIC).size(px(12.)).text_color(if listening { theme.critical() } else if active { theme.fg } else { theme.secondary }))
                     .child(if listening { "Listening…".to_string() } else { format!("Command  {key}") })
             })
+            .child({
+                let mode_on = self.voice_mode.is_some();
+                let phase = self.voice_mode.as_ref().map(|m| m.phase);
+                let (label, tint) = match phase {
+                    Some(VoiceModePhase::Listening) => ("Listening…", theme.critical()),
+                    Some(VoiceModePhase::Thinking) => ("Thinking…", theme.selected),
+                    Some(VoiceModePhase::Speaking) => ("Speaking…", theme.good()),
+                    None => ("Talk", theme.secondary),
+                };
+                div()
+                    .id("title-voice-mode")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if mode_on { tint } else { theme.border })
+                    .when(mode_on, |d| d.bg(tint.opacity(0.15)).text_color(tint))
+                    .when(!mode_on, |d| d.text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg)))
+                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Start continuous two-way Voice Mode — talk to Gannin and hear replies aloud".into())).into())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_voice_mode(window, cx);
+                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(if mode_on { tint } else { theme.secondary.opacity(0.6) }))
+                    .child(label)
+            })
             .when(crate::state::beside(), |d| {
                 d.child(div().px_2().py_0p5().rounded_md().text_xs().bg(theme.orange().opacity(0.18)).text_color(theme.orange()).child("Test Copy"))
             })
@@ -9203,7 +9238,10 @@ impl Render for Workspace {
             }))
             // Escape closes the top drawer; the switcher takes it first when open.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.sign_in.is_some() {
+                if event.keystroke.key == "escape" && this.voice_mode.is_some() {
+                    this.stop_voice_mode(cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.sign_in.is_some() {
                     this.cancel_sign_in(cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.agent_picker.is_some() {
@@ -9361,6 +9399,7 @@ impl Render for Workspace {
                 )
             })
             .when(self.voice_hud.is_some(), |d| d.child(self.voice_hud_overlay(&theme, cx)))
+            .when(self.voice_mode.is_some(), |d| d.child(self.voice_mode_pill(&theme, cx)))
             .when_some(self.voice_toast.clone(), |d, (msg, is_err, _)| {
                 d.child(
                     div()
@@ -9410,7 +9449,380 @@ struct VoiceHud {
     generation: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceModePhase {
+    Listening,
+    Thinking,
+    Speaking,
+}
+
+struct VoiceMode {
+    owner: u64,
+    phase: VoiceModePhase,
+    live_text: String,
+    last_reply: String,
+    level: f32,
+    error: Option<String>,
+    history: Vec<crate::voice_convo::Turn>,
+    pending_end: bool,
+    generation: u64,
+    _loop: gpui::Task<()>,
+}
+
+impl Drop for VoiceMode {
+    fn drop(&mut self) {
+        crate::dictate::cancel(self.owner);
+        crate::dictate::stop_speaking();
+    }
+}
+
 impl Workspace {
+    fn toggle_voice_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice_mode.is_some() {
+            self.stop_voice_mode(cx);
+            return;
+        }
+        if let Some(mut hud) = self.voice_hud.take() {
+            hud.dictation.cancel();
+        }
+        crate::dictate::stop_speaking();
+        let engine = crate::dictate::prefs().voice_engine;
+        crate::voice_convo::prewarm(engine);
+        let owner = crate::dictate::new_owner();
+        crate::dictate::start(owner);
+        let handle = window.window_handle();
+        let loop_task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+            let action = cx
+                .update_window(handle, |_, window, cx| {
+                    this.update(cx, |ws, cx| {
+                        let Some(mode) = ws.voice_mode.as_mut() else {
+                            return false;
+                        };
+                        match mode.phase {
+                            VoiceModePhase::Listening => {
+                                let snap = crate::dictate::snapshot(mode.owner);
+                                mode.level = snap.level;
+                                if let Some(err) = snap.error {
+                                    mode.error = Some(err);
+                                    cx.notify();
+                                    return true;
+                                }
+                                if !snap.transcript.is_empty() {
+                                    mode.live_text = snap.transcript.clone();
+                                }
+                                let silence_limit = crate::dictate::prefs().silence_ms.max(500);
+                                let pause_ready = !mode.live_text.trim().is_empty()
+                                    && snap.silent_ms.is_some_and(|ms| ms >= silence_limit);
+                                let ended_with_text = !snap.active && !mode.live_text.trim().is_empty();
+                                if pause_ready || ended_with_text {
+                                    let spoken = mode.live_text.trim().to_string();
+                                    crate::dictate::cancel(mode.owner);
+                                    ws.submit_voice_mode_turn(spoken, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                            VoiceModePhase::Thinking => {}
+                            VoiceModePhase::Speaking => {
+                                if !crate::dictate::is_speaking() {
+                                    if mode.pending_end {
+                                        ws.voice_mode = None;
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    // Re-open the mic automatically for the next turn.
+                                    mode.phase = VoiceModePhase::Listening;
+                                    mode.live_text.clear();
+                                    mode.error = None;
+                                    crate::dictate::start(mode.owner);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !action {
+                break;
+            }
+        });
+        self.voice_mode = Some(VoiceMode {
+            owner,
+            phase: VoiceModePhase::Listening,
+            live_text: String::new(),
+            last_reply: String::new(),
+            level: 0.0,
+            error: None,
+            history: Vec::new(),
+            pending_end: false,
+            generation: 0,
+            _loop: loop_task,
+        });
+        cx.notify();
+    }
+
+    fn stop_voice_mode(&mut self, cx: &mut Context<Self>) {
+        self.voice_mode = None;
+        crate::dictate::stop_speaking();
+        cx.notify();
+    }
+
+    fn interrupt_voice_mode(&mut self, cx: &mut Context<Self>) {
+        crate::dictate::stop_speaking();
+        if let Some(mode) = self.voice_mode.as_mut() {
+            mode.phase = VoiceModePhase::Listening;
+            mode.live_text.clear();
+            mode.error = None;
+            mode.pending_end = false;
+            crate::dictate::start(mode.owner);
+            cx.notify();
+        }
+    }
+
+    fn voice_convo_context(&self, cx: &App) -> crate::voice_convo::ConvoContext {
+        let nav = self.voice_context(cx);
+        let mut waiting = Vec::new();
+        for pr in self.work.reviews.iter().take(6) {
+            waiting.push(format!("Review requested: {}#{} \"{}\" by {}", pr.repo, pr.number, pr.title, pr.author.as_deref().unwrap_or("someone")));
+        }
+        for pr in self.work.mine.iter().take(6) {
+            if let Some(needs) = pr.needs() {
+                if !needs.is_empty() {
+                    waiting.push(format!("My PR {}#{} \"{}\": {}", pr.repo, pr.number, pr.title, needs));
+                }
+            }
+        }
+        let sessions: Vec<String> = self
+            .sessions
+            .iter()
+            .take(12)
+            .map(|s| {
+                let s = s.read(cx);
+                format!("{} ({})", s.title(cx), s.state.label())
+            })
+            .collect();
+        let blueprints: Vec<String> = crate::blueprint_run::list_runs()
+            .into_iter()
+            .take(6)
+            .map(|r| format!("{} [{} · {}]", r.blueprint.name, r.status.label(), r.current_stage))
+            .collect();
+        crate::voice_convo::ConvoContext { nav, waiting, sessions, blueprints }
+    }
+
+    fn submit_voice_mode_turn(&mut self, utterance: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mode) = self.voice_mode.as_mut() else { return };
+        mode.phase = VoiceModePhase::Thinking;
+        mode.level = 0.0;
+        mode.error = None;
+        mode.generation += 1;
+        let gen = mode.generation;
+        let history = mode.history.clone();
+        let engine = crate::dictate::prefs().voice_engine;
+        let ctx = self.voice_convo_context(cx);
+        let handle = window.window_handle();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::voice_convo::respond(engine, &utterance, &ctx, &history).map(|r| (utterance, r)) })
+                .await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    let still_here = ws.voice_mode.as_ref().is_some_and(|m| m.generation == gen);
+                    if !still_here {
+                        return;
+                    }
+                    match result {
+                        Ok((spoken, reply)) => {
+                            if let Some(mode) = ws.voice_mode.as_mut() {
+                                mode.history.push(crate::voice_convo::Turn { user: spoken, assistant: reply.say.clone() });
+                                if mode.history.len() > 10 {
+                                    mode.history.remove(0);
+                                }
+                                mode.last_reply = reply.say.clone();
+                                mode.phase = VoiceModePhase::Speaking;
+                                mode.pending_end = reply.end_conversation;
+                            }
+                            if let Some(cmd) = reply.command {
+                                ws.execute_voice_command(cmd, window, cx);
+                            }
+                            let sentences = crate::voice_convo::split_sentences(&reply.say);
+                            if sentences.is_empty() {
+                                if let Some(mode) = ws.voice_mode.as_mut() {
+                                    if mode.pending_end {
+                                        ws.voice_mode = None;
+                                    } else {
+                                        mode.phase = VoiceModePhase::Listening;
+                                        mode.live_text.clear();
+                                        crate::dictate::start(mode.owner);
+                                    }
+                                }
+                            } else {
+                                for s in sentences {
+                                    crate::dictate::speak(&s);
+                                }
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            if let Some(mode) = ws.voice_mode.as_mut() {
+                                mode.error = Some(err);
+                                mode.phase = VoiceModePhase::Listening;
+                                mode.live_text.clear();
+                                crate::dictate::start(mode.owner);
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn voice_mode_pill(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(mode) = &self.voice_mode else {
+            return div().into_any_element();
+        };
+        let (status_label, tint) = match mode.phase {
+            VoiceModePhase::Listening => ("Listening", theme.critical()),
+            VoiceModePhase::Thinking => ("Thinking…", theme.selected),
+            VoiceModePhase::Speaking => ("Speaking", theme.good()),
+        };
+        let dot_size = if mode.phase == VoiceModePhase::Listening {
+            px(8. + mode.level.clamp(0.0, 1.0) * 5.)
+        } else {
+            px(9.)
+        };
+        let engine = crate::dictate::prefs().voice_engine;
+        let subtitle = match mode.phase {
+            VoiceModePhase::Listening if !mode.live_text.trim().is_empty() => mode.live_text.clone(),
+            VoiceModePhase::Listening => "Speak naturally — pause to send, or say \"that's all\" to end.".into(),
+            VoiceModePhase::Thinking => format!("\"{}\"", mode.live_text),
+            VoiceModePhase::Speaking => mode.last_reply.clone(),
+        };
+        let has_live_text = mode.phase == VoiceModePhase::Listening && !mode.live_text.trim().is_empty();
+        let speaking = mode.phase == VoiceModePhase::Speaking;
+        div()
+            .absolute()
+            .top(px(46.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(560.))
+                    .max_w(px(620.))
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(tint)
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(dot_size).rounded_full().bg(tint))
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(tint).child(status_label))
+                            .child(
+                                div()
+                                    .id("voice-mode-engine-cycle")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.tile)
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Click to switch Voice Mode speed tier (Direct API / Fast CLI / Marra)".into())).into())
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        let mut p = crate::dictate::prefs();
+                                        p.voice_engine = match p.voice_engine {
+                                            crate::dictate::VoiceEngine::LocalModel => crate::dictate::VoiceEngine::DirectApi,
+                                            crate::dictate::VoiceEngine::DirectApi => crate::dictate::VoiceEngine::FastCli,
+                                            crate::dictate::VoiceEngine::FastCli => crate::dictate::VoiceEngine::Marra,
+                                            crate::dictate::VoiceEngine::Marra => crate::dictate::VoiceEngine::LocalModel,
+                                        };
+                                        crate::dictate::save_prefs(&p);
+                                        crate::voice_convo::prewarm(p.voice_engine);
+                                        cx.notify();
+                                    }))
+                                    .child(engine.label()),
+                            )
+                            .child(div().flex_1())
+                            .when(has_live_text, |d| {
+                                d.child(
+                                    div()
+                                        .id("voice-mode-send-now")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(theme.selected)
+                                        .text_xs()
+                                        .text_color(theme.on_selected)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            if let Some(mode) = this.voice_mode.as_mut() {
+                                                let spoken = mode.live_text.trim().to_string();
+                                                if !spoken.is_empty() {
+                                                    crate::dictate::cancel(mode.owner);
+                                                    this.submit_voice_mode_turn(spoken, window, cx);
+                                                }
+                                            }
+                                        }))
+                                        .child("Send"),
+                                )
+                            })
+                            .when(speaking, |d| {
+                                d.child(
+                                    div()
+                                        .id("voice-mode-interrupt")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.fg)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.row_selected))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.interrupt_voice_mode(cx)))
+                                        .child("Interrupt"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("voice-mode-end")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop_voice_mode(cx)))
+                                    .child("End"),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(if mode.phase == VoiceModePhase::Listening && mode.live_text.is_empty() { theme.secondary } else { theme.fg }).child(subtitle))
+                    .when_some(mode.error.clone(), |d, e| d.child(div().text_xs().text_color(theme.orange()).child(e))),
+            )
+            .into_any_element()
+    }
     fn voice_hud_dictation(&mut self) -> &mut crate::dictate::Dictation {
         &mut self.voice_hud.as_mut().expect("voice_hud active").dictation
     }

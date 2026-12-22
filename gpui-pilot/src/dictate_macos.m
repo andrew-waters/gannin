@@ -309,3 +309,136 @@ void gannin_dictate_cancel(uint64_t gen) {
         emit_state(gen, GANNIN_DICTATE_ENDED, nil);
     });
 }
+
+// MARK: - Native Text-to-Speech (AVSpeechSynthesizer)
+
+typedef void (*GanninTtsStateFn)(int speaking);
+typedef void (*GanninTtsVoiceFn)(const char *identifier, const char *name, const char *language, int quality, void *ctx);
+
+static GanninTtsStateFn g_tts_state_cb = NULL;
+static AVSpeechSynthesizer *g_synth = nil;
+static NSInteger g_tts_pending = 0;
+
+@interface GanninTtsDelegate : NSObject <AVSpeechSynthesizerDelegate>
+@end
+
+@implementation GanninTtsDelegate
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didStartSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    (void)utterance;
+    if (g_tts_state_cb != NULL) {
+        g_tts_state_cb(1);
+    }
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    (void)utterance;
+    if (g_tts_pending > 0) {
+        g_tts_pending -= 1;
+    }
+    if (g_tts_pending == 0 && g_tts_state_cb != NULL) {
+        g_tts_state_cb(0);
+    }
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    (void)utterance;
+    g_tts_pending = 0;
+    if (g_tts_state_cb != NULL) {
+        g_tts_state_cb(0);
+    }
+}
+
+@end
+
+static GanninTtsDelegate *g_tts_delegate = nil;
+
+static void ensure_synth_on_main(void) {
+    if (g_synth == nil) {
+        g_synth = [[AVSpeechSynthesizer alloc] init];
+        g_tts_delegate = [[GanninTtsDelegate alloc] init];
+        g_synth.delegate = g_tts_delegate;
+    }
+}
+
+void gannin_tts_set_callback(GanninTtsStateFn cb) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_tts_state_cb = cb;
+    });
+}
+
+void gannin_tts_speak(const char *text_utf8, const char *voice_id_utf8, float rate_mult) {
+    if (text_utf8 == NULL) {
+        return;
+    }
+    NSString *text = [NSString stringWithUTF8String:text_utf8];
+    if (text.length == 0) {
+        return;
+    }
+    NSString *voiceId = (voice_id_utf8 != NULL && voice_id_utf8[0] != '\0')
+        ? [NSString stringWithUTF8String:voice_id_utf8]
+        : nil;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ensure_synth_on_main();
+        AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
+        float base = AVSpeechUtteranceDefaultSpeechRate;
+        float rate = base * (rate_mult > 0.1f ? rate_mult : 1.0f);
+        if (rate < AVSpeechUtteranceMinimumSpeechRate) rate = AVSpeechUtteranceMinimumSpeechRate;
+        if (rate > AVSpeechUtteranceMaximumSpeechRate) rate = AVSpeechUtteranceMaximumSpeechRate;
+        utt.rate = rate;
+        AVSpeechSynthesisVoice *voice = nil;
+        if (voiceId != nil) {
+            voice = [AVSpeechSynthesisVoice voiceWithIdentifier:voiceId];
+        }
+        if (voice == nil) {
+            voice = [AVSpeechSynthesisVoice voiceWithLanguage:[NSLocale currentLocale].languageCode ?: @"en-US"];
+        }
+        if (voice != nil) {
+            utt.voice = voice;
+        }
+        g_tts_pending += 1;
+        if (g_tts_state_cb != NULL) {
+            g_tts_state_cb(1);
+        }
+        [g_synth speakUtterance:utt];
+    });
+}
+
+void gannin_tts_stop(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_synth != nil && (g_synth.isSpeaking || g_tts_pending > 0)) {
+            g_tts_pending = 0;
+            [g_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            if (g_tts_state_cb != NULL) {
+                g_tts_state_cb(0);
+            }
+        }
+    });
+}
+
+void gannin_tts_list_voices(GanninTtsVoiceFn cb, void *ctx) {
+    if (cb == NULL) {
+        return;
+    }
+    NSArray<AVSpeechSynthesisVoice *> *voices = [AVSpeechSynthesisVoice speechVoices];
+    for (AVSpeechSynthesisVoice *v in voices) {
+        int quality = 1;
+        if (@available(macOS 13.0, *)) {
+            if (v.quality == AVSpeechSynthesisVoiceQualityPremium) {
+                quality = 3;
+            } else if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) {
+                quality = 2;
+            }
+        } else if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) {
+            quality = 2;
+        }
+        const char *ident = v.identifier ? [v.identifier UTF8String] : "";
+        const char *name = v.name ? [v.name UTF8String] : "";
+        const char *lang = v.language ? [v.language UTF8String] : "";
+        cb(ident, name, lang, quality, ctx);
+    }
+}
