@@ -536,7 +536,14 @@ fn settings_json(dir: &Path, gate: bool, gap: Option<String>) -> String {
     // unattended session's pull requests keep the gap apart.
     if let Some(pre) = settings["hooks"]["PreToolUse"].as_array_mut() {
         if gate {
-            pre.push(serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": crate::work_flow::gate_hook(dir) }] }));
+            // A gate that fails or runs out of time blocks the push rather
+            // than letting it through.
+            pre.push(serde_json::json!({ "matcher": "Bash", "hooks": [{
+                "type": "command",
+                "command": crate::work_flow::gate_hook(dir),
+                "timeout": crate::work_flow::GATE_TIMEOUT_SECONDS,
+                "onFailure": "block",
+            }] }));
         }
         if let Some(gap) = gap {
             pre.push(serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": gap }] }));
@@ -900,5 +907,23 @@ mod tests {
         assert!(agy_script.contains("--mode plan --dangerously-skip-permissions"));
         assert!(agy_script.contains("trustedWorkspaces"));
         assert!(agy_script.contains("printf idle > \"$session/state\""));
+    }
+
+    #[test]
+    fn gate_hook_blocks_when_it_fails_or_times_out() {
+        let dir = Path::new("/sessions/one");
+        let settings: serde_json::Value = serde_json::from_str(&settings_json(dir, true, None)).unwrap();
+        let gate = settings["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| entry["hooks"].as_array().unwrap())
+            .find(|hook| hook["command"] == crate::work_flow::gate_hook(dir))
+            .expect("the gate hook");
+        assert_eq!(gate["timeout"], crate::work_flow::GATE_TIMEOUT_SECONDS);
+        assert_eq!(gate["onFailure"], "block");
+
+        let without: serde_json::Value = serde_json::from_str(&settings_json(dir, false, None)).unwrap();
+        assert!(!without.to_string().contains("onFailure"));
     }
 }
