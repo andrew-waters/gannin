@@ -2975,7 +2975,6 @@ dependencies = [
  "language",
  "multi_buffer",
  "objc2 0.6.3",
- "project",
  "pulldown-cmark 0.12.2",
  "raw-window-handle",
  "release_channel",
@@ -2994,7 +2993,6 @@ dependencies = [
  "tree-sitter-md",
  "util",
  "uuid",
- "workspace",
 ]
 
 [[package]]

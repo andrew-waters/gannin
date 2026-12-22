@@ -119,6 +119,8 @@ pub enum Nav {
     SchedulePreview,
     /// The workflow editor.
     WorkflowsPreview,
+    /// Agents › Blueprints: Factory Blueprints as code (`.gannin/blueprints/*.yaml`).
+    Blueprints,
 }
 
 impl Nav {
@@ -164,6 +166,7 @@ impl Nav {
             Nav::ReviewPreview => "Review Preview",
             Nav::SchedulePreview => "Schedule",
             Nav::WorkflowsPreview => "Workflows",
+            Nav::Blueprints => "Blueprints",
         }
     }
 }
@@ -238,7 +241,7 @@ fn sections() -> Vec<Section> {
         //     rows: vec![Item(AgentMetrics), Item(WaitingOnYou), Item(Routines), Item(Queue)],
         // },
         // Claude Code's agents: the workflows sessions run through.
-        Section { id: "agents", title: Some("Agents"), rows: vec![Item(AgentMetrics), Item(SchedulePreview), Item(WorkflowsPreview)] },
+        Section { id: "agents", title: Some("Agents"), rows: vec![Item(AgentMetrics), Item(SchedulePreview), Item(WorkflowsPreview), Item(Blueprints)] },
         Section { id: "security", title: Some("Security"), rows: vec![Item(Scans), Item(Sbom)] },
     ]
 }
@@ -378,7 +381,7 @@ struct Drawer {
     /// Unique per drawer opened, so each one slides in once.
     seq: usize,
     item: DrawerItem,
-    /// Whether the non-default agent dropdown on Work on This is open.
+    /// Whether the non-default agent dropdown on Work on This or Start Session is open.
     work_menu_open: bool,
     /// Its description and comments: nil while they load, then what's
     /// cached, then what GitHub sent.
@@ -454,6 +457,7 @@ enum Page {
     ReviewPreview(Entity<crate::review_preview::ReviewPreview>),
     SchedulePreview(Entity<crate::schedule_page::SchedulePage>),
     WorkflowsPreview(Entity<crate::workflows_page::WorkflowsPage>),
+    Blueprints(Entity<crate::blueprints_page::BlueprintsPage>),
     Planning(Entity<crate::planning_page::PlanningPage>),
     AgentMetrics(Entity<crate::agent_metrics::AgentMetricsPage>),
     Releases(Entity<crate::releases::ReleasesPage>),
@@ -942,9 +946,11 @@ impl Workspace {
         let harness = self.active_harness();
         let harnesses = self.known_harnesses();
         let files_target = self.active_harness_target();
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
         for page in self.pages() {
             match page {
                 Page::WorkflowsPreview(page) => page.update(cx, |page, cx| page.set_project(org.clone(), project.clone(), cx)),
+                Page::Blueprints(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), server.clone(), cx)),
                 Page::SchedulePreview(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), harnesses.clone(), cx)),
                 Page::HarnessFiles(page) => page.update(cx, |page, cx| page.set_target(files_target.clone(), cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.set_context(org.clone(), harness.clone(), cx)),
@@ -1179,6 +1185,10 @@ impl Workspace {
             Nav::ReviewPreview => Page::ReviewPreview(cx.new(|cx| crate::review_preview::ReviewPreview::new(window, cx))),
             Nav::SchedulePreview => Page::SchedulePreview(cx.new(|cx| crate::schedule_page::SchedulePage::new(org.clone(), self.active_harness(), self.known_harnesses(), window, cx))),
             Nav::WorkflowsPreview => Page::WorkflowsPreview(cx.new(|cx| crate::workflows_page::WorkflowsPage::new(org.clone(), self.project.clone(), window, cx))),
+            Nav::Blueprints => {
+                let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+                Page::Blueprints(cx.new(|cx| crate::blueprints_page::BlueprintsPage::new(org.clone(), self.active_harness(), server, window, cx)))
+            }
             Nav::Planning => {
                 let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
                 Page::Planning(cx.new(|cx| crate::planning_page::PlanningPage::new(org.clone(), server, cx)))
@@ -1296,6 +1306,17 @@ impl Workspace {
                 this.drawers.clear();
                 let id = event.0.path.clone();
                 this.open_drawer(DrawerItem::Doc(event.0.clone()), id, cx);
+            })],
+            Page::Blueprints(page) => vec![cx.subscribe_in(page, window, |this, _, event: &crate::blueprints_page::BlueprintEvent, window, cx| match event {
+                crate::blueprints_page::BlueprintEvent::StartSession { run_id, title, brief, prompt, harness_repo, server } => {
+                    this.start_blueprint_session(run_id, title, brief, prompt, harness_repo.as_deref(), server.clone(), window, cx);
+                }
+                crate::blueprints_page::BlueprintEvent::SendToSession { launch_id, text } => {
+                    this.send_to_blueprint_session(launch_id, text, cx);
+                }
+                crate::blueprints_page::BlueprintEvent::OpenSession { launch_id } => {
+                    this.open_blueprint_session(launch_id, window, cx);
+                }
             })],
             Page::Pull(page) => vec![
                 cx.subscribe_in(page, window, |this, _, event: &crate::pull_page::PullAction, window, cx| match event {
@@ -3225,6 +3246,143 @@ impl Workspace {
         true
     }
 
+    /// Starts an interactive Ask session in the harness using a harness prompt
+    /// document's body and any skills it names.
+    fn start_from_prompt_doc(&mut self, doc: &crate::harness::Doc, provider: Option<crate::agent::Provider>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::launch::{self, Flow};
+        let Some(org) = self.org.clone() else { return };
+        let preferred = self.projects.iter().find(|p| p.id.eq_ignore_ascii_case(&doc.harness)).map(|p| p.id.clone());
+        let Some(harness) = preferred.or_else(|| self.project.clone()).or_else(|| self.projects.first().map(|p| p.id.clone())) else {
+            return Self::no_harness(window, cx);
+        };
+        let title = if doc.title.trim().is_empty() { launch::short_title(&doc.path) } else { doc.title.clone() };
+        let mut launch = self.new_launch(Flow::Ask, title.clone(), &org, &harness, String::new(), None);
+        if let Some(provider) = provider {
+            launch.provider = provider;
+        }
+        launch.branch = format!("ask-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..8].to_lowercase());
+        let brief = launch::ask_brief(&title, &harness, &launch.harness_path, &launch.branch);
+        let message = doc.prompt_message(&launch.branch);
+        let prompt = launch::ask_prompt(&message, &launch.branch);
+        let context = launch.dir().join("context");
+        let _ = std::fs::create_dir_all(&context);
+        let _ = std::fs::write(
+            context.join("README.md"),
+            format!("# {org}\n\nStarted from the harness prompt `{}` ({title}).\n", doc.path),
+        );
+        self.start_launch(launch, &brief, &prompt, false, window, cx);
+    }
+
+    /// Spawns a live interactive Work session bound to a Factory Blueprint run.
+    fn start_blueprint_session(
+        &mut self,
+        run_id: &str,
+        title: &str,
+        brief: &str,
+        prompt: &str,
+        harness_repo: Option<&str>,
+        server: Option<crate::servers::Server>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::launch::Flow;
+        let Some(org) = self.org.clone() else { return };
+        let Some(harness) = harness_repo
+            .map(str::to_string)
+            .or_else(|| self.active_harness())
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+        else {
+            return Self::no_harness(window, cx);
+        };
+        let mut launch = self.new_launch(Flow::Work, title.to_string(), &org, &harness, String::new(), None);
+        if server.is_some() {
+            launch.server = server;
+        }
+        launch.branch = format!("bp-{}-{}", crate::launch::slug(title, 28), &launch.id[..6].to_lowercase());
+        let launch_id = launch.id.clone();
+        crate::blueprint_run::attach_session(run_id, launch_id);
+        self.start_launch(launch, brief, prompt, false, window, cx);
+        for page in self.pages() {
+            if let Page::Blueprints(page) = page {
+                page.update(cx, |page, cx| page.reload(cx));
+            }
+        }
+    }
+
+    /// Delivers loop-back review/verification findings directly into a blueprint's live session.
+    fn send_to_blueprint_session(&mut self, launch_id: &str, text: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self
+            .sessions
+            .iter()
+            .find(|s| s.read(cx).launch.as_ref().is_some_and(|l| l.id == launch_id))
+            .cloned()
+        {
+            session.update(cx, |page, cx| page.tell(text, cx));
+        }
+    }
+
+    /// Brings a blueprint's linked live session tab forward (or resumes it if closed).
+    fn open_blueprint_session(&mut self, launch_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self
+            .sessions
+            .iter()
+            .find(|s| s.read(cx).launch.as_ref().is_some_and(|l| l.id == launch_id))
+            .map(|s| s.read(cx).id)
+        {
+            self.show_session_tab(tab_id, window, cx);
+            return;
+        }
+        if let Some(launch) = crate::launch::saved().into_iter().find(|l| l.id == launch_id) {
+            self.resume_launch(launch, window, cx);
+        }
+    }
+
+    /// Polls any blueprint runs waiting on PR/CI and checks auto-triggered blueprints.
+    fn tick_blueprints(&mut self, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        let harness = self.active_harness();
+        let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+        let workdir = match &harness {
+            Some(repo) => crate::launch::harness_path(&org, repo),
+            None => std::env::current_dir().unwrap_or_else(|_| crate::paths::app_dir()),
+        };
+        let issues: Vec<crate::blueprint_run::TriggerIssue> = self
+            .issues
+            .read(cx)
+            .open_issues()
+            .into_iter()
+            .map(|i| crate::blueprint_run::TriggerIssue { repo: i.repo, number: i.number, title: i.title, url: i.url, labels: i.labels })
+            .collect();
+        let work = self.work_lists().clone();
+        cx.spawn(async move |this, cx| {
+            let changed_ids: Vec<String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ids = crate::blueprint_run::poll_pr_runs();
+                    let started = crate::blueprint_run::evaluate_auto_triggers(&org, harness.as_deref(), &workdir, server.as_ref(), &issues, &work);
+                    ids.extend(started.into_iter().map(|r| r.id));
+                    ids
+                })
+                .await;
+            if changed_ids.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                for run_id in &changed_ids {
+                    if let Some((launch_id, text)) = crate::blueprint_run::take_pending_session_message(run_id) {
+                        this.send_to_blueprint_session(&launch_id, &text, cx);
+                    }
+                }
+                for page in this.pages() {
+                    if let Page::Blueprints(page) = page {
+                        page.update(cx, |page, cx| page.reload(cx));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Map the System: claude writes the harness's architecture documents
     /// from the code, in this window's harness, and asks before opening a
     /// pull request with them.
@@ -3691,11 +3849,10 @@ impl Workspace {
         .detach();
     }
 
-    /// After a sync: every page re-reads the pilot's caches.
+    /// After a sync: every page re-reads the pilot's caches and harness state.
     fn refresh_pages(&mut self, cx: &mut Context<Self>) {
-        if self.harness_open {
-            self.load_harness_counts(cx);
-        }
+        self.load_harness_counts(cx);
+        self.load_settings(cx);
         self.issues.update(cx, |page, cx| page.reload(cx));
         for page in self.pages() {
             match page {
@@ -3705,6 +3862,9 @@ impl Workspace {
                 Page::Activity(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Harness(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::HarnessFiles(page) => page.update(cx, |page, cx| page.reload(false, cx)),
+                Page::WorkflowsPreview(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::Blueprints(page) => page.update(cx, |page, cx| page.reload(cx)),
+                Page::SchedulePreview(page) => page.update(cx, |page, cx| page.reload_harness_prompts(cx)),
                 Page::AgentMetrics(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Releases(page) => page.update(cx, |page, cx| page.reload(cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.reload(cx)),
@@ -3712,9 +3872,58 @@ impl Workspace {
                 _ => {}
             }
         }
-        if let Some(org) = self.org.clone() {
-            self.load_work(org, cx);
+        crate::notes::NotesStore::get(cx).update(cx, |store, cx| store.refresh_shared(cx));
+        self.refresh_doc_drawers(cx);
+        self.tick_blueprints(cx);
+    }
+
+    /// Re-reads any open harness document drawers from the latest snapshots.
+    fn refresh_doc_drawers(&mut self, cx: &mut Context<Self>) {
+        let Some(org) = self.org.clone() else { return };
+        let open: Vec<(usize, String, String)> = self
+            .drawers
+            .iter()
+            .filter_map(|d| match &d.item {
+                DrawerItem::Doc(doc) => Some((d.seq, doc.harness.clone(), doc.path.clone())),
+                _ => None,
+            })
+            .collect();
+        if open.is_empty() {
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            let updated: Vec<(usize, crate::harness::Doc)> = cx
+                .background_executor()
+                .spawn(async move {
+                    open.into_iter()
+                        .filter_map(|(seq, harness, path)| {
+                            let snap = crate::harness_git::snapshot(&org, &harness)?;
+                            let text = snap.file(&path)?;
+                            let doc = crate::harness_doc::parse(&path, text, &snap.repo, &snap.branch)?;
+                            Some((seq, doc))
+                        })
+                        .collect()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let mut changed = false;
+                for (seq, doc) in updated {
+                    if let Some(drawer) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                        if let DrawerItem::Doc(existing) = &mut drawer.item {
+                            if existing.text != doc.text || existing.branch != doc.branch {
+                                *existing = doc;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// "Synced 3m ago", "Syncing", or why it isn't, in the status bar; a
@@ -5049,6 +5258,20 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.plan_issue_as(planned.clone(), None, window, cx)))
                     .into_any_element(),
                 );
+                let bp_issue = issue.clone();
+                actions.push(
+                    action("issue-run-blueprint", "icons/git_graph.svg", "Run Blueprint".into(), "Run a Factory Blueprint on this issue".into())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.drawers.clear();
+                            this.navigate(Nav::Blueprints, false, window, cx);
+                            for page in this.pages() {
+                                if let Page::Blueprints(page) = page {
+                                    page.update(cx, |page, cx| page.start_issue_run(&bp_issue, cx));
+                                }
+                            }
+                        }))
+                        .into_any_element(),
+                );
                 if has_session {
                     actions.push(
                         action("work-on-this", "icons/sparkle.svg", "Open Session".into(), format!("Show this issue's session, in {harness}"))
@@ -5162,6 +5385,137 @@ impl Workspace {
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
                         .into_any_element(),
                 );
+                if doc.kind == crate::harness::HarnessKind::Prompts {
+                    let default = crate::agent::default_provider();
+                    let other = default.other();
+                    let menu_open = drawer.work_menu_open;
+                    let doc_default = doc.clone();
+                    let doc_other = doc.clone();
+                    let harness = self
+                        .projects
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(&doc.harness))
+                        .map(|p| p.id.clone())
+                        .or_else(|| self.project.clone())
+                        .or_else(|| self.projects.first().map(|p| p.id.clone()));
+                    let tip = match harness {
+                        Some(harness) => format!("Start a {} session using this prompt, in {harness}", default.label()),
+                        None => format!("Start a {} session using this prompt", default.label()),
+                    };
+                    actions.push(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .rounded_md()
+                            .bg(theme.selected)
+                            .text_color(theme.on_selected)
+                            .child(
+                                div()
+                                    .id(("prompt-start-session", seq))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_l_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                            d.work_menu_open = false;
+                                        }
+                                        this.start_from_prompt_doc(&doc_default, Some(default), window, cx);
+                                    }))
+                                    .child(gpui::svg().path("icons/sparkle.svg").size(px(14.)).flex_none().text_color(theme.on_selected))
+                                    .child("Start Session"),
+                            )
+                            .child(
+                                div()
+                                    .id(("prompt-start-session-more", seq))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_r_md()
+                                    .border_l_1()
+                                    .border_color(theme.on_selected.opacity(0.25))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                            d.work_menu_open = !d.work_menu_open;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("▾"),
+                            )
+                            .when(menu_open, |d| {
+                                d.child(
+                                    deferred(
+                                        anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(
+                                            div()
+                                                .id(("prompt-start-session-menu", seq))
+                                                .occlude()
+                                                .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                    if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                                        d.work_menu_open = false;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .mt(px(28.))
+                                                .py_1()
+                                                .min_w(px(195.))
+                                                .bg(theme.popover)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .rounded_lg()
+                                                .shadow_lg()
+                                                .text_sm()
+                                                .text_color(theme.fg)
+                                                .child(
+                                                    div()
+                                                        .id(("prompt-start-session-other", seq))
+                                                        .mx_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.row_selected))
+                                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                            if let Some(d) = this.drawers.iter_mut().find(|d| d.seq == seq) {
+                                                                d.work_menu_open = false;
+                                                            }
+                                                            this.start_from_prompt_doc(&doc_other, Some(other), window, cx);
+                                                        }))
+                                                        .child(format!("Start with {}", other.label())),
+                                                ),
+                                        ),
+                                    )
+                                    .with_priority(2),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+                if doc.kind == crate::harness::HarnessKind::Plans && doc.tasks > 0 {
+                    let plan_doc = doc.clone();
+                    actions.push(
+                        button("plan-run-blueprint", "icons/git_graph.svg", "Run Blueprint".into(), "Open this plan in Agents › Blueprints to execute its checklist".into(), true)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.drawers.clear();
+                                this.navigate(Nav::Blueprints, false, window, cx);
+                                for page in this.pages() {
+                                    if let Page::Blueprints(page) = page {
+                                        page.update(cx, |page, cx| page.focus_plan(&plan_doc, cx));
+                                    }
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
             }
             DrawerItem::Pull(pr) => {
                 // One way in: the PR's page, which is its review's when it has
@@ -5446,6 +5800,10 @@ impl Workspace {
                 Page::Settings(page) => page.update(cx, |page, cx| page.set_org(Some(org.clone()), window, cx)),
                 Page::Scans(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
                 Page::Sbom(page) => page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), cx)),
+                Page::Blueprints(page) => {
+                    let server = self.folder.as_ref().and_then(|f| f.location.server.clone());
+                    page.update(cx, |page, cx| page.set_context(Some(org.clone()), harnesses.first().cloned(), server, cx))
+                }
                 _ => {}
             }
         }
@@ -7275,6 +7633,7 @@ impl Workspace {
                 Page::ReviewPreview(page) => page.into_any_element(),
                 Page::SchedulePreview(page) => page.into_any_element(),
                 Page::WorkflowsPreview(page) => page.into_any_element(),
+                Page::Blueprints(page) => page.into_any_element(),
                 Page::Planning(page) => page.into_any_element(),
                 Page::AgentMetrics(page) => page.into_any_element(),
                 Page::Releases(page) => page.into_any_element(),
@@ -8427,6 +8786,7 @@ fn nav_icon(nav: Nav) -> &'static str {
         Nav::ReviewPreview => "icons/eye.svg",
         Nav::SchedulePreview => "icons/clock.svg",
         Nav::WorkflowsPreview => "icons/git_graph.svg",
+        Nav::Blueprints => "icons/git_graph.svg",
         Nav::Planning => "icons/list_todo.svg",
         Nav::Settings => "icons/settings.svg",
         Nav::AgentMetrics => "icons/sparkle.svg",

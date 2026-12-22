@@ -547,6 +547,7 @@ impl MarraView {
                 cx.notify();
             }),
             Act::Confirm(id, send) => self.marra.update(cx, |m, cx| m.confirm(id, send, cx)),
+            Act::BlueprintGate(run_id, approved) => self.marra.update(cx, |m, cx| m.decide_blueprint_gate(run_id, approved, cx)),
             Act::Reply(errand, action) => {
                 self.marra.update(cx, |m, cx| {
                     if let Some(e) = m.errands.iter_mut().find(|e| e.saved.id == errand) {

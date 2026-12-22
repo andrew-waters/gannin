@@ -499,10 +499,46 @@ fn read_preview(target: &HarnessTarget, entry: &Entry) -> Preview {
 
 // MARK: - GPUI Page
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileSort {
+    Name,
+    Size,
+    Modified,
+}
+
+impl FileSort {
+    fn default_descending(self) -> bool {
+        matches!(self, FileSort::Size | FileSort::Modified)
+    }
+}
+
+fn compare_entries(a: &Entry, b: &Entry, column: FileSort, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let flip = |ord: Ordering| if descending { ord.reverse() } else { ord };
+    let name_cmp = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+    match column {
+        FileSort::Name => b.is_dir.cmp(&a.is_dir).then_with(|| flip(name_cmp())),
+        FileSort::Size => a.is_dir.cmp(&b.is_dir).then_with(|| {
+            if a.is_dir {
+                name_cmp()
+            } else {
+                flip(a.size.cmp(&b.size)).then_with(name_cmp)
+            }
+        }),
+        FileSort::Modified => match (a.modified, b.modified) {
+            (Some(ma), Some(mb)) => flip(ma.cmp(&mb)).then_with(name_cmp),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => name_cmp(),
+        },
+    }
+}
+
 pub struct HarnessFilesPage {
     target: Option<HarnessTarget>,
     dir: String,
     entries: Vec<Entry>,
+    sort: (FileSort, bool),
     selected: Option<String>,
     preview: Option<Preview>,
     loading: bool,
@@ -535,6 +571,7 @@ impl HarnessFilesPage {
             target,
             dir: String::new(),
             entries: Vec::new(),
+            sort: (FileSort::Name, false),
             selected: None,
             preview: None,
             loading: false,
@@ -1102,9 +1139,10 @@ impl Render for HarnessFilesPage {
             })
         };
 
-        // Filtered rows
+        // Filtered and sorted rows
         let query = self.filter.read(cx).text(cx).trim().to_lowercase();
-        let visible: Vec<Entry> = self
+        let (sort_col, sort_desc) = self.sort;
+        let mut visible: Vec<Entry> = self
             .entries
             .iter()
             .filter(|e| {
@@ -1118,8 +1156,46 @@ impl Render for HarnessFilesPage {
             })
             .cloned()
             .collect();
+        visible.sort_by(|a, b| compare_entries(a, b, sort_col, sort_desc));
 
-        let mut list = div().id("hf-list").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col();
+        let col_header = |id: &'static str, title: &'static str, col: FileSort, width: Option<f32>, right: bool, cx: &mut Context<Self>| {
+            let active = sort_col == col;
+            let marker = if active { if sort_desc { " ↓" } else { " ↑" } } else { "" };
+            div()
+                .id(id)
+                .when_some(width, |d, w| d.w(px(w)).flex_none())
+                .when(width.is_none(), |d| d.flex_1().min_w_0())
+                .when(right, |d| d.text_right())
+                .rounded_sm()
+                .cursor_pointer()
+                .when(active, |d| d.text_color(theme.fg))
+                .hover(|s| s.text_color(theme.fg))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.sort = if this.sort.0 == col { (col, !this.sort.1) } else { (col, col.default_descending()) };
+                    cx.notify();
+                }))
+                .child(div().truncate().child(format!("{title}{marker}")))
+        };
+        let list_header = div()
+            .flex_none()
+            .h(px(28.))
+            .px_4()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.secondary)
+            .child(div().w(px(14.)).flex_none())
+            .child(col_header("hf-sort-name", "Name", FileSort::Name, None, false, cx))
+            .child(col_header("hf-sort-size", "Size", FileSort::Size, Some(74.), true, cx))
+            .child(col_header("hf-sort-modified", "Modified", FileSort::Modified, Some(110.), true, cx))
+            .child(div().w(px(108.)).flex_none());
+
+        let mut list = div().id("hf-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
 
         if !self.dir.is_empty() {
             let up = parent_rel(&self.dir);
@@ -1205,49 +1281,59 @@ impl Render for HarnessFilesPage {
                         .child(div().w(px(110.)).flex_none().text_right().text_xs().text_color(theme.tertiary).child(entry.modified.map(format_time).unwrap_or_default()))
                         .child(
                             div()
-                                .id(SharedString::from(format!("hf-copy-{i}")))
+                                .w(px(108.))
                                 .flex_none()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if copied { theme.good() } else { theme.border })
-                                .text_xs()
-                                .text_color(if copied { theme.good() } else { theme.secondary })
-                                .hover(|s| s.bg(theme.row_selected))
-                                .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Copy path to paste into a session".into())).into())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text(copy_key.clone(), abs.clone(), cx);
-                                }))
-                                .child(gpui::svg().path(if copied { "icons/check.svg" } else { "icons/copy.svg" }).size(px(12.)).text_color(if copied { theme.good() } else { theme.secondary }))
-                                .child(if copied { "Copied" } else { "Copy" }),
-                        )
-                        .when(!entry.is_dir, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("hf-dl-{i}")))
-                                    .flex_none()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_xs()
-                                    .text_color(theme.secondary)
-                                    .hover(|s| s.bg(theme.row_selected))
-                                    .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip(if cfg!(target_os = "macos") { "Download a copy to this Mac" } else { "Save a copy locally" }.into())).into())
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.download(dl_entry.clone(), cx);
-                                    }))
-                                    .child("Save"),
-                            )
-                        }),
+                                .justify_end()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hf-copy-{i}")))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(if copied { theme.good() } else { theme.border })
+                                        .text_xs()
+                                        .text_color(if copied { theme.good() } else { theme.secondary })
+                                        .hover(|s| s.bg(theme.row_selected))
+                                        .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Copy path to paste into a session".into())).into())
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.copy_text(copy_key.clone(), abs.clone(), cx);
+                                        }))
+                                        .child(gpui::svg().path(if copied { "icons/check.svg" } else { "icons/copy.svg" }).size(px(12.)).text_color(if copied { theme.good() } else { theme.secondary }))
+                                        .child(if copied { "Copied" } else { "Copy" }),
+                                )
+                                .when(!entry.is_dir, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("hf-dl-{i}")))
+                                            .flex_none()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.secondary)
+                                            .hover(|s| s.bg(theme.row_selected))
+                                            .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip(if cfg!(target_os = "macos") { "Download a copy to this Mac" } else { "Save a copy locally" }.into())).into())
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.download(dl_entry.clone(), cx);
+                                            }))
+                                            .child("Save"),
+                                    )
+                                }),
+                        ),
                 );
             }
         }
@@ -1427,7 +1513,7 @@ impl Render for HarnessFilesPage {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .child(list)
+                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(list_header).child(list))
                     .when_some(detail_pane, |d, pane| d.child(pane)),
             )
             .into_any_element()
@@ -1491,5 +1577,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn compare_entries_sorts_by_name_size_and_modified() {
+        let dir = Entry { name: "prompts".into(), rel_path: "prompts".into(), is_dir: true, size: 0, modified: Some(200) };
+        let small_new = Entry { name: "b.md".into(), rel_path: "b.md".into(), is_dir: false, size: 10, modified: Some(300) };
+        let big_old = Entry { name: "a.md".into(), rel_path: "a.md".into(), is_dir: false, size: 500, modified: Some(100) };
+        let undated = Entry { name: "c.md".into(), rel_path: "c.md".into(), is_dir: false, size: 50, modified: None };
+
+        let order = |col: FileSort, desc: bool| -> Vec<&str> {
+            let mut items = [&dir, &small_new, &big_old, &undated];
+            items.sort_by(|a, b| compare_entries(a, b, col, desc));
+            items.into_iter().map(|e| e.name.as_str()).collect()
+        };
+
+        assert_eq!(order(FileSort::Name, false), vec!["prompts", "a.md", "b.md", "c.md"]);
+        assert_eq!(order(FileSort::Name, true), vec!["prompts", "c.md", "b.md", "a.md"]);
+        assert_eq!(order(FileSort::Size, true), vec!["a.md", "c.md", "b.md", "prompts"]);
+        assert_eq!(order(FileSort::Size, false), vec!["b.md", "c.md", "a.md", "prompts"]);
+        assert_eq!(order(FileSort::Modified, true), vec!["b.md", "prompts", "a.md", "c.md"]);
+        assert_eq!(order(FileSort::Modified, false), vec!["a.md", "prompts", "b.md", "c.md"]);
     }
 }

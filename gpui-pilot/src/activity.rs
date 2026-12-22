@@ -537,6 +537,7 @@ impl ActivityPage {
             }
         }
         let header = div()
+            .flex_none()
             .flex()
             .flex_row()
             .border_b_1()
@@ -559,6 +560,7 @@ impl ActivityPage {
             }));
         let rows = data.people.iter().enumerate().map(|(row, person)| {
             div()
+                .flex_none()
                 .h(px(ROW_HEIGHT))
                 .flex()
                 .flex_row()
@@ -664,6 +666,7 @@ impl ActivityPage {
             let reviews = data.events.iter().filter(|e| e.login == person.login && e.kind == EventKind::Review && e.at >= from && e.at < to).count();
             let height = (rows.len().max(1) as f32) * 18. + 8.;
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .border_b_1()
@@ -742,11 +745,11 @@ impl Render for ActivityPage {
             .size_full()
             .flex()
             .flex_col()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .bg(theme.bg)
             .font_weight(FontWeight::NORMAL)
             .child(self.toolbar(&data, &theme, cx))
-            .child(div().w_full().min_w_0().px_4().h(px(0.)).child({
+            .child(div().flex_none().w_full().min_w_0().px_4().h(px(0.)).child({
                 // Measures the width the grid has, so its columns share it.
                 let width = self.width.clone();
                 gpui::canvas(
@@ -762,7 +765,7 @@ impl Render for ActivityPage {
                 .w_full()
                 .h(px(0.))
             }))
-            .child(div().id("activity-body").w_full().min_w_0().overflow_hidden().px_4().pb_4().child(body))
+            .child(div().id("activity-body").flex_1().min_h_0().w_full().min_w_0().overflow_scroll().px_4().pb_4().child(body))
             .into_any_element()
     }
 }

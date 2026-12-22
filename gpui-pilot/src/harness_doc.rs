@@ -258,10 +258,10 @@ pub fn parse(path: &str, text: &str, harness: &str, branch: &str) -> Option<Doc>
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let file = parts.last().copied().unwrap_or(path);
     let module = (matches!(parts.first(), Some(&"requirements") | Some(&"learnings")) && parts.len() > 2).then(|| parts[1].to_string());
-    let date = parts.iter().rev().find_map(|p| leading_date(p));
     let lines: Vec<&str> = text.lines().collect();
     let front = front_matter(&lines);
     let field = |name: &str| front.as_ref().and_then(|f| f.get(name));
+    let date = parts.iter().rev().find_map(|p| leading_date(p)).or_else(|| field("date").and_then(Value::text).and_then(|d| leading_date(&d)));
     let kind = field("type").and_then(Value::text).and_then(|t| kind_of_type(&t)).unwrap_or(path_kind);
     let summary = field("summary").and_then(Value::text).or_else(|| field("description").and_then(Value::text));
     let domains = field("domains").map(Value::list);
@@ -368,5 +368,7 @@ mod tests {
         assert!(parse("plans/README.md", "# x", "a/b", "main").is_none());
         assert!(parse("research/2026-01-01-x/README.md", "# x", "a/b", "main").is_some());
         assert_eq!(title_from_file("2026-07-15-dwt-receipt.md"), "Dwt receipt");
+        let fm_dated = parse("prompts/triage.md", "---\ntype: prompt\ndate: 2026-11-30\n---\n# Triage\n", "a/b", "main").unwrap();
+        assert_eq!(fm_dated.date.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(), Some("2026-11-30"));
     }
 }

@@ -53,6 +53,9 @@ pub struct SettingsPage {
     /// What happened last, and whether it went wrong.
     note: Option<(String, bool)>,
     generation: u64,
+    sounds: crate::sounds::SoundPrefs,
+    available_sounds: Vec<crate::sounds::NativeSound>,
+    picking_sound: Option<crate::sounds::SoundEvent>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +130,9 @@ impl SettingsPage {
             checking: false,
             note: None,
             generation: 0,
+            sounds: crate::sounds::prefs(),
+            available_sounds: crate::sounds::available(),
+            picking_sound: None,
             _subscriptions: subscriptions,
         };
         page.load(window, cx);
@@ -658,6 +664,169 @@ impl SettingsPage {
                     ),
             )
     }
+    fn sounds_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::sounds::{SoundEvent, SoundPrefs, VOLUME_STEPS};
+        let enabled = self.sounds.enabled;
+        let volume = self.sounds.volume;
+        let changed_from_defaults = self.sounds != SoundPrefs::default();
+        let source_hint = if cfg!(target_os = "macos") {
+            "Uses macOS system sounds in /System/Library/Sounds and custom files in ~/Library/Sounds."
+        } else {
+            "Uses system sounds in /usr/share/sounds/freedesktop/stereo and custom files in ~/.local/share/sounds."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w(px(760.))
+            .pb_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("Sounds"))
+                    .when(changed_from_defaults, |d| {
+                        d.child(
+                            Self::button("sounds-reset", "Reset Defaults", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                                page.sounds = SoundPrefs::default();
+                                page.picking_sound = None;
+                                crate::sounds::save(&page.sounds);
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        Self::button("sounds-toggle", if enabled { "On" } else { "Muted" }, enabled, theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                            page.sounds.enabled = !page.sounds.enabled;
+                            crate::sounds::save(&page.sounds);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(div().text_sm().text_color(theme.secondary).child(
+                "Play native sounds on this machine when PRs, reviews, or agents need you — including for sessions running on remote servers. Held during Focus mode and quiet hours (22:00–07:00).",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .when(!enabled, |d| d.opacity(0.55))
+                    .child(div().text_sm().text_color(theme.secondary).child("Volume"))
+                    .children(VOLUME_STEPS.into_iter().map(|(pct, label)| {
+                        Self::button(format!("sound-vol-{pct}"), label, volume == pct, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.sounds.volume = pct;
+                            crate::sounds::save(&page.sounds);
+                            if let Some(sample) = SoundEvent::ALL.into_iter().find_map(|e| page.sounds.sound_for(e)) {
+                                crate::sounds::preview(&sample, pct);
+                            }
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .when(!enabled, |d| d.opacity(0.55))
+                    .children(SoundEvent::ALL.into_iter().enumerate().map(|(i, event)| {
+                        let chosen = self.sounds.sound_for(event);
+                        let open = self.picking_sound == Some(event);
+                        let chosen_label = chosen.as_deref().unwrap_or("Off");
+                        let test_sound = chosen.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(i > 0, |d| d.border_t_1().border_color(theme.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(event.label()))
+                                            .child(div().text_xs().text_color(theme.secondary).child(event.description())),
+                                    )
+                                    .when_some(test_sound, |d, name| {
+                                        d.child(
+                                            Self::button(format!("sound-test-{}", event.key()), "Test", false, theme)
+                                                .tooltip(|_, cx| cx.new(|_| Tooltip("Preview this sound".into())).into())
+                                                .on_click(cx.listener(move |page, _: &ClickEvent, _, _| {
+                                                    crate::sounds::preview(&name, page.sounds.volume);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Self::button(format!("sound-pick-{}", event.key()), format!("{chosen_label} ▾"), open, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                            if page.picking_sound == Some(event) {
+                                                page.picking_sound = None;
+                                            } else {
+                                                page.available_sounds = crate::sounds::available();
+                                                page.picking_sound = Some(event);
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .when(open, |d| {
+                                let is_off = chosen.is_none();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(theme.tile)
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            Self::button(format!("sound-opt-{}-off", event.key()), "Off", is_off, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                page.sounds.set_sound(event, None);
+                                                crate::sounds::save(&page.sounds);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .children(self.available_sounds.iter().enumerate().map(|(j, native)| {
+                                            let selected = chosen.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&native.name));
+                                            let name = native.name.clone();
+                                            let label = if native.custom { format!("{} · custom", native.name) } else { native.name.clone() };
+                                            Self::button(format!("sound-opt-{}-{j}", event.key()), label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                                page.sounds.set_sound(event, Some(name.clone()));
+                                                crate::sounds::save(&page.sounds);
+                                                crate::sounds::preview(&name, page.sounds.volume);
+                                                cx.notify();
+                                            }))
+                                        }))
+                                        .when(self.available_sounds.is_empty(), |d| {
+                                            d.child(div().text_xs().text_color(theme.secondary).child("No native sound files found on this machine."))
+                                        }),
+                                )
+                            })
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.tertiary).child(source_hint))
+    }
+
     fn agent_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = crate::agent::default_provider();
         div()
@@ -721,7 +890,7 @@ impl Render for SettingsPage {
             .bg(theme.bg)
             .text_color(theme.fg)
             .p_6()
-            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(body))
+            .child(div().flex().flex_col().gap_5().child(self.agent_section(&theme, cx)).child(self.sounds_section(&theme, cx)).child(body))
     }
 }
 
