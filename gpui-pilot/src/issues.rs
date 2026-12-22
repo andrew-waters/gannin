@@ -427,6 +427,7 @@ enum Menu {
     State,
     Key(Key),
     Field,
+    Date,
     Columns,
 }
 
@@ -478,9 +479,26 @@ pub struct Filters {
     /// Menus whose picks leave issues out rather than keep them, by
     /// title ("Field" for board fields).
     excluding: BTreeSet<String>,
+    /// Optional date range / preset filter on created, updated, or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<crate::date_filter::DateFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_linked_pr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_sub_issues: Option<bool>,
     /// The window's Filter box, matched as the search is: never saved.
     #[serde(skip)]
     outer: String,
+}
+
+fn issue_date_for(issue: &IssueItem, field: crate::date_filter::DateField) -> Option<DateTime<Utc>> {
+    match field {
+        crate::date_filter::DateField::Updated => Some(issue.updated_at.unwrap_or(issue.created_at)),
+        crate::date_filter::DateField::Created => Some(issue.created_at),
+        crate::date_filter::DateField::Closed | crate::date_filter::DateField::Merged => issue.closed_at,
+    }
 }
 
 impl Filters {
@@ -489,7 +507,14 @@ impl Filters {
     }
 
     fn is_narrowed(&self) -> bool {
-        !self.search.is_empty() || !self.outer.trim().is_empty() || Key::all().iter().any(|k| !self.values(*k).is_empty()) || !self.fields.is_empty()
+        !self.search.is_empty()
+            || !self.outer.trim().is_empty()
+            || Key::all().iter().any(|k| !self.values(*k).is_empty())
+            || !self.fields.is_empty()
+            || self.date.is_some()
+            || self.issue_type.is_some()
+            || self.has_linked_pr.is_some()
+            || self.has_sub_issues.is_some()
     }
 
     fn values(&self, key: Key) -> &BTreeSet<String> {
@@ -558,7 +583,37 @@ impl Filters {
                 return false;
             }
         }
-        self.matches_search(issue)
+        self.matches_extended(issue, true) && self.matches_search(issue)
+    }
+
+    fn matches_extended(&self, issue: &IssueItem, include_date: bool) -> bool {
+        if include_date {
+            if let Some(df) = &self.date {
+                let ts = issue_date_for(issue, df.field);
+                if !df.matches(ts, Utc::now()) {
+                    return false;
+                }
+            }
+        }
+        if let Some(t) = &self.issue_type {
+            let needle = t.to_ascii_lowercase();
+            let hit = issue.issue_type.as_deref().is_some_and(|it| it.to_ascii_lowercase().contains(&needle))
+                || issue.labels.iter().any(|l| l.to_ascii_lowercase().contains(&needle));
+            if !hit {
+                return false;
+            }
+        }
+        if let Some(has_pr) = self.has_linked_pr {
+            if (!issue.linked_prs.is_empty() || !issue.mentioned_prs.is_empty()) != has_pr {
+                return false;
+            }
+        }
+        if let Some(has_subs) = self.has_sub_issues {
+            if (issue.sub_issues > 0) != has_subs {
+                return false;
+            }
+        }
+        true
     }
 
     /// Every word typed, here or in the window's Filter box, is in the
@@ -1294,6 +1349,147 @@ impl IssuesPage {
         matches
     }
 
+    /// Issues matching a natural-language topic/title/label query, open ones first.
+    pub fn search_issues(&self, query: &str, repo: Option<&str>) -> Vec<IssueItem> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        if q_lower.is_empty() {
+            return Vec::new();
+        }
+        let raw_tokens: Vec<String> = q_lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let keywords: Vec<String> = raw_tokens
+            .iter()
+            .filter(|w| {
+                !matches!(
+                    w.as_str(),
+                    "the" | "a" | "an" | "issue" | "issues" | "ticket" | "tickets" | "bug" | "that" | "this"
+                        | "about" | "for" | "on" | "of" | "to" | "in" | "from" | "by" | "with" | "open" | "show" | "me" | "my"
+                )
+            })
+            .cloned()
+            .collect();
+        let words = if keywords.is_empty() { raw_tokens } else { keywords };
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(i32, &IssueItem)> = self
+            .issues
+            .iter()
+            .filter(|i| {
+                repo.is_none_or(|r| {
+                    i.repo.eq_ignore_ascii_case(r)
+                        || i.repo.rsplit('/').next().unwrap_or(&i.repo).eq_ignore_ascii_case(r)
+                })
+            })
+            .filter_map(|i| {
+                let title_l = i.title.to_ascii_lowercase();
+                let repo_l = i.repo.to_ascii_lowercase();
+                let labels_l: Vec<String> = i.labels.iter().map(|l| l.to_ascii_lowercase()).collect();
+                let author_l = i.author.as_deref().unwrap_or_default().to_ascii_lowercase();
+                let author_login_l = i.author_login.as_deref().unwrap_or_default().to_ascii_lowercase();
+                let assignees_l: Vec<String> = i
+                    .assignees
+                    .iter()
+                    .chain(i.assignee_logins.iter())
+                    .map(|a| a.to_ascii_lowercase())
+                    .collect();
+                let num_s = i.number.to_string();
+
+                let mut title_hits = 0i32;
+                let mut total_hits = 0usize;
+                for w in &words {
+                    let in_title = title_l.contains(w.as_str());
+                    let in_other = repo_l.contains(w.as_str())
+                        || num_s == *w
+                        || labels_l.iter().any(|l| l.contains(w.as_str()))
+                        || author_l.contains(w.as_str())
+                        || author_login_l.contains(w.as_str())
+                        || assignees_l.iter().any(|a| a.contains(w.as_str()));
+                    if in_title {
+                        title_hits += 1;
+                    }
+                    if in_title || in_other {
+                        total_hits += 1;
+                    }
+                }
+                let phrase_hit = title_l.contains(&q_lower);
+                if total_hits == 0 || (!phrase_hit && total_hits * 2 < words.len()) {
+                    return None;
+                }
+                let mut score = title_hits * 12 + (total_hits as i32) * 5;
+                if phrase_hit {
+                    score += 40;
+                }
+                if total_hits == words.len() {
+                    score += 30;
+                }
+                if i.is_open() {
+                    score += 20;
+                }
+                Some((score, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| (!a.1.is_open()).cmp(&(!b.1.is_open())))
+                .then_with(|| b.1.updated_at.unwrap_or(b.1.created_at).cmp(&a.1.updated_at.unwrap_or(a.1.created_at)))
+        });
+        scored.into_iter().map(|(_, i)| i.clone()).collect()
+    }
+
+    /// Compact one-line summaries of open issues for voice intent inference.
+    pub fn open_issue_summaries(&self, me: Option<&str>, limit: usize) -> Vec<String> {
+        let mut open: Vec<&IssueItem> = self.issues.iter().filter(|i| i.is_open()).collect();
+        open.sort_by_key(|i| {
+            let assigned_me = me.is_some_and(|m| i.assignee_logins.iter().any(|a| a.eq_ignore_ascii_case(m)));
+            let authored_me = me.is_some_and(|m| i.author_login.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(m)));
+            (
+                !assigned_me,
+                !authored_me,
+                std::cmp::Reverse(i.updated_at.unwrap_or(i.created_at)),
+            )
+        });
+        open.into_iter()
+            .take(limit)
+            .map(|i| {
+                let title = if i.title.chars().count() <= 65 {
+                    i.title.clone()
+                } else {
+                    format!("{}…", i.title.chars().take(64).collect::<String>())
+                };
+                let mut tags = Vec::new();
+                if !i.assignee_logins.is_empty() {
+                    let who = i
+                        .assignee_logins
+                        .iter()
+                        .take(2)
+                        .map(|a| {
+                            if me.is_some_and(|m| m.eq_ignore_ascii_case(a)) {
+                                "@me".to_string()
+                            } else {
+                                format!("@{a}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    tags.push(format!("assigned:{who}"));
+                }
+                if !i.labels.is_empty() {
+                    let lbls = i.labels.iter().take(3).cloned().collect::<Vec<_>>().join(",");
+                    tags.push(format!("labels:{lbls}"));
+                }
+                if tags.is_empty() {
+                    format!("{}#{} \"{title}\"", i.repo, i.number)
+                } else {
+                    format!("{}#{} \"{title}\" [{}]", i.repo, i.number, tags.join("; "))
+                }
+            })
+            .collect()
+    }
+
     /// Unique `(github_login, display_name)` pairs seen in synced issues.
     pub fn people(&self) -> Vec<(String, String)> {
         let mut by_login: BTreeMap<String, String> = BTreeMap::new();
@@ -1327,34 +1523,37 @@ impl IssuesPage {
         set.into_iter().collect()
     }
 
-    /// Applies a voice-command filter cleanly, replacing previous filters.
-    #[allow(clippy::too_many_arguments)]
+    /// Applies a voice-command filter & optional sort cleanly, replacing previous filters.
     pub fn apply_voice_filter(
         &mut self,
-        state: Option<&str>,
-        assignee: Option<&str>,
-        author: Option<&str>,
-        repo: Option<&str>,
-        label: Option<&str>,
-        search: Option<&str>,
+        spec: &crate::date_filter::IssueFilterSpec,
         me: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         self.states.clear();
-        match state.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        let inferred_closed = spec.date.as_ref().is_some_and(|d| d.field == crate::date_filter::DateField::Closed);
+        match spec.state.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("open") => {
                 self.states.insert(StateFilter::Open);
             }
             Some("closed") => {
                 self.states.insert(StateFilter::Closed);
             }
-            Some("all") | None => {}
+            Some("all") => {}
+            None if inferred_closed => {
+                self.states.insert(StateFilter::Closed);
+            }
+            None => {}
             Some(_) => {
                 self.states.insert(StateFilter::Open);
             }
         }
         let mut filters = Filters::default();
-        if let Some(a) = assignee.filter(|s| !s.trim().is_empty()) {
+        if spec.unassigned == Some(true) {
+            filters.assignees.insert(UNASSIGNED.to_string());
+        } else if spec.unassigned == Some(false) {
+            filters.assignees.insert(ANYONE_ASSIGNED.to_string());
+        } else if let Some(a) = spec.assignee.as_deref().filter(|s| !s.trim().is_empty()) {
             let target = if a == "@me" { me.unwrap_or(a) } else { a };
             let resolved = self
                 .issues
@@ -1365,7 +1564,7 @@ impl IssuesPage {
                 .unwrap_or_else(|| target.to_string());
             filters.assignees.insert(resolved);
         }
-        if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+        if let Some(a) = spec.author.as_deref().filter(|s| !s.trim().is_empty()) {
             let target = if a == "@me" { me.unwrap_or(a) } else { a };
             let resolved = self
                 .issues
@@ -1376,7 +1575,7 @@ impl IssuesPage {
                 .unwrap_or_else(|| target.to_string());
             filters.authors.insert(resolved);
         }
-        if let Some(r) = repo.filter(|s| !s.trim().is_empty()) {
+        if let Some(r) = spec.repo.as_deref().filter(|s| !s.trim().is_empty()) {
             let resolved = self
                 .issues
                 .iter()
@@ -1388,7 +1587,7 @@ impl IssuesPage {
                 .unwrap_or_else(|| r.to_string());
             filters.repositories.insert(resolved);
         }
-        if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
+        if let Some(l) = spec.label.as_deref().filter(|s| !s.trim().is_empty()) {
             let resolved = self
                 .issues
                 .iter()
@@ -1398,8 +1597,59 @@ impl IssuesPage {
                 .unwrap_or_else(|| l.to_string());
             filters.labels.insert(resolved);
         }
-        if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+        if let Some(b) = spec.board.as_deref().filter(|s| !s.trim().is_empty()) {
+            let bl = b.to_ascii_lowercase();
+            let resolved = self
+                .issues
+                .iter()
+                .flat_map(|i| i.boards.iter().map(|(t, _)| t))
+                .find(|t| t.eq_ignore_ascii_case(b) || t.to_ascii_lowercase().contains(&bl))
+                .cloned()
+                .unwrap_or_else(|| b.to_string());
+            filters.boards.insert(resolved);
+        }
+        if let Some(st) = spec.status.as_deref().filter(|s| !s.trim().is_empty()) {
+            let stl = st.to_ascii_lowercase();
+            let resolved = self
+                .issues
+                .iter()
+                .flat_map(|i| i.statuses.iter().map(|(s, _)| s))
+                .find(|s| s.eq_ignore_ascii_case(st) || s.to_ascii_lowercase().contains(&stl))
+                .cloned()
+                .unwrap_or_else(|| st.to_string());
+            filters.statuses.insert(resolved);
+        }
+        if let Some(m) = spec.milestone.as_deref().filter(|s| !s.trim().is_empty()) {
+            let ml = m.to_ascii_lowercase();
+            let resolved = self
+                .issues
+                .iter()
+                .filter_map(|i| i.milestone.as_deref())
+                .find(|existing| existing.eq_ignore_ascii_case(m) || existing.to_ascii_lowercase().contains(&ml))
+                .map(str::to_string)
+                .unwrap_or_else(|| m.to_string());
+            filters.milestones.insert(resolved);
+        }
+        if let Some(q) = spec.search.as_deref().filter(|s| !s.trim().is_empty()) {
             filters.search = q.trim().to_string();
+        }
+        filters.date = spec.date.clone();
+        filters.issue_type = spec.issue_type.clone();
+        filters.has_linked_pr = spec.has_linked_pr;
+        filters.has_sub_issues = spec.has_sub_issues;
+
+        if let Some(sort) = spec.sort.as_deref() {
+            match sort.trim().to_ascii_lowercase().as_str() {
+                "oldest" | "oldest_first" => self.sort = (Column::Opened, false),
+                "newest" | "newest_first" | "opened" => self.sort = (Column::Opened, true),
+                "updated" | "recent" => self.sort = (Column::Updated, true),
+                "closed" => self.sort = (Column::Closed, true),
+                "number" => self.sort = (Column::Number, true),
+                "title" => self.sort = (Column::Title, false),
+                "repo" | "repository" => self.sort = (Column::Repository, false),
+                "status" => self.sort = (Column::Status, false),
+                _ => {}
+            }
         }
         self.scope = None;
         self.scope_set = None;
@@ -1750,6 +2000,10 @@ impl IssuesPage {
     fn button_label(&self, menu: &Menu) -> (String, bool) {
         match menu {
             Menu::Columns => ("Columns".into(), false),
+            Menu::Date => match &self.filters.date {
+                Some(df) => (df.label(), true),
+                None => ("Date".into(), false),
+            },
             // Open is where it starts, so only another state stands out.
             Menu::State => {
                 let titles: Vec<String> = self.states.iter().map(|s| s.title().to_string()).collect();
@@ -1841,6 +2095,79 @@ impl IssuesPage {
             }));
         match menu {
             Menu::Columns => panel.children(self.columns_panel(theme, cx)).into_any_element(),
+            Menu::Date => {
+                use crate::date_filter::{DateField, DateFilter, DatePreset};
+                let current_field = self.filters.date.as_ref().map(|d| d.field).unwrap_or(DateField::Updated);
+                let current_preset = self.filters.date.as_ref().and_then(|d| d.preset);
+                let now = Utc::now();
+                let field_bar = div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(DateField::ISSUE_FIELDS.into_iter().map(|field| {
+                        let on = field == current_field;
+                        div()
+                            .id(SharedString::from(format!("issue-date-field-{}", field.label())))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(theme.selected).text_color(theme.on_selected))
+                            .when(!on, |d| d.bg(theme.tile).text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg)))
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                if let Some(df) = page.filters.date.as_mut() {
+                                    df.field = field;
+                                } else {
+                                    page.filters.date = Some(DateFilter::from_preset(field, DatePreset::Last7d));
+                                }
+                                if field == DateField::Closed && page.states == BTreeSet::from([StateFilter::Open]) {
+                                    page.states = BTreeSet::from([StateFilter::Closed]);
+                                }
+                                page.refilter();
+                                cx.notify();
+                            }))
+                            .child(field.label())
+                    }));
+                panel
+                    .child(field_bar)
+                    .child(separator(theme))
+                    .children(DatePreset::MENU.into_iter().map(|preset| {
+                        let df = DateFilter::from_preset(current_field, preset);
+                        let count = self
+                            .pool()
+                            .filter(|issue| {
+                                self.filters.matches_extended(issue, false)
+                                    && self.filters.matches_search(issue)
+                                    && df.matches(issue_date_for(issue, current_field), now)
+                            })
+                            .count();
+                        let active = current_preset == Some(preset);
+                        check_row(SharedString::from(format!("issue-date-preset-{preset:?}")), active, preset.label().into(), count, 0., theme)
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                if page.filters.date.as_ref().and_then(|d| d.preset) == Some(preset) {
+                                    page.filters.date = None;
+                                } else {
+                                    page.filters.date = Some(DateFilter::from_preset(current_field, preset));
+                                }
+                                page.open_menu = None;
+                                page.refilter();
+                                cx.notify();
+                            }))
+                    }))
+                    .when(self.filters.date.is_some(), |d| {
+                        d.child(separator(theme)).child(menu_action("issue-any-date", "Any Date", theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                            page.filters.date = None;
+                            page.open_menu = None;
+                            page.refilter();
+                            cx.notify();
+                        })))
+                    })
+                    .into_any_element()
+            }
             // Any of the states ticked, each with how many the other filters
             // leave; none ticked is every issue.
             Menu::State => panel
@@ -2069,6 +2396,46 @@ impl IssuesPage {
             })
     }
 
+    fn extra_filter_chips(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut chips: Vec<gpui::AnyElement> = Vec::new();
+        let make_chip = |id: &'static str, label: String, on_clear: Box<dyn Fn(&mut Self)>| -> gpui::AnyElement {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.selected)
+                .bg(theme.selected.opacity(0.1))
+                .text_xs()
+                .text_color(theme.selected)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.selected.opacity(0.2)))
+                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                    on_clear(page);
+                    page.refilter();
+                    cx.notify();
+                }))
+                .child(label)
+                .child("×")
+                .into_any_element()
+        };
+        if let Some(t) = &self.filters.issue_type {
+            chips.push(make_chip("issue-chip-type", format!("Type: {t}"), Box::new(|p| p.filters.issue_type = None)));
+        }
+        if let Some(has_pr) = self.filters.has_linked_pr {
+            chips.push(make_chip("issue-chip-pr", if has_pr { "Has linked PR".into() } else { "No linked PR".into() }, Box::new(|p| p.filters.has_linked_pr = None)));
+        }
+        if let Some(has_subs) = self.filters.has_sub_issues {
+            chips.push(make_chip("issue-chip-subs", if has_subs { "Has sub-issues".into() } else { "Leaf issues".into() }, Box::new(|p| p.filters.has_sub_issues = None)));
+        }
+        chips
+    }
+
     fn filter_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_milestones = !self.filters.milestones.is_empty() || self.pool().any(|i| i.milestone.is_some());
         let has_boards = !self.filters.boards.is_empty() || self.pool().any(|i| i.has_history);
@@ -2094,6 +2461,8 @@ impl IssuesPage {
             .when(has_boards, |d| d.child(self.menu_button(Menu::Key(Key::Board), theme, cx)))
             .when(has_fields, |d| d.child(self.menu_button(Menu::Field, theme, cx)))
             .when(has_milestones, |d| d.child(self.menu_button(Menu::Key(Key::Milestone), theme, cx)))
+            .child(self.menu_button(Menu::Date, theme, cx))
+            .children(self.extra_filter_chips(theme, cx))
             .when(self.filters.is_narrowed(), |d| {
                 d.child(
                     div()

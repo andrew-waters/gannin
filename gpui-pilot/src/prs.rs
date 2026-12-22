@@ -564,6 +564,7 @@ impl Key {
 enum Menu {
     State,
     Key(Key),
+    Date,
     Columns,
 }
 
@@ -580,6 +581,29 @@ pub struct Filters {
     repositories: BTreeSet<String>,
     /// Menus whose picks leave PRs out rather than keep them, by title.
     excluding: BTreeSet<String>,
+    /// Optional date range / preset filter on created, updated, merged, or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<crate::date_filter::DateFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bots: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_lines: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_lines: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_files: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_files: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_linked_issue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     /// The window's Filter box, matched as the search is: never saved.
     #[serde(skip)]
     outer: String,
@@ -591,7 +615,20 @@ impl Filters {
     }
 
     fn is_narrowed(&self) -> bool {
-        !self.search.is_empty() || !self.outer.trim().is_empty() || Key::ALL.iter().any(|k| !self.values(*k).is_empty())
+        !self.search.is_empty()
+            || !self.outer.trim().is_empty()
+            || Key::ALL.iter().any(|k| !self.values(*k).is_empty())
+            || self.date.is_some()
+            || self.draft.is_some()
+            || self.bots.is_some()
+            || self.stale.is_some()
+            || self.min_lines.is_some()
+            || self.max_lines.is_some()
+            || self.min_files.is_some()
+            || self.max_files.is_some()
+            || self.has_linked_issue.is_some()
+            || self.merged_by.is_some()
+            || self.branch.is_some()
     }
 
     fn values(&self, key: Key) -> &BTreeSet<String> {
@@ -649,6 +686,87 @@ fn values_of(pr: &PrItem, key: Key, me: Option<&str>) -> Vec<String> {
     }
 }
 
+fn pr_date_for(pr: &PrItem, field: crate::date_filter::DateField) -> Option<DateTime<Utc>> {
+    match field {
+        crate::date_filter::DateField::Updated => Some(pr.updated_at),
+        crate::date_filter::DateField::Created => Some(pr.created_at),
+        crate::date_filter::DateField::Merged => pr.merged_at,
+        crate::date_filter::DateField::Closed => pr.closed_at.or(pr.merged_at),
+    }
+}
+
+fn matches_extended(filters: &Filters, pr: &PrItem, me: Option<&str>, include_date: bool) -> bool {
+    let now = Utc::now();
+    if include_date {
+        if let Some(df) = &filters.date {
+            if !df.matches(pr_date_for(pr, df.field), now) {
+                return false;
+            }
+        }
+    }
+    if let Some(d) = filters.draft {
+        if pr.draft != d {
+            return false;
+        }
+    }
+    if let Some(b) = filters.bots {
+        if pr.author_is_bot != b {
+            return false;
+        }
+    }
+    if let Some(s) = filters.stale {
+        if pr.is_stale(now) != s {
+            return false;
+        }
+    }
+    if filters.min_lines.is_some() || filters.max_lines.is_some() {
+        let Some(lines) = pr.additions.map(|a| a + pr.deletions.unwrap_or(0)).or(pr.deletions) else {
+            return false;
+        };
+        if let Some(min) = filters.min_lines {
+            if lines < min {
+                return false;
+            }
+        }
+        if let Some(max) = filters.max_lines {
+            if lines > max {
+                return false;
+            }
+        }
+    }
+    if filters.min_files.is_some() || filters.max_files.is_some() {
+        let Some(files) = pr.files else { return false };
+        if let Some(min) = filters.min_files {
+            if files < min {
+                return false;
+            }
+        }
+        if let Some(max) = filters.max_files {
+            if files > max {
+                return false;
+            }
+        }
+    }
+    if let Some(has_linked) = filters.has_linked_issue {
+        if !pr.linked.is_empty() != has_linked {
+            return false;
+        }
+    }
+    if let Some(mb) = &filters.merged_by {
+        let target = if mb == ME { me.unwrap_or(mb.as_str()) } else { mb.as_str() };
+        if !pr.merged_by.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(target)) {
+            return false;
+        }
+    }
+    if let Some(br) = &filters.branch {
+        let needle = br.to_ascii_lowercase();
+        if !pr.branch.as_deref().is_some_and(|b| b.to_ascii_lowercase().contains(&needle)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn matches(filters: &Filters, pr: &PrItem, except: Option<Key>, me: Option<&str>) -> bool {
     for key in Key::ALL {
         let picked = filters.values(key);
@@ -660,7 +778,7 @@ fn matches(filters: &Filters, pr: &PrItem, except: Option<Key>, me: Option<&str>
             return false;
         }
     }
-    matches_search(&filters.search, pr) && matches_search(&filters.outer, pr)
+    matches_extended(filters, pr, me, true) && matches_search(&filters.search, pr) && matches_search(&filters.outer, pr)
 }
 
 /// Every word typed is in the title, the repo, `#123`, the branch or a
@@ -852,6 +970,129 @@ impl EventEmitter<ResumePrs> for PrsPage {}
 pub struct ShowReview(pub PrItem);
 
 impl EventEmitter<ShowReview> for PrsPage {}
+
+/// Pull requests matching a natural-language topic/title/author query, open ones first.
+pub fn search_items(prs: &[PrItem], query: &str, repo: Option<&str>) -> Vec<PrItem> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Vec::new();
+    }
+    let raw_tokens: Vec<String> = q_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let keywords: Vec<String> = raw_tokens
+        .iter()
+        .filter(|w| {
+            !matches!(
+                w.as_str(),
+                "the" | "a" | "an" | "pr" | "prs" | "pull" | "request" | "requests" | "that" | "this"
+                    | "about" | "for" | "on" | "of" | "to" | "in" | "from" | "by" | "with" | "open" | "show" | "me" | "my"
+            )
+        })
+        .cloned()
+        .collect();
+    let words = if keywords.is_empty() { raw_tokens } else { keywords };
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(i32, &PrItem)> = prs
+        .iter()
+        .filter(|pr| {
+            repo.is_none_or(|r| pr.repo.eq_ignore_ascii_case(r) || pr.repo_name.eq_ignore_ascii_case(r))
+        })
+        .filter_map(|pr| {
+            let title_l = pr.title.to_ascii_lowercase();
+            let repo_l = pr.repo.to_ascii_lowercase();
+            let author_l = pr.author.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let author_name_l = pr.author_name.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let branch_l = pr.branch.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let num_s = pr.number.to_string();
+
+            let mut title_hits = 0i32;
+            let mut total_hits = 0usize;
+            for w in &words {
+                let in_title = title_l.contains(w.as_str());
+                let in_other = repo_l.contains(w.as_str())
+                    || author_l.contains(w.as_str())
+                    || author_name_l.contains(w.as_str())
+                    || branch_l.contains(w.as_str())
+                    || num_s == *w;
+                if in_title {
+                    title_hits += 1;
+                }
+                if in_title || in_other {
+                    total_hits += 1;
+                }
+            }
+            let phrase_hit = title_l.contains(&q_lower);
+            if total_hits == 0 || (!phrase_hit && total_hits * 2 < words.len()) {
+                return None;
+            }
+            let mut score = title_hits * 12 + (total_hits as i32) * 5;
+            if phrase_hit {
+                score += 40;
+            }
+            if total_hits == words.len() {
+                score += 30;
+            }
+            if pr.state == PrState::Open {
+                score += 20;
+            }
+            Some((score, pr))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| (a.1.state != PrState::Open).cmp(&(b.1.state != PrState::Open)))
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+    });
+    scored.into_iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// Compact one-line summaries of open PRs for voice intent inference, with
+/// PRs waiting on `me` and authored by `me` prioritized first.
+pub fn voice_summary_lines(prs: &[PrItem], me: Option<&str>, limit: usize) -> Vec<String> {
+    let mut open: Vec<&PrItem> = prs.iter().filter(|p| p.state == PrState::Open).collect();
+    open.sort_by_key(|p| {
+        let requested_me = me.is_some_and(|m| p.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(m)));
+        let authored_me = me.is_some_and(|m| p.author.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(m)));
+        (!requested_me, !authored_me, std::cmp::Reverse(p.updated_at))
+    });
+    open.into_iter()
+        .take(limit)
+        .map(|p| {
+            let title = if p.title.chars().count() <= 65 {
+                p.title.clone()
+            } else {
+                format!("{}…", p.title.chars().take(64).collect::<String>())
+            };
+            let author = match (&p.author, &p.author_name) {
+                (Some(l), Some(n)) if !n.is_empty() => format!("@{l} ({n})"),
+                (Some(l), _) => format!("@{l}"),
+                _ => "unknown".into(),
+            };
+            let mut tags = Vec::new();
+            if me.is_some_and(|m| p.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(m))) {
+                tags.push("review-requested".to_string());
+            }
+            if p.draft {
+                tags.push("draft".to_string());
+            } else if let Some(s) = p.standing {
+                tags.push(s.title().to_ascii_lowercase());
+            }
+            if let Some(c) = p.checks {
+                tags.push(format!("checks:{}", c.title().to_ascii_lowercase()));
+            }
+            if tags.is_empty() {
+                format!("{}#{} \"{title}\" by {author}", p.repo, p.number)
+            } else {
+                format!("{}#{} \"{title}\" by {author} [{}]", p.repo, p.number, tags.join(", "))
+            }
+        })
+        .collect()
+}
 
 pub struct PrsPage {
     org: Option<String>,
@@ -1119,22 +1360,23 @@ impl PrsPage {
         matches
     }
 
-    /// Applies a voice-command filter cleanly, replacing previous filters.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_voice_filter(
-        &mut self,
-        state: Option<&str>,
-        author: Option<&str>,
-        reviewer: Option<&str>,
-        requested_of_me: bool,
-        repo: Option<&str>,
-        status: Option<&str>,
-        checks: Option<&str>,
-        search: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Pull requests matching a natural-language topic/title/author query.
+    pub fn search_prs(&self, query: &str, repo: Option<&str>) -> Vec<PrItem> {
+        search_items(&self.prs, query, repo)
+    }
+
+    /// Compact one-line summaries of open PRs for voice intent inference.
+    pub fn open_pr_summaries(&self, me: Option<&str>, limit: usize) -> Vec<String> {
+        voice_summary_lines(&self.prs, me, limit)
+    }
+
+    /// Applies a voice-command filter & optional sort cleanly, replacing previous filters.
+    pub fn apply_voice_filter(&mut self, spec: &crate::date_filter::PrFilterSpec, cx: &mut Context<Self>) {
         self.states.clear();
-        match state.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        let inferred_merged = spec.merged_by.is_some()
+            || spec.date.as_ref().is_some_and(|d| d.field == crate::date_filter::DateField::Merged);
+        let inferred_closed = spec.date.as_ref().is_some_and(|d| d.field == crate::date_filter::DateField::Closed);
+        match spec.state.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("open") => {
                 self.states.insert(PrState::Open);
             }
@@ -1144,13 +1386,20 @@ impl PrsPage {
             Some("closed") => {
                 self.states.insert(PrState::Closed);
             }
-            Some("all") | None => {}
+            Some("all") => {}
+            None if inferred_merged => {
+                self.states.insert(PrState::Merged);
+            }
+            None if inferred_closed => {
+                self.states.insert(PrState::Closed);
+            }
+            None => {}
             Some(_) => {
                 self.states.insert(PrState::Open);
             }
         }
         let mut filters = Filters::default();
-        if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+        if let Some(a) = spec.author.as_deref().filter(|s| !s.trim().is_empty()) {
             let resolved = if a == ME {
                 ME.to_string()
             } else {
@@ -1163,7 +1412,7 @@ impl PrsPage {
             };
             filters.authors.insert(resolved);
         }
-        if let Some(r) = reviewer.filter(|s| !s.trim().is_empty()) {
+        if let Some(r) = spec.reviewer.as_deref().filter(|s| !s.trim().is_empty()) {
             let resolved = if r == ME {
                 ME.to_string()
             } else {
@@ -1176,10 +1425,10 @@ impl PrsPage {
             };
             filters.reviewers.insert(resolved);
         }
-        if requested_of_me {
+        if spec.requested_of_me {
             filters.requested.insert(ASKED.to_string());
         }
-        if let Some(r) = repo.filter(|s| !s.trim().is_empty()) {
+        if let Some(r) = spec.repo.as_deref().filter(|s| !s.trim().is_empty()) {
             let resolved = self
                 .prs
                 .iter()
@@ -1188,13 +1437,13 @@ impl PrsPage {
                 .unwrap_or_else(|| r.to_string());
             filters.repositories.insert(resolved);
         }
-        if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+        if let Some(st) = spec.status.as_deref().filter(|s| !s.trim().is_empty()) {
             let lower = st.to_ascii_lowercase();
             if let Some(standing) = Standing::ALL.into_iter().find(|s| s.title().to_ascii_lowercase() == lower) {
                 filters.statuses.insert(standing.title().to_string());
             }
         }
-        if let Some(ch) = checks.filter(|s| !s.trim().is_empty()) {
+        if let Some(ch) = spec.checks.as_deref().filter(|s| !s.trim().is_empty()) {
             match ch.to_ascii_lowercase().as_str() {
                 "failing" | "failed" | "fail" => {
                     filters.checks.insert(Checks::Failing.title().to_string());
@@ -1208,8 +1457,35 @@ impl PrsPage {
                 _ => {}
             }
         }
-        if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+        if let Some(q) = spec.search.as_deref().filter(|s| !s.trim().is_empty()) {
             filters.search = q.trim().to_string();
+        }
+        filters.date = spec.date.clone();
+        filters.draft = spec.draft;
+        filters.bots = spec.bots;
+        filters.stale = spec.stale;
+        filters.min_lines = spec.min_lines;
+        filters.max_lines = spec.max_lines;
+        filters.min_files = spec.min_files;
+        filters.max_files = spec.max_files;
+        filters.has_linked_issue = spec.has_linked_issue;
+        filters.merged_by = spec.merged_by.clone();
+        filters.branch = spec.branch.clone();
+
+        if let Some(sort) = spec.sort.as_deref() {
+            match sort.trim().to_ascii_lowercase().as_str() {
+                "oldest" | "oldest_first" => self.sort = (Column::Opened, false),
+                "newest" | "newest_first" | "opened" => self.sort = (Column::Opened, true),
+                "updated" | "recent" => self.sort = (Column::Updated, true),
+                "merged" => self.sort = (Column::Merged, true),
+                "biggest" | "largest" | "size" => self.sort = (Column::Size, true),
+                "smallest" => self.sort = (Column::Size, false),
+                "files" | "most_files" => self.sort = (Column::Files, true),
+                "repo" | "repository" => self.sort = (Column::Repository, false),
+                "author" => self.sort = (Column::Author, false),
+                "title" => self.sort = (Column::Title, false),
+                _ => {}
+            }
         }
         self.filters = filters;
         self.open_menu = None;
@@ -1328,6 +1604,10 @@ impl PrsPage {
     fn button_label(&self, menu: &Menu) -> (String, bool) {
         match menu {
             Menu::Columns => ("Columns".into(), false),
+            Menu::Date => match &self.filters.date {
+                Some(df) => (df.label(), true),
+                None => ("Date".into(), false),
+            },
             Menu::State => {
                 let titles: Vec<&str> = self.states.iter().map(|s| s.title()).collect();
                 let label = if titles.is_empty() { "Any".to_string() } else { titles.join(", ") };
@@ -1399,6 +1679,81 @@ impl PrsPage {
             }));
         match menu {
             Menu::Columns => panel.children(self.columns_panel(theme, cx)).into_any_element(),
+            Menu::Date => {
+                use crate::date_filter::{DateField, DateFilter, DatePreset};
+                let current_field = self.filters.date.as_ref().map(|d| d.field).unwrap_or(DateField::Updated);
+                let current_preset = self.filters.date.as_ref().and_then(|d| d.preset);
+                let me = self.me.as_deref();
+                let now = Utc::now();
+                let field_bar = div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(DateField::PR_FIELDS.into_iter().map(|field| {
+                        let on = field == current_field;
+                        div()
+                            .id(SharedString::from(format!("pr-date-field-{}", field.label())))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(theme.selected).text_color(theme.on_selected))
+                            .when(!on, |d| d.bg(theme.tile).text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg)))
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                if let Some(df) = page.filters.date.as_mut() {
+                                    df.field = field;
+                                } else {
+                                    page.filters.date = Some(DateFilter::from_preset(field, DatePreset::Last7d));
+                                }
+                                if field == DateField::Merged && page.states == BTreeSet::from([PrState::Open]) {
+                                    page.states = BTreeSet::from([PrState::Merged]);
+                                }
+                                page.refilter();
+                                cx.notify();
+                            }))
+                            .child(field.label())
+                    }));
+                panel
+                    .child(field_bar)
+                    .child(separator(theme))
+                    .children(DatePreset::MENU.into_iter().map(|preset| {
+                        let df = DateFilter::from_preset(current_field, preset);
+                        let count = self
+                            .pool()
+                            .filter(|p| {
+                                matches_extended(&self.filters, p, me, false)
+                                    && matches_search(&self.filters.search, p)
+                                    && matches_search(&self.filters.outer, p)
+                                    && df.matches(pr_date_for(p, current_field), now)
+                            })
+                            .count();
+                        let active = current_preset == Some(preset);
+                        check_row(SharedString::from(format!("pr-date-preset-{preset:?}")), active, preset.label().into(), count, 0., theme)
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                if page.filters.date.as_ref().and_then(|d| d.preset) == Some(preset) {
+                                    page.filters.date = None;
+                                } else {
+                                    page.filters.date = Some(DateFilter::from_preset(current_field, preset));
+                                }
+                                page.open_menu = None;
+                                page.refilter();
+                                cx.notify();
+                            }))
+                    }))
+                    .when(self.filters.date.is_some(), |d| {
+                        d.child(separator(theme)).child(menu_action("pr-any-date", "Any Date", theme).on_click(cx.listener(|page, _: &ClickEvent, _, cx| {
+                            page.filters.date = None;
+                            page.open_menu = None;
+                            page.refilter();
+                            cx.notify();
+                        })))
+                    })
+                    .into_any_element()
+            }
             Menu::State => {
                 let me = self.me.as_deref();
                 panel
@@ -1549,6 +1904,74 @@ impl PrsPage {
             })
     }
 
+    fn extra_filter_chips(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut chips: Vec<gpui::AnyElement> = Vec::new();
+        let make_chip = |id: &'static str, label: String, on_clear: Box<dyn Fn(&mut Self)>| -> gpui::AnyElement {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.selected)
+                .bg(theme.selected.opacity(0.1))
+                .text_xs()
+                .text_color(theme.selected)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.selected.opacity(0.2)))
+                .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                    on_clear(page);
+                    page.refilter();
+                    cx.notify();
+                }))
+                .child(label)
+                .child("×")
+                .into_any_element()
+        };
+        if let Some(d) = self.filters.draft {
+            chips.push(make_chip("pr-chip-draft", if d { "Drafts only".into() } else { "Non-drafts".into() }, Box::new(|p| p.filters.draft = None)));
+        }
+        if let Some(b) = self.filters.bots {
+            chips.push(make_chip("pr-chip-bots", if b { "Bots only".into() } else { "Hide bots".into() }, Box::new(|p| p.filters.bots = None)));
+        }
+        if let Some(s) = self.filters.stale {
+            chips.push(make_chip("pr-chip-stale", if s { "Stale (>7d)".into() } else { "Active (<7d)".into() }, Box::new(|p| p.filters.stale = None)));
+        }
+        if self.filters.min_lines.is_some() || self.filters.max_lines.is_some() {
+            let lbl = match (self.filters.min_lines, self.filters.max_lines) {
+                (Some(lo), Some(hi)) => format!("Size: {lo}–{hi} lines"),
+                (Some(lo), None) => format!("Size: ≥{lo} lines"),
+                (None, Some(hi)) => format!("Size: ≤{hi} lines"),
+                _ => "Size".into(),
+            };
+            chips.push(make_chip("pr-chip-lines", lbl, Box::new(|p| { p.filters.min_lines = None; p.filters.max_lines = None; })));
+        }
+        if self.filters.min_files.is_some() || self.filters.max_files.is_some() {
+            let lbl = match (self.filters.min_files, self.filters.max_files) {
+                (Some(lo), Some(hi)) => format!("Files: {lo}–{hi}"),
+                (Some(lo), None) => format!("Files: ≥{lo}"),
+                (None, Some(hi)) => format!("Files: ≤{hi}"),
+                _ => "Files".into(),
+            };
+            chips.push(make_chip("pr-chip-files", lbl, Box::new(|p| { p.filters.min_files = None; p.filters.max_files = None; })));
+        }
+        if let Some(linked) = self.filters.has_linked_issue {
+            chips.push(make_chip("pr-chip-linked", if linked { "Has linked issue".into() } else { "No linked issue".into() }, Box::new(|p| p.filters.has_linked_issue = None)));
+        }
+        if let Some(mb) = &self.filters.merged_by {
+            let who = if mb == ME { "me" } else { mb.as_str() };
+            chips.push(make_chip("pr-chip-merged-by", format!("Merged by {who}"), Box::new(|p| p.filters.merged_by = None)));
+        }
+        if let Some(br) = &self.filters.branch {
+            chips.push(make_chip("pr-chip-branch", format!("Branch: {br}"), Box::new(|p| p.filters.branch = None)));
+        }
+        chips
+    }
+
     fn filter_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Status and Checks only mean something for open PRs.
         let any_open = self.pool().any(|p| p.state == PrState::Open);
@@ -1569,6 +1992,8 @@ impl PrsPage {
             .when(self.me.is_some(), |d| d.child(self.menu_button(Menu::Key(Key::Requested), theme, cx)))
             .when(any_open || !self.filters.checks.is_empty(), |d| d.child(self.menu_button(Menu::Key(Key::Checks), theme, cx)))
             .child(self.menu_button(Menu::Key(Key::Repository), theme, cx))
+            .child(self.menu_button(Menu::Date, theme, cx))
+            .children(self.extra_filter_chips(theme, cx))
             .when(self.filters.is_narrowed(), |d| {
                 d.child(
                     div()

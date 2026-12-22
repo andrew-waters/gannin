@@ -317,7 +317,7 @@ typedef void (*GanninTtsVoiceFn)(const char *identifier, const char *name, const
 
 static GanninTtsStateFn g_tts_state_cb = NULL;
 static AVSpeechSynthesizer *g_synth = nil;
-static NSInteger g_tts_pending = 0;
+static NSMutableSet<AVSpeechUtterance *> *g_active_utterances = nil;
 
 @interface GanninTtsDelegate : NSObject <AVSpeechSynthesizerDelegate>
 @end
@@ -327,29 +327,35 @@ static NSInteger g_tts_pending = 0;
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didStartSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
     (void)utterance;
-    if (g_tts_state_cb != NULL) {
-        g_tts_state_cb(1);
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_tts_state_cb != NULL) {
+            g_tts_state_cb(1);
+        }
+    });
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
-    (void)utterance;
-    if (g_tts_pending > 0) {
-        g_tts_pending -= 1;
-    }
-    if (g_tts_pending == 0 && g_tts_state_cb != NULL) {
-        g_tts_state_cb(0);
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (utterance != nil) {
+            [g_active_utterances removeObject:utterance];
+        }
+        if (g_active_utterances.count == 0 && g_tts_state_cb != NULL) {
+            g_tts_state_cb(0);
+        }
+    });
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer;
-    (void)utterance;
-    g_tts_pending = 0;
-    if (g_tts_state_cb != NULL) {
-        g_tts_state_cb(0);
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (utterance != nil) {
+            [g_active_utterances removeObject:utterance];
+        }
+        if (g_active_utterances.count == 0 && g_tts_state_cb != NULL) {
+            g_tts_state_cb(0);
+        }
+    });
 }
 
 @end
@@ -361,6 +367,9 @@ static void ensure_synth_on_main(void) {
         g_synth = [[AVSpeechSynthesizer alloc] init];
         g_tts_delegate = [[GanninTtsDelegate alloc] init];
         g_synth.delegate = g_tts_delegate;
+    }
+    if (g_active_utterances == nil) {
+        g_active_utterances = [NSMutableSet set];
     }
 }
 
@@ -390,17 +399,15 @@ void gannin_tts_speak(const char *text_utf8, const char *voice_id_utf8, float ra
         if (rate < AVSpeechUtteranceMinimumSpeechRate) rate = AVSpeechUtteranceMinimumSpeechRate;
         if (rate > AVSpeechUtteranceMaximumSpeechRate) rate = AVSpeechUtteranceMaximumSpeechRate;
         utt.rate = rate;
-        AVSpeechSynthesisVoice *voice = nil;
+        // Leave `utt.voice = nil` when no explicit voice is configured so macOS
+        // uses the user's real System Settings Spoken Content voice.
         if (voiceId != nil) {
-            voice = [AVSpeechSynthesisVoice voiceWithIdentifier:voiceId];
+            AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithIdentifier:voiceId];
+            if (voice != nil) {
+                utt.voice = voice;
+            }
         }
-        if (voice == nil) {
-            voice = [AVSpeechSynthesisVoice voiceWithLanguage:[NSLocale currentLocale].languageCode ?: @"en-US"];
-        }
-        if (voice != nil) {
-            utt.voice = voice;
-        }
-        g_tts_pending += 1;
+        [g_active_utterances addObject:utt];
         if (g_tts_state_cb != NULL) {
             g_tts_state_cb(1);
         }
@@ -410,12 +417,12 @@ void gannin_tts_speak(const char *text_utf8, const char *voice_id_utf8, float ra
 
 void gannin_tts_stop(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_synth != nil && (g_synth.isSpeaking || g_tts_pending > 0)) {
-            g_tts_pending = 0;
+        [g_active_utterances removeAllObjects];
+        if (g_synth != nil && g_synth.isSpeaking) {
             [g_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-            if (g_tts_state_cb != NULL) {
-                g_tts_state_cb(0);
-            }
+        }
+        if (g_tts_state_cb != NULL) {
+            g_tts_state_cb(0);
         }
     });
 }

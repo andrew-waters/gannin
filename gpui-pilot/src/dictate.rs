@@ -151,9 +151,24 @@ pub struct DictatePrefs {
     /// Speed / backend choice for continuous Voice Mode ("Talk to Gannin").
     #[serde(default)]
     pub voice_engine: VoiceEngine,
+    /// Voice Output (TTS) provider: macOS Built-in, Local Kokoro, OpenAI TTS, or ElevenLabs.
+    #[serde(default)]
+    pub tts_provider: crate::tts::TtsProvider,
     /// Preferred macOS `AVSpeechSynthesisVoice` identifier (`None` = system default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_voice: Option<String>,
+    /// Selected Kokoro-82M voice ID (e.g. `"bm_george"`, `"bf_emma"`, `"af_heart"`).
+    #[serde(default = "crate::tts::default_kokoro_voice")]
+    pub kokoro_voice: String,
+    /// Optional custom OpenAI-compatible `/v1/audio/speech` server URL for Local Kokoro.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kokoro_endpoint: Option<String>,
+    /// Selected OpenAI TTS voice (e.g. `"ash"`, `"coral"`, `"sage"`).
+    #[serde(default = "crate::tts::default_openai_voice")]
+    pub openai_voice: String,
+    /// Selected ElevenLabs voice ID.
+    #[serde(default = "crate::tts::default_elevenlabs_voice")]
+    pub elevenlabs_voice: String,
     /// Speech rate multiplier (`1.0` = Normal, `1.12` = Brisk, `1.25` = Fast).
     #[serde(default = "default_tts_rate")]
     pub tts_rate: f32,
@@ -177,7 +192,12 @@ impl Default for DictatePrefs {
             command_shortcut: default_command_shortcut(),
             command_auto_run: false,
             voice_engine: VoiceEngine::FastCli,
+            tts_provider: crate::tts::TtsProvider::MacOs,
             tts_voice: None,
+            kokoro_voice: crate::tts::default_kokoro_voice(),
+            kokoro_endpoint: None,
+            openai_voice: crate::tts::default_openai_voice(),
+            elevenlabs_voice: crate::tts::default_elevenlabs_voice(),
             tts_rate: default_tts_rate(),
             silence_ms: default_silence_ms(),
             local_endpoint: default_local_endpoint(),
@@ -604,13 +624,24 @@ pub struct TtsVoice {
 
 static TTS_SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// True while Gannin is currently speaking via native TTS.
+/// True while Gannin is currently speaking via native or neural TTS.
 pub fn is_speaking() -> bool {
-    TTS_SPEAKING.load(Ordering::SeqCst)
+    TTS_SPEAKING.load(Ordering::SeqCst) || crate::tts::is_speaking()
 }
 
-/// Speaks `text` aloud using the user's configured voice & speech rate.
-/// Queues after any currently playing sentence so streamed sentences play smoothly.
+/// Internal fallback used by `tts.rs` when a neural TTS provider fails.
+pub(crate) fn speak_macos_direct(text: &str, voice_id: Option<&str>, rate: f32) {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    let _ = state();
+    TTS_SPEAKING.store(true, Ordering::SeqCst);
+    platform::tts_speak(cleaned, voice_id, rate);
+}
+
+/// Speaks `text` aloud using the user's configured TTS provider, voice & rate.
+/// Queues after any currently playing sentence so multi-sentence replies flow smoothly.
 pub fn speak(text: &str) {
     let cleaned = text.trim();
     if cleaned.is_empty() {
@@ -618,21 +649,74 @@ pub fn speak(text: &str) {
     }
     let _ = state(); // ensures callbacks are initialized
     let p = prefs();
-    TTS_SPEAKING.store(true, Ordering::SeqCst);
-    platform::tts_speak(cleaned, p.tts_voice.as_deref(), p.tts_rate);
+    match p.tts_provider {
+        crate::tts::TtsProvider::MacOs => {
+            TTS_SPEAKING.store(true, Ordering::SeqCst);
+            platform::tts_speak(cleaned, p.tts_voice.as_deref(), p.tts_rate);
+        }
+        crate::tts::TtsProvider::LocalKokoro => {
+            crate::tts::speak(
+                p.tts_provider,
+                cleaned,
+                p.kokoro_voice.clone(),
+                p.tts_rate,
+                p.kokoro_endpoint.clone(),
+                p.tts_voice.clone(),
+            );
+        }
+        crate::tts::TtsProvider::OpenAi => {
+            crate::tts::speak(
+                p.tts_provider,
+                cleaned,
+                p.openai_voice.clone(),
+                p.tts_rate,
+                None,
+                p.tts_voice.clone(),
+            );
+        }
+        crate::tts::TtsProvider::ElevenLabs => {
+            crate::tts::speak(
+                p.tts_provider,
+                cleaned,
+                p.elevenlabs_voice.clone(),
+                p.tts_rate,
+                None,
+                p.tts_voice.clone(),
+            );
+        }
+    }
 }
 
-/// Speaks a sample with an explicit voice & rate (for Settings preview).
+/// Speaks a sample using the current TTS provider & voice settings (for Settings preview).
 pub fn preview_voice(voice_id: Option<&str>, rate: f32) {
     let _ = state();
-    platform::tts_stop();
-    TTS_SPEAKING.store(true, Ordering::SeqCst);
-    platform::tts_speak("Gannin voice mode is ready.", voice_id, rate);
+    stop_speaking();
+    let p = prefs();
+    let sample = "Gannin voice mode is ready.";
+    match p.tts_provider {
+        crate::tts::TtsProvider::MacOs => {
+            TTS_SPEAKING.store(true, Ordering::SeqCst);
+            platform::tts_speak(sample, voice_id, rate);
+        }
+        crate::tts::TtsProvider::LocalKokoro => {
+            let v = voice_id.map(str::to_string).unwrap_or_else(|| p.kokoro_voice.clone());
+            crate::tts::speak(p.tts_provider, sample, v, rate, p.kokoro_endpoint.clone(), p.tts_voice.clone());
+        }
+        crate::tts::TtsProvider::OpenAi => {
+            let v = voice_id.map(str::to_string).unwrap_or_else(|| p.openai_voice.clone());
+            crate::tts::speak(p.tts_provider, sample, v, rate, None, p.tts_voice.clone());
+        }
+        crate::tts::TtsProvider::ElevenLabs => {
+            let v = voice_id.map(str::to_string).unwrap_or_else(|| p.elevenlabs_voice.clone());
+            crate::tts::speak(p.tts_provider, sample, v, rate, None, p.tts_voice.clone());
+        }
+    }
 }
 
 /// Immediately interrupts any ongoing speech (for barge-in or ending Voice Mode).
 pub fn stop_speaking() {
     let _ = state();
+    crate::tts::stop();
     TTS_SPEAKING.store(false, Ordering::SeqCst);
     platform::tts_stop();
 }
@@ -975,6 +1059,62 @@ pub fn mic_button(
     }
 }
 
+/// Reusable speaker toggle button for reading assistant replies aloud in a
+/// session or Marra chat. Matches `mic_button`'s exact height and alignment.
+pub fn speak_toggle_button(
+    id: impl Into<SharedString>,
+    enabled: bool,
+    speaking: bool,
+    compact: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let tip = if speaking {
+        "Speaking reply aloud — click to stop and mute".to_string()
+    } else if enabled {
+        "Voice replies on — agent replies will be read aloud (click to turn off)".to_string()
+    } else {
+        "Read replies aloud — turn on for spoken dialogue in this chat".to_string()
+    };
+
+    let base = div()
+        .id(gpui::ElementId::Name(id.into()))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .border_1()
+        .cursor_pointer()
+        .when(compact && !speaking, |d| d.size(px(28.)).rounded_full())
+        .when(compact && speaking, |d| d.h(px(28.)).px_2().rounded_full())
+        .when(!compact, |d| d.h(px(26.)).min_w(px(26.)).px_2().rounded_md())
+        .when(enabled, |d| {
+            d.border_color(theme.good())
+                .bg(theme.good().opacity(0.14))
+                .text_color(theme.good())
+        })
+        .when(!enabled, |d| {
+            d.border_color(theme.border)
+                .text_color(theme.secondary)
+                .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+        })
+        .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into());
+
+    if speaking {
+        base.child(div().size(px(7.)).rounded_full().bg(theme.good()))
+            .child(div().text_xs().child("Speaking"))
+    } else {
+        base.child(
+            gpui::svg()
+                .path(crate::icons::SPEAKER)
+                .size(px(14.))
+                .flex_none()
+                .text_color(if enabled { theme.good() } else { theme.secondary }),
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{state, Status, TtsVoice, TTS_SPEAKING};
@@ -1209,7 +1349,12 @@ mod tests {
             command_shortcut: "cmd-k".into(),
             command_auto_run: true,
             voice_engine: VoiceEngine::LocalModel,
+            tts_provider: crate::tts::TtsProvider::LocalKokoro,
             tts_voice: Some("com.apple.voice.enhanced.en-GB.Daniel".into()),
+            kokoro_voice: "bf_emma".into(),
+            kokoro_endpoint: Some("http://localhost:8880".into()),
+            openai_voice: "coral".into(),
+            elevenlabs_voice: "JBFqnCBsd6RMkjVDRZzb".into(),
             tts_rate: 1.15,
             silence_ms: 900,
             local_endpoint: "http://localhost:1234".into(),

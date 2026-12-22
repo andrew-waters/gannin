@@ -74,6 +74,10 @@ pub struct SettingsPage {
     available_voices: Vec<crate::dictate::TtsVoice>,
     api_key_input: Entity<editor::Editor>,
     api_key_note: Option<String>,
+    tts_key_input: Entity<editor::Editor>,
+    tts_key_note: Option<String>,
+    kokoro_installing: bool,
+    kokoro_note: Option<String>,
     local_endpoint_input: Entity<editor::Editor>,
     local_model_input: Entity<editor::Editor>,
     local_models: Vec<String>,
@@ -149,6 +153,11 @@ impl SettingsPage {
             editor.set_placeholder_text("Paste Gemini (AIza…) or Anthropic (sk-ant-…) API key", window, cx);
             editor
         });
+        let tts_key_input = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_placeholder_text("Paste OpenAI (sk-…) or ElevenLabs API key", window, cx);
+            editor
+        });
         let dictate_prefs = crate::dictate::prefs();
         let local_endpoint_input = cx.new(|cx| {
             let mut editor = editor::Editor::single_line(window, cx);
@@ -194,6 +203,10 @@ impl SettingsPage {
             available_voices: crate::dictate::available_voices(),
             api_key_input,
             api_key_note: None,
+            tts_key_input,
+            tts_key_note: None,
+            kokoro_installing: false,
+            kokoro_note: None,
             local_endpoint_input,
             local_model_input,
             local_models: Vec::new(),
@@ -1108,6 +1121,32 @@ impl SettingsPage {
             .when_some(caption, |d, c| d.child(c))
     }
 
+    fn install_kokoro(&mut self, cx: &mut Context<Self>) {
+        if self.kokoro_installing {
+            return;
+        }
+        self.kokoro_installing = true;
+        self.kokoro_note = Some("Downloading Kokoro-82M (~88 MB) and setting up uv environment…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { crate::tts::install_kokoro() }).await;
+            let _ = this.update(cx, |page, cx| {
+                page.kokoro_installing = false;
+                match res {
+                    Ok(()) => {
+                        page.kokoro_note = Some("Kokoro-82M installed and ready!".into());
+                        crate::dictate::preview_voice(Some(&page.dictate.kokoro_voice), page.dictate.tts_rate);
+                    }
+                    Err(e) => {
+                        page.kokoro_note = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn refresh_local_models(&mut self, cx: &mut Context<Self>) {
         let endpoint = self.local_endpoint_input.read(cx).text(cx).trim().to_string();
         let endpoint = if endpoint.is_empty() {
@@ -1467,8 +1506,136 @@ impl SettingsPage {
                         .when_some(self.api_key_note.clone(), |d, n| d.child(div().text_xs().text_color(theme.selected).child(n))),
                 )
             })
+            .child(div().mt_1().h(px(1.)).bg(theme.border))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Voice Output (Spoken Replies)"))
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Voice engine"))
+                    .children(crate::tts::TtsProvider::ALL.into_iter().enumerate().map(|(i, provider)| {
+                        let on = self.dictate.tts_provider == provider;
+                        Self::button(format!("tts-provider-{i}"), provider.label(), on, theme)
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(provider.description().into())).into())
+                            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                page.dictate.tts_provider = provider;
+                                crate::dictate::save_prefs(&page.dictate);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.secondary).child(self.dictate.tts_provider.description()))
+            .when(self.dictate.tts_provider == crate::tts::TtsProvider::LocalKokoro, |d| {
+                let ready = crate::tts::kokoro_installed();
+                let status = if ready {
+                    "Ready — local Kokoro-82M int8 model installed in ~/.gannin/kokoro (0 MB RAM when idle)."
+                } else {
+                    "Not installed yet — ~88 MB download + isolated Python 3.12 env via uv."
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.tile)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().text_xs().text_color(theme.secondary).child(status))
+                                .when(!ready, |row| {
+                                    row.child(
+                                        Self::button(
+                                            "kokoro-install",
+                                            if self.kokoro_installing { "Installing…" } else { "Install Kokoro" },
+                                            false,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.install_kokoro(cx))),
+                                    )
+                                }),
+                        )
+                        .when_some(self.kokoro_note.clone(), |box_d, n| box_d.child(div().text_xs().text_color(theme.selected).child(n))),
+                )
+            })
+            .when(
+                matches!(self.dictate.tts_provider, crate::tts::TtsProvider::OpenAi | crate::tts::TtsProvider::ElevenLabs),
+                |d| {
+                    let is_openai = self.dictate.tts_provider == crate::tts::TtsProvider::OpenAi;
+                    let status_text = if is_openai {
+                        match crate::voice_convo::active_openai_key() {
+                            Some((_, src)) => format!("Active: OpenAI ({src})"),
+                            None => "No OpenAI key set — falls back to macOS voice until OPENAI_API_KEY is exported or saved below.".into(),
+                        }
+                    } else {
+                        match crate::voice_convo::active_elevenlabs_key() {
+                            Some((_, src)) => format!("Active: ElevenLabs ({src})"),
+                            None => "No ElevenLabs key set — falls back to macOS voice until ELEVENLABS_API_KEY is exported or saved below.".into(),
+                        }
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.tile)
+                            .child(div().text_xs().text_color(theme.secondary).child(status_text))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1().border_color(theme.border).bg(theme.bg).child(self.tts_key_input.clone()))
+                                    .child(Self::button("tts-api-save", "Save Key", false, theme).on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
+                                        let raw = page.tts_key_input.read(cx).text(cx).trim().to_string();
+                                        if raw.is_empty() {
+                                            return;
+                                        }
+                                        let mut keys = crate::voice_convo::load_api_keys();
+                                        if is_openai {
+                                            keys.openai_api_key = Some(raw);
+                                            page.tts_key_note = Some("Saved OpenAI TTS key to ~/.gannin/voice-api.json.".into());
+                                        } else {
+                                            keys.elevenlabs_api_key = Some(raw);
+                                            page.tts_key_note = Some("Saved ElevenLabs API key to ~/.gannin/voice-api.json.".into());
+                                        }
+                                        crate::voice_convo::save_api_keys(&keys);
+                                        page.tts_key_input.update(cx, |e, cx| e.set_text("", window, cx));
+                                        cx.notify();
+                                    })))
+                                    .child(Self::button("tts-api-clear", "Clear", false, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                                        let mut keys = crate::voice_convo::load_api_keys();
+                                        if is_openai {
+                                            keys.openai_api_key = None;
+                                            page.tts_key_note = Some("Cleared saved OpenAI TTS key.".into());
+                                        } else {
+                                            keys.elevenlabs_api_key = None;
+                                            page.tts_key_note = Some("Cleared saved ElevenLabs key.".into());
+                                        }
+                                        crate::voice_convo::save_api_keys(&keys);
+                                        cx.notify();
+                                    }))),
+                            )
+                            .when_some(self.tts_key_note.clone(), |box_d, n| box_d.child(div().text_xs().text_color(theme.selected).child(n))),
+                    )
+                },
+            )
+            .child(match self.dictate.tts_provider {
+                crate::tts::TtsProvider::MacOs => div()
                     .flex()
                     .flex_row()
                     .flex_wrap()
@@ -1495,7 +1662,70 @@ impl SettingsPage {
                     .child(Self::button("tts-voice-test", "Test", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, _| {
                         crate::dictate::preview_voice(page.dictate.tts_voice.as_deref(), page.dictate.tts_rate);
                     }))),
-            )
+                crate::tts::TtsProvider::LocalKokoro => div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("Kokoro voice"))
+                    .children(crate::tts::KOKORO_VOICES.iter().enumerate().map(|(i, (id, label))| {
+                        let selected = self.dictate.kokoro_voice == *id;
+                        let voice_id = (*id).to_string();
+                        Self::button(format!("kokoro-voice-{i}"), *label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.kokoro_voice = voice_id.clone();
+                            crate::dictate::save_prefs(&page.dictate);
+                            crate::dictate::preview_voice(Some(&voice_id), page.dictate.tts_rate);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(Self::button("tts-voice-test", "Test", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, _| {
+                        crate::dictate::preview_voice(Some(&page.dictate.kokoro_voice), page.dictate.tts_rate);
+                    }))),
+                crate::tts::TtsProvider::OpenAi => div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("OpenAI voice"))
+                    .children(crate::tts::OPENAI_VOICES.iter().enumerate().map(|(i, (id, label))| {
+                        let selected = self.dictate.openai_voice == *id;
+                        let voice_id = (*id).to_string();
+                        Self::button(format!("openai-voice-{i}"), *label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.openai_voice = voice_id.clone();
+                            crate::dictate::save_prefs(&page.dictate);
+                            crate::dictate::preview_voice(Some(&voice_id), page.dictate.tts_rate);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(Self::button("tts-voice-test", "Test", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, _| {
+                        crate::dictate::preview_voice(Some(&page.dictate.openai_voice), page.dictate.tts_rate);
+                    }))),
+                crate::tts::TtsProvider::ElevenLabs => div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(120.)).flex_none().text_sm().text_color(theme.secondary).child("ElevenLabs voice"))
+                    .children(crate::tts::ELEVENLABS_VOICES.iter().enumerate().map(|(i, (id, label))| {
+                        let selected = self.dictate.elevenlabs_voice == *id;
+                        let voice_id = (*id).to_string();
+                        Self::button(format!("elevenlabs-voice-{i}"), *label, selected, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.dictate.elevenlabs_voice = voice_id.clone();
+                            crate::dictate::save_prefs(&page.dictate);
+                            crate::dictate::preview_voice(Some(&voice_id), page.dictate.tts_rate);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(Self::button("tts-voice-test", "Test", false, theme).on_click(cx.listener(|page, _: &ClickEvent, _, _| {
+                        crate::dictate::preview_voice(Some(&page.dictate.elevenlabs_voice), page.dictate.tts_rate);
+                    }))),
+            })
+            .when_some(crate::tts::last_error(), |d, err| {
+                d.child(div().text_xs().text_color(theme.orange()).child(format!("Last TTS notice: {err}")))
+            })
             .child(
                 div()
                     .flex()
@@ -1508,7 +1738,13 @@ impl SettingsPage {
                         Self::button(format!("tts-rate-{i}"), label, on, theme).on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
                             page.dictate.tts_rate = rate;
                             crate::dictate::save_prefs(&page.dictate);
-                            crate::dictate::preview_voice(page.dictate.tts_voice.as_deref(), rate);
+                            let preview_id = match page.dictate.tts_provider {
+                                crate::tts::TtsProvider::MacOs => page.dictate.tts_voice.as_deref(),
+                                crate::tts::TtsProvider::LocalKokoro => Some(page.dictate.kokoro_voice.as_str()),
+                                crate::tts::TtsProvider::OpenAi => Some(page.dictate.openai_voice.as_str()),
+                                crate::tts::TtsProvider::ElevenLabs => Some(page.dictate.elevenlabs_voice.as_str()),
+                            };
+                            crate::dictate::preview_voice(preview_id, rate);
                             cx.notify();
                         }))
                     })),

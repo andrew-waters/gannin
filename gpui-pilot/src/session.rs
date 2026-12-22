@@ -137,6 +137,9 @@ pub struct SessionPage {
     dictation: crate::dictate::Dictation,
     dictate_editor: Entity<editor::Editor>,
     dictate_open: bool,
+    /// When enabled, reads a concise spoken summary of each assistant reply aloud.
+    speak_replies: bool,
+    last_spoken_sig: Option<String>,
     /// The team's prompt shortcuts beside the composer, matching WorkPanel.
     shortcuts: Entity<crate::shortcuts::ShortcutBar>,
     last_output: Instant,
@@ -498,6 +501,8 @@ impl SessionPage {
             dictation: crate::dictate::Dictation::new(),
             dictate_editor,
             dictate_open: false,
+            speak_replies: false,
+            last_spoken_sig: None,
             shortcuts,
             last_output: Instant::now(),
             _subscriptions: subscriptions,
@@ -531,11 +536,108 @@ impl SessionPage {
 
     fn set_state(&mut self, state: State, cx: &mut Context<Self>) {
         if self.state != state {
+            let prev = self.state;
             self.state = state;
             self.since = chrono::Local::now();
+            if self.speak_replies && prev == State::Working && matches!(state, State::YourTurn | State::NeedsYou) {
+                self.speak_latest_reply(cx);
+            }
             cx.emit(Changed);
             cx.notify();
         }
+    }
+
+    fn transcript_lookup_id(&self) -> Option<String> {
+        if let Some(launch) = &self.launch {
+            return Some(launch.live_transcript_id());
+        }
+        let key = self.claude_id.as_deref()?;
+        let recorded = crate::paths::app_dir().join("plain").join(key);
+        if let Ok(s) = std::fs::read_to_string(&recorded) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        Some(key.to_string())
+    }
+
+    fn read_latest_assistant_text(id: &str) -> Option<String> {
+        let path = crate::agent::transcript_path(id)?;
+        let entries = crate::agent::read_transcript_entries(&path)?;
+        for entry in entries.iter().rev() {
+            if entry.role == crate::agent::Role::Assistant {
+                let text: String = entry
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        crate::agent::Block::Text(t) if !t.trim().is_empty() => Some(t.trim()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    fn toggle_speak_replies(&mut self, cx: &mut Context<Self>) {
+        if self.speak_replies {
+            self.speak_replies = false;
+            crate::dictate::stop_speaking();
+            cx.notify();
+            return;
+        }
+        self.speak_replies = true;
+        // Seed with the latest already-finished reply so turning voice replies
+        // on only reads new turns going forward.
+        let id = self.transcript_lookup_id();
+        if let Some(id) = id {
+            cx.spawn(async move |this, cx| {
+                let sig = cx
+                    .background_executor()
+                    .spawn(async move { Self::read_latest_assistant_text(&id) })
+                    .await;
+                let _ = this.update(cx, |this, _| {
+                    if this.last_spoken_sig.is_none() {
+                        this.last_spoken_sig = sig;
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn speak_latest_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.transcript_lookup_id() else { return };
+        cx.spawn(async move |this, cx| {
+            // Give the agent's transcript JSONL a brief beat to flush after Stop.
+            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+            let text = cx
+                .background_executor()
+                .spawn(async move { Self::read_latest_assistant_text(&id) })
+                .await;
+            let Some(reply) = text else { return };
+            let _ = this.update(cx, |this, cx| {
+                if !this.speak_replies {
+                    return;
+                }
+                if this.last_spoken_sig.as_deref() == Some(reply.as_str()) {
+                    return;
+                }
+                this.last_spoken_sig = Some(reply.clone());
+                let summary = crate::voice_convo::summarize_for_speech(&reply);
+                for sentence in crate::voice_convo::split_sentences(&summary) {
+                    crate::dictate::speak(&sentence);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn settle(&mut self, cx: &mut Context<Self>) {
@@ -677,6 +779,9 @@ impl SessionPage {
     }
 
     pub fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.speak_replies {
+            crate::dictate::stop_speaking();
+        }
         if let Some(work) = self.work.clone() {
             work.update(cx, |w, cx| w.press_dictation_key(window, cx));
             return;
@@ -727,6 +832,9 @@ impl SessionPage {
 
     fn send_dictated(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.dictation.cancel();
+        if self.speak_replies {
+            crate::dictate::stop_speaking();
+        }
         let text = self.dictate_editor.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -1100,6 +1208,16 @@ impl SessionPage {
                     )
                     .child(self.shortcuts.clone())
                     .child(
+                        crate::dictate::speak_toggle_button(
+                            "session-speak",
+                            self.speak_replies,
+                            self.speak_replies && crate::dictate::is_speaking(),
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_speak_replies(cx))),
+                    )
+                    .child(
                         crate::dictate::mic_button("session-dictate", dictating, self.dictation.status(), self.dictation.level(), running, false, theme)
                             .when(running && hold, |b| {
                                 b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
@@ -1327,6 +1445,18 @@ impl Render for SessionPage {
                     }))
             })
             .child(div().flex_1())
+            .when(self.kind.is_agent() && !self.has_agent_composer(), |d| {
+                d.child(
+                    crate::dictate::speak_toggle_button(
+                        "session-header-speak",
+                        self.speak_replies,
+                        self.speak_replies && crate::dictate::is_speaking(),
+                        false,
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_speak_replies(cx))),
+                )
+            })
             .when(self.planning.is_none() && !self.has_agent_composer(), |d| {
                 let hold = crate::dictate::prefs().hold_to_talk;
                 d.child(

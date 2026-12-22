@@ -12,6 +12,7 @@
 //!   teammate (`name -> login`), repo, and tab context. Falls back to `agy`
 //!   when `claude` isn't installed.
 
+use crate::date_filter::{DateFilter, IssueFilterSpec, PrFilterSpec};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -98,24 +99,8 @@ pub enum AppCommand {
     Navigate {
         page: PageTarget,
     },
-    FilterPrs {
-        state: Option<String>,
-        author: Option<String>,
-        reviewer: Option<String>,
-        requested_of_me: bool,
-        repo: Option<String>,
-        status: Option<String>,
-        checks: Option<String>,
-        search: Option<String>,
-    },
-    FilterIssues {
-        state: Option<String>,
-        assignee: Option<String>,
-        author: Option<String>,
-        repo: Option<String>,
-        label: Option<String>,
-        search: Option<String>,
-    },
+    FilterPrs(PrFilterSpec),
+    FilterIssues(IssueFilterSpec),
     OpenIssue {
         number: i64,
         repo: Option<String>,
@@ -132,6 +117,18 @@ pub enum AppCommand {
         number: i64,
         repo: Option<String>,
     },
+    /// Topic/keyword lookup when the user describes an issue without knowing its number.
+    FindIssue {
+        query: String,
+        work: bool,
+        repo: Option<String>,
+    },
+    /// Topic/keyword lookup when the user describes a PR without knowing its number.
+    FindPr {
+        query: String,
+        review: bool,
+        repo: Option<String>,
+    },
     OpenAsk {
         title: Option<String>,
         prompt: String,
@@ -145,37 +142,84 @@ impl AppCommand {
     /// Side-effecting commands that spawn an agent session / worktree ask for
     /// a quick Enter confirmation before launching.
     pub fn needs_confirm(&self) -> bool {
-        matches!(self, Self::WorkOnIssue { .. } | Self::ReviewPr { .. } | Self::OpenAsk { .. })
+        matches!(
+            self,
+            Self::WorkOnIssue { .. }
+                | Self::ReviewPr { .. }
+                | Self::OpenAsk { .. }
+                | Self::FindIssue { work: true, .. }
+                | Self::FindPr { review: true, .. }
+        )
     }
 
     pub fn summary(&self) -> String {
         match self {
             Self::Navigate { page } => format!("Open {}", page.label()),
-            Self::FilterPrs { state, author, reviewer, requested_of_me, repo, status, checks, search } => {
+            Self::FilterPrs(s) => {
                 let mut parts = Vec::new();
-                if let Some(s) = state {
-                    parts.push(s.clone());
-                }
-                if let Some(a) = author {
-                    parts.push(format!("by {}", if a == "@me" { "me" } else { a.as_str() }));
-                }
-                if let Some(r) = reviewer {
-                    parts.push(format!("reviewer {}", if r == "@me" { "me" } else { r.as_str() }));
-                }
-                if *requested_of_me {
-                    parts.push("requested of me".into());
-                }
-                if let Some(r) = repo {
-                    parts.push(format!("in {r}"));
-                }
-                if let Some(st) = status {
+                if let Some(st) = &s.state {
                     parts.push(st.clone());
                 }
-                if let Some(c) = checks {
+                if let Some(a) = &s.author {
+                    parts.push(format!("by {}", if a == "@me" { "me" } else { a.as_str() }));
+                }
+                if let Some(r) = &s.reviewer {
+                    parts.push(format!("reviewer {}", if r == "@me" { "me" } else { r.as_str() }));
+                }
+                if s.requested_of_me {
+                    parts.push("requested of me".into());
+                }
+                if let Some(r) = &s.repo {
+                    parts.push(format!("in {r}"));
+                }
+                if let Some(st) = &s.status {
+                    parts.push(st.clone());
+                }
+                if let Some(c) = &s.checks {
                     parts.push(format!("checks {c}"));
                 }
-                if let Some(q) = search {
+                if let Some(df) = &s.date {
+                    parts.push(df.label());
+                }
+                if let Some(d) = s.draft {
+                    parts.push(if d { "drafts" } else { "non-drafts" }.into());
+                }
+                if let Some(b) = s.bots {
+                    parts.push(if b { "bots only" } else { "hide bots" }.into());
+                }
+                if let Some(st) = s.stale {
+                    parts.push(if st { "stale" } else { "active" }.into());
+                }
+                if s.min_lines.is_some() || s.max_lines.is_some() {
+                    parts.push(match (s.min_lines, s.max_lines) {
+                        (Some(lo), Some(hi)) => format!("{lo}–{hi} lines"),
+                        (Some(lo), None) => format!("≥{lo} lines"),
+                        (None, Some(hi)) => format!("≤{hi} lines"),
+                        _ => String::new(),
+                    });
+                }
+                if s.min_files.is_some() || s.max_files.is_some() {
+                    parts.push(match (s.min_files, s.max_files) {
+                        (Some(lo), Some(hi)) => format!("{lo}–{hi} files"),
+                        (Some(lo), None) => format!("≥{lo} files"),
+                        (None, Some(hi)) => format!("≤{hi} files"),
+                        _ => String::new(),
+                    });
+                }
+                if let Some(h) = s.has_linked_issue {
+                    parts.push(if h { "linked issue" } else { "no linked issue" }.into());
+                }
+                if let Some(mb) = &s.merged_by {
+                    parts.push(format!("merged by {}", if mb == "@me" { "me" } else { mb.as_str() }));
+                }
+                if let Some(br) = &s.branch {
+                    parts.push(format!("branch {br}"));
+                }
+                if let Some(q) = &s.search {
                     parts.push(format!("\"{q}\""));
+                }
+                if let Some(sort) = &s.sort {
+                    parts.push(format!("sort: {sort}"));
                 }
                 if parts.is_empty() {
                     "Open Pull Requests".into()
@@ -183,25 +227,51 @@ impl AppCommand {
                     format!("Pull Requests: {}", parts.join(" · "))
                 }
             }
-            Self::FilterIssues { state, assignee, author, repo, label, search } => {
+            Self::FilterIssues(s) => {
                 let mut parts = Vec::new();
-                if let Some(s) = state {
-                    parts.push(s.clone());
+                if let Some(st) = &s.state {
+                    parts.push(st.clone());
                 }
-                if let Some(a) = assignee {
+                if s.unassigned == Some(true) {
+                    parts.push("unassigned".into());
+                } else if let Some(a) = &s.assignee {
                     parts.push(format!("assigned to {}", if a == "@me" { "me" } else { a.as_str() }));
                 }
-                if let Some(a) = author {
+                if let Some(a) = &s.author {
                     parts.push(format!("by {}", if a == "@me" { "me" } else { a.as_str() }));
                 }
-                if let Some(r) = repo {
+                if let Some(r) = &s.repo {
                     parts.push(format!("in {r}"));
                 }
-                if let Some(l) = label {
+                if let Some(l) = &s.label {
                     parts.push(format!("label {l}"));
                 }
-                if let Some(q) = search {
+                if let Some(st) = &s.status {
+                    parts.push(format!("status {st}"));
+                }
+                if let Some(b) = &s.board {
+                    parts.push(format!("board {b}"));
+                }
+                if let Some(m) = &s.milestone {
+                    parts.push(format!("milestone {m}"));
+                }
+                if let Some(t) = &s.issue_type {
+                    parts.push(format!("type {t}"));
+                }
+                if let Some(df) = &s.date {
+                    parts.push(df.label());
+                }
+                if let Some(h) = s.has_linked_pr {
+                    parts.push(if h { "linked PR" } else { "no linked PR" }.into());
+                }
+                if let Some(h) = s.has_sub_issues {
+                    parts.push(if h { "has sub-issues" } else { "leaf issues" }.into());
+                }
+                if let Some(q) = &s.search {
                     parts.push(format!("\"{q}\""));
+                }
+                if let Some(sort) = &s.sort {
+                    parts.push(format!("sort: {sort}"));
                 }
                 if parts.is_empty() {
                     "Open Issues".into()
@@ -225,6 +295,20 @@ impl AppCommand {
                 Some(r) => format!("Review PR {r}#{number}"),
                 None => format!("Review PR #{number}"),
             },
+            Self::FindIssue { query, work, repo } => {
+                let verb = if *work { "Start work on issue" } else { "Find issue" };
+                match repo {
+                    Some(r) => format!("{verb} \"{query}\" in {r}"),
+                    None => format!("{verb} \"{query}\""),
+                }
+            }
+            Self::FindPr { query, review, repo } => {
+                let verb = if *review { "Review PR" } else { "Find PR" };
+                match repo {
+                    Some(r) => format!("{verb} \"{query}\" in {r}"),
+                    None => format!("{verb} \"{query}\""),
+                }
+            }
             Self::OpenAsk { title, prompt } => {
                 let preview = title
                     .as_deref()
@@ -252,12 +336,18 @@ pub struct ContextSnapshot {
     pub org: Option<String>,
     pub me: Option<String>,
     pub current_page: String,
+    /// Currently open drawer, full-page PR, or active session tab (for "this" / "that one").
+    pub active_item: Option<String>,
     /// Full `owner/repo` names known to this org/workspace.
     pub repos: Vec<String>,
     /// `(github_login, display_name)` pairs from synced PRs/issues.
     pub people: Vec<(String, String)>,
     /// Titles of currently open session tabs.
     pub tabs: Vec<String>,
+    /// Compact summaries of open PRs (`repo#num "title" by @author [tags]`).
+    pub open_prs: Vec<String>,
+    /// Compact summaries of open issues (`repo#num "title" [tags]`).
+    pub open_issues: Vec<String>,
 }
 
 impl ContextSnapshot {
@@ -478,48 +568,108 @@ pub fn parse_fast(utterance: &str, ctx: &ContextSnapshot) -> Option<AppCommand> 
     ] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let who = rest.trim();
-            if !who.is_empty() && !who.contains(" in ") && !who.contains(" with ") {
-                return Some(AppCommand::FilterPrs {
+            if !who.is_empty() && !who.contains(" in ") && !who.contains(" with ") && !who.contains(" from ") && !who.contains(" last ") && !who.contains(" this ") {
+                return Some(AppCommand::FilterPrs(PrFilterSpec {
                     state: Some("open".into()),
                     author: Some(ctx.resolve_person(who)),
-                    reviewer: None,
-                    requested_of_me: false,
-                    repo: None,
-                    status: None,
-                    checks: None,
-                    search: None,
-                });
+                    ..Default::default()
+                }));
             }
         }
+    }
+
+    // 7. Common natural high-frequency shortcuts (~0ms).
+    match lower.as_str() {
+        "my prs" | "my open prs" | "my pull requests" | "my open pull requests" | "show my prs" | "show me my prs" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                author: Some("@me".into()),
+                ..Default::default()
+            }));
+        }
+        "reviews for me" | "what needs my review" | "prs to review" | "needs my review" | "my reviews" | "prs waiting for my review" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                requested_of_me: true,
+                ..Default::default()
+            }));
+        }
+        "failing prs" | "failing pull requests" | "broken prs" | "red prs" | "prs with failing checks" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                checks: Some("failing".into()),
+                ..Default::default()
+            }));
+        }
+        "stale prs" | "stale pull requests" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                stale: Some(true),
+                ..Default::default()
+            }));
+        }
+        "draft prs" | "draft pull requests" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                draft: Some(true),
+                ..Default::default()
+            }));
+        }
+        "merged this week" | "prs merged this week" => {
+            return Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("merged".into()),
+                date: Some(DateFilter::from_preset(crate::date_filter::DateField::Merged, crate::date_filter::DatePreset::ThisWeek)),
+                ..Default::default()
+            }));
+        }
+        "my issues" | "my tickets" | "my open issues" | "my open tickets" | "assigned to me" | "tickets assigned to me" => {
+            return Some(AppCommand::FilterIssues(IssueFilterSpec {
+                state: Some("open".into()),
+                assignee: Some("@me".into()),
+                ..Default::default()
+            }));
+        }
+        "unassigned issues" | "unassigned tickets" => {
+            return Some(AppCommand::FilterIssues(IssueFilterSpec {
+                state: Some("open".into()),
+                unassigned: Some(true),
+                ..Default::default()
+            }));
+        }
+        _ => {}
     }
 
     let _ = extract_number;
     None
 }
 
-// MARK: - Tier 2: Warm headless Haiku/Flash router
+// MARK: - Tier 2: Warm headless Haiku/Agy/DirectApi intent router
 
-const SYSTEM_PROMPT: &str = r#"You are Gannin's voice command router. Convert the user's spoken request into ONE strict JSON object (no prose, no markdown fences, just raw JSON) describing the single best UI or session action.
+const SYSTEM_PROMPT: &str = r#"You are Gannin's natural-language intent router. The user speaks casually via macOS voice dictation — they do NOT know or use rigid command syntax. Infer what they actually want to see or do in Gannin and output ONE strict JSON object on one line (no prose, no markdown fences).
 
 Allowed JSON shapes:
 1. {"action":"navigate","page":"dashboard|inbox|pull_requests|issues|epics|repositories|projects|releases|actions|everyone|activity|standup|waiting_on_you|schedule|blueprints|scans|sbom|files|settings"}
-2. {"action":"filter_prs","state":"open|merged|closed|all|null","author":"<login or @me or null>","reviewer":"<login or @me or null>","requested_of_me":true|false,"repo":"<owner/repo or null>","status":"draft|in review|commented|changes requested|approved|null","checks":"failing|pending|passing|null","search":"<text or null>"}
-3. {"action":"filter_issues","state":"open|closed|all|null","assignee":"<login or @me or null>","author":"<login or @me or null>","repo":"<owner/repo or null>","label":"<label or null>","search":"<text or null>"}
-4. {"action":"open_issue","number":1234,"repo":"<owner/repo or null>"}
-5. {"action":"open_pr","number":1234,"repo":"<owner/repo or null>"}
-6. {"action":"work_on_issue","number":1234,"repo":"<owner/repo or null>"}
-7. {"action":"review_pr","number":1234,"repo":"<owner/repo or null>"}
+2. {"action":"filter_prs","state":"open|merged|closed|all|null","author":"<login or @me or null>","reviewer":"<login or @me or null>","requested_of_me":true|false,"repo":"<owner/repo or null>","status":"draft|in review|commented|changes requested|approved|null","checks":"failing|pending|passing|null","search":"<text or null>","date_field":"updated|created|merged|closed|null","date_preset":"today|yesterday|last_24h|last_7d|last_14d|last_30d|this_week|last_week|this_month|last_month|older_than_7d|older_than_14d|older_than_30d|null","after":"YYYY-MM-DD|null","before":"YYYY-MM-DD|null","draft":true|false|null,"bots":true|false|null,"stale":true|false|null,"min_lines":null,"max_lines":null,"min_files":null,"max_files":null,"has_linked_issue":true|false|null,"merged_by":"<login or @me or null>","branch":"<text or null>","sort":"oldest|newest|updated|merged|biggest|smallest|files|repo|author|title|null"}
+3. {"action":"filter_issues","state":"open|closed|all|null","assignee":"<login or @me or null>","author":"<login or @me or null>","repo":"<owner/repo or null>","label":"<label or null>","search":"<text or null>","date_field":"updated|created|closed|null","date_preset":"today|yesterday|last_24h|last_7d|last_14d|last_30d|this_week|last_week|this_month|last_month|older_than_7d|older_than_14d|older_than_30d|null","after":"YYYY-MM-DD|null","before":"YYYY-MM-DD|null","board":"<name or null>","status":"<board status or null>","milestone":"<name or null>","issue_type":"<type or null>","unassigned":true|false|null,"has_linked_pr":true|false|null,"has_sub_issues":true|false|null,"sort":"oldest|newest|updated|closed|number|title|repo|status|null"}
+4. {"action":"open_issue","number":1234,"repo":"<owner/repo or null>"}  (or if the number isn't in Open Issues: {"action":"open_issue","query":"<topic keywords>","repo":"<owner/repo or null>"})
+5. {"action":"open_pr","number":1234,"repo":"<owner/repo or null>"}  (or if the number isn't in Open PRs: {"action":"open_pr","query":"<topic keywords>","repo":"<owner/repo or null>"})
+6. {"action":"work_on_issue","number":1234,"repo":"<owner/repo or null>"}  (or {"action":"work_on_issue","query":"<topic keywords>","repo":"<owner/repo or null>"})
+7. {"action":"review_pr","number":1234,"repo":"<owner/repo or null>"}  (or {"action":"review_pr","query":"<topic keywords>","repo":"<owner/repo or null>"})
 8. {"action":"open_ask","title":"<short 2-5 word title>","prompt":"<clear prompt for the coding agent>"}
 9. {"action":"switch_tab","query":"<tab title keywords>"}
-10. {"action":"unknown","reason":"<brief reason if nothing fits>"}
+10. {"action":"unknown","reason":"<brief reason ONLY if completely unintelligible noise>"}
 
-Rules:
-- Map teammate first names/full names to their exact GitHub login from the provided people list when possible. Use "@me" for "my"/"me"/"myself".
-- Map short repo names to "owner/repo" from the provided repos list when possible.
-- Spoken dictation can mishear acronyms ("PRS" = PRs, "command T" = ask session, "check logs" = open_ask).
-- Output ONLY valid JSON on one line."#;
+Intent-inference rules:
+- Use Today's date from Context to resolve relative or named dates ("opened in November" -> after:"2026-11-01", before:"2026-11-30", date_field:"created"; "merged this week" -> state:"merged", date_field:"merged", date_preset:"this_week"; "untouched for 2 weeks" -> date_field:"updated", date_preset:"older_than_14d"; "since Monday" -> compute exact YYYY-MM-DD for after).
+- Use extended PR/issue filters freely: "big PRs" -> min_lines:500; "small PRs" -> max_lines:100; "hide bots / no dependabot" -> bots:false; "non-drafts" -> draft:false; "without a ticket" -> has_linked_issue:false; "unassigned bugs" -> unassigned:true, issue_type:"bug"; "oldest first" -> sort:"oldest".
+- Omit null/unused keys to keep JSON concise.
+- Use Open PRs, Open Issues, Open tabs, and Active item to resolve topic descriptions without requiring numbers, and resolve pronouns ("this", "that one") against Active item.
+- Handle macOS speech-to-text mishearings ("PRS"/"piers"/"pierce" = PRs, "Canon"/"Ganon" = Gannin, "command tea" = Ask tab, "Mara"/"Marrow" = Marra, "stamp card"/"punch card" = activity, phonetic matches against People and Repos).
+- Map teammate names to exact GitHub logins from People, "@me" for "my"/"me"/"I", and short repo names to "owner/repo" from Repos.
+- Prefer a helpful best-effort action over "unknown". Output ONLY valid JSON on one line."#;
 
 fn build_user_prompt(utterance: &str, ctx: &ContextSnapshot) -> String {
+    let today = chrono::Local::now().format("%Y-%m-%d (%A)").to_string();
     let people = ctx
         .people
         .iter()
@@ -529,12 +679,39 @@ fn build_user_prompt(utterance: &str, ctx: &ContextSnapshot) -> String {
         .join(", ");
     let repos = ctx.repos.iter().take(40).cloned().collect::<Vec<_>>().join(", ");
     let tabs = ctx.tabs.iter().take(20).cloned().collect::<Vec<_>>().join(" | ");
+    let active = ctx.active_item.as_deref().unwrap_or("none");
+    let prs_block = if ctx.open_prs.is_empty() {
+        String::new()
+    } else {
+        format!("\nOpen PRs:\n- {}", ctx.open_prs.iter().take(35).cloned().collect::<Vec<_>>().join("\n- "))
+    };
+    let issues_block = if ctx.open_issues.is_empty() {
+        String::new()
+    } else {
+        format!("\nOpen Issues:\n- {}", ctx.open_issues.iter().take(35).cloned().collect::<Vec<_>>().join("\n- "))
+    };
     format!(
-        "Context: org={org}, me={me}, page={page}\nRepos: {repos}\nPeople: {people}\nOpen tabs: {tabs}\n\nSpoken command: {utterance}",
+        "Context: today={today}, org={org}, me={me}, page={page}\nActive item: {active}\nRepos: {repos}\nPeople: {people}\nOpen tabs: {tabs}{prs_block}{issues_block}\n\nSpoken request: {utterance}",
         org = ctx.org.as_deref().unwrap_or("none"),
         me = ctx.me.as_deref().unwrap_or("unknown"),
         page = ctx.current_page,
     )
+}
+
+fn parse_date_from_val(val: &Value) -> Option<DateFilter> {
+    let obj = val.get("date").filter(|d| d.is_object()).unwrap_or(val);
+    let get = |k: &str| {
+        obj[k]
+            .as_str()
+            .or_else(|| val[k].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+    };
+    let field = get("date_field").or_else(|| get("field"));
+    let preset = get("date_preset").or_else(|| get("preset"));
+    let after = get("after").or_else(|| get("since")).or_else(|| get("from"));
+    let before = get("before").or_else(|| get("until")).or_else(|| get("to"));
+    DateFilter::from_parts(field, preset, after, before)
 }
 
 /// Parses the JSON object returned by the fast LLM into a `RouteResult`.
@@ -549,17 +726,25 @@ pub fn parse_llm_json(raw: &str, ctx: &ContextSnapshot) -> Result<RouteResult, S
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
             .map(str::to_string)
     };
+    let opt_bool = |k: &str| val[k].as_bool();
+    let opt_i64 = |k: &str| val[k].as_i64().or_else(|| opt_str(k).and_then(|s| s.parse().ok()));
+    let opt_query = || opt_str("query").or_else(|| opt_str("title")).or_else(|| opt_str("search"));
+    let opt_num = || {
+        val["number"]
+            .as_i64()
+            .or_else(|| opt_str("number").and_then(|s| s.trim_start_matches('#').parse().ok()))
+    };
     let opt_person = |k: &str| opt_str(k).map(|p| ctx.resolve_person(&p));
     let opt_repo = |k: &str| opt_str(k).map(|r| ctx.resolve_repo(&r));
 
     match action.as_str() {
-        "navigate" => {
+        "navigate" | "open_page" | "go_to" => {
             let page_str = opt_str("page").ok_or("Missing page")?;
             let normalized = page_str.replace('_', " ");
             let page = PageTarget::parse(&normalized).ok_or_else(|| format!("Unknown page: {page_str}"))?;
             Ok(RouteResult::Command(AppCommand::Navigate { page }))
         }
-        "filter_prs" => Ok(RouteResult::Command(AppCommand::FilterPrs {
+        "filter_prs" | "prs" | "pull_requests" => Ok(RouteResult::Command(AppCommand::FilterPrs(PrFilterSpec {
             state: opt_str("state"),
             author: opt_person("author"),
             reviewer: opt_person("reviewer"),
@@ -568,36 +753,77 @@ pub fn parse_llm_json(raw: &str, ctx: &ContextSnapshot) -> Result<RouteResult, S
             status: opt_str("status"),
             checks: opt_str("checks"),
             search: opt_str("search"),
-        })),
-        "filter_issues" => Ok(RouteResult::Command(AppCommand::FilterIssues {
+            date: parse_date_from_val(&val),
+            draft: opt_bool("draft"),
+            bots: opt_bool("bots"),
+            stale: opt_bool("stale"),
+            min_lines: opt_i64("min_lines"),
+            max_lines: opt_i64("max_lines"),
+            min_files: opt_i64("min_files"),
+            max_files: opt_i64("max_files"),
+            has_linked_issue: opt_bool("has_linked_issue"),
+            merged_by: opt_person("merged_by"),
+            branch: opt_str("branch"),
+            sort: opt_str("sort"),
+        }))),
+        "filter_issues" | "issues" | "tickets" => Ok(RouteResult::Command(AppCommand::FilterIssues(IssueFilterSpec {
             state: opt_str("state"),
             assignee: opt_person("assignee"),
             author: opt_person("author"),
             repo: opt_repo("repo"),
             label: opt_str("label"),
             search: opt_str("search"),
-        })),
-        "open_issue" => {
-            let number = val["number"].as_i64().or_else(|| opt_str("number").and_then(|s| s.parse().ok())).ok_or("Missing issue number")?;
-            Ok(RouteResult::Command(AppCommand::OpenIssue { number, repo: opt_repo("repo") }))
+            date: parse_date_from_val(&val),
+            board: opt_str("board"),
+            status: opt_str("status"),
+            milestone: opt_str("milestone"),
+            issue_type: opt_str("issue_type").or_else(|| opt_str("type")),
+            unassigned: opt_bool("unassigned"),
+            has_linked_pr: opt_bool("has_linked_pr"),
+            has_sub_issues: opt_bool("has_sub_issues"),
+            sort: opt_str("sort"),
+        }))),
+        "open_issue" | "find_issue" => {
+            if let Some(number) = opt_num() {
+                Ok(RouteResult::Command(AppCommand::OpenIssue { number, repo: opt_repo("repo") }))
+            } else if let Some(query) = opt_query() {
+                Ok(RouteResult::Command(AppCommand::FindIssue { query, work: false, repo: opt_repo("repo") }))
+            } else {
+                Err("Missing issue number or topic".into())
+            }
         }
-        "open_pr" => {
-            let number = val["number"].as_i64().or_else(|| opt_str("number").and_then(|s| s.parse().ok())).ok_or("Missing PR number")?;
-            Ok(RouteResult::Command(AppCommand::OpenPr { number, repo: opt_repo("repo") }))
+        "open_pr" | "find_pr" => {
+            if let Some(number) = opt_num() {
+                Ok(RouteResult::Command(AppCommand::OpenPr { number, repo: opt_repo("repo") }))
+            } else if let Some(query) = opt_query() {
+                Ok(RouteResult::Command(AppCommand::FindPr { query, review: false, repo: opt_repo("repo") }))
+            } else {
+                Err("Missing PR number or topic".into())
+            }
         }
-        "work_on_issue" => {
-            let number = val["number"].as_i64().or_else(|| opt_str("number").and_then(|s| s.parse().ok())).ok_or("Missing issue number")?;
-            Ok(RouteResult::Command(AppCommand::WorkOnIssue { number, repo: opt_repo("repo") }))
+        "work_on_issue" | "start_work" => {
+            if let Some(number) = opt_num() {
+                Ok(RouteResult::Command(AppCommand::WorkOnIssue { number, repo: opt_repo("repo") }))
+            } else if let Some(query) = opt_query() {
+                Ok(RouteResult::Command(AppCommand::FindIssue { query, work: true, repo: opt_repo("repo") }))
+            } else {
+                Err("Missing issue number or topic".into())
+            }
         }
-        "review_pr" => {
-            let number = val["number"].as_i64().or_else(|| opt_str("number").and_then(|s| s.parse().ok())).ok_or("Missing PR number")?;
-            Ok(RouteResult::Command(AppCommand::ReviewPr { number, repo: opt_repo("repo") }))
+        "review_pr" | "start_review" => {
+            if let Some(number) = opt_num() {
+                Ok(RouteResult::Command(AppCommand::ReviewPr { number, repo: opt_repo("repo") }))
+            } else if let Some(query) = opt_query() {
+                Ok(RouteResult::Command(AppCommand::FindPr { query, review: true, repo: opt_repo("repo") }))
+            } else {
+                Err("Missing PR number or topic".into())
+            }
         }
-        "open_ask" => {
+        "open_ask" | "ask" | "new_ask" | "open_session" => {
             let prompt = opt_str("prompt").ok_or("Missing prompt for Ask session")?;
             Ok(RouteResult::Command(AppCommand::OpenAsk { title: opt_str("title"), prompt }))
         }
-        "switch_tab" => {
+        "switch_tab" | "open_tab" | "focus_tab" => {
             let query = opt_str("query").ok_or("Missing tab query")?;
             Ok(RouteResult::Command(AppCommand::SwitchTab { query }))
         }
@@ -731,12 +957,45 @@ fn query_warm_claude(prompt: &str) -> Result<String, String> {
     Err("Voice router failed".into())
 }
 
-fn query_agy_fallback(prompt: &str) -> Result<String, String> {
+/// Picks a real fast (or deeper) `agy` model ID from `agy models`, or `None`
+/// to let `agy` use the user's configured default instead of failing on a
+/// hardcoded alias.
+pub fn preferred_agy_model(deep: bool) -> Option<String> {
+    let ids: Vec<String> = crate::agent::models_for(crate::agent::Provider::Agy)
+        .into_iter()
+        .filter_map(|(_, id)| id)
+        .collect();
+    if deep {
+        for needle in ["sonnet-5-5-medium", "sonnet", "hydrogen-medium", "helium-medium", "medium"] {
+            if let Some(m) = ids.iter().find(|id| id.to_ascii_lowercase().contains(needle)) {
+                return Some(m.clone());
+            }
+        }
+        return None;
+    }
+    for needle in ["hydrogen-low", "helium-low", "carbon-low", "neon-low", "flash"] {
+        if let Some(m) = ids.iter().find(|id| id.to_ascii_lowercase().contains(needle)) {
+            return Some(m.clone());
+        }
+    }
+    ids.iter()
+        .find(|id| {
+            let l = id.to_ascii_lowercase();
+            l.ends_with("-low") && !l.contains("opus")
+        })
+        .cloned()
+}
+
+pub(crate) fn query_agy_json(system: &str, prompt: &str, deep: bool) -> Result<String, String> {
     use base64::Engine;
-    let combined = format!("{SYSTEM_PROMPT}\n\n{prompt}");
+    let combined = format!("{system}\n\n{prompt}");
     let encoded = base64::engine::general_purpose::STANDARD.encode(combined);
+    let model_flag = preferred_agy_model(deep)
+        .map(|m| format!(" --model {}", shell_quote(&m)))
+        .unwrap_or_default();
+    let trust = crate::agent::agy_trust_shell(r#""$PWD""#);
     let script = format!(
-        "command -v agy >/dev/null 2>&1 || {{ echo 'Neither claude nor agy CLI is installed.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nexec agy --output-format json --mode plan --model flash_lite -p=\"$PROMPT\"\n"
+        "command -v agy >/dev/null 2>&1 || {{ echo 'Neither claude nor agy CLI is installed.' >&2; exit 127; }}\n{trust}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nexec agy --output-format json --disable-slash-commands{model_flag} -p=\"$PROMPT\"\n"
     );
     let folder = crate::paths::app_dir().join("voice-router");
     let _ = std::fs::create_dir_all(&folder);
@@ -753,8 +1012,15 @@ fn query_agy_fallback(prompt: &str) -> Result<String, String> {
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Some(val) = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v.is_object())) {
+        if val["status"].as_str() == Some("ERROR") {
+            let err = val["error"].as_str().unwrap_or("agy returned an error");
+            return Err(err.lines().next().unwrap_or(err).to_string());
+        }
         if let Some(text) = val["result"].as_str().or_else(|| val["response"].as_str()).or_else(|| val["text"].as_str()) {
-            return Ok(text.to_string());
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
         }
         return Ok(val.to_string());
     }
@@ -763,18 +1029,23 @@ fn query_agy_fallback(prompt: &str) -> Result<String, String> {
 }
 
 /// Routes a spoken or typed command using Tier 1 (instant local match) first,
-/// falling back to Tier 2 (local Ollama/OpenAI model when selected in Settings,
-/// else warm Haiku / Agy JSON router). Run off the main thread.
+/// falling back to Tier 2 (respecting the user's Voice Engine preference:
+/// Local Model, Direct API, or warm Haiku with `agy` fallback). Run off the main thread.
 pub fn route(utterance: &str, ctx: &ContextSnapshot) -> Result<RouteResult, String> {
     if let Some(cmd) = parse_fast(utterance, ctx) {
         return Ok(RouteResult::Command(cmd));
     }
     let prompt = build_user_prompt(utterance, ctx);
     let prefs = crate::dictate::prefs();
-    let raw = if prefs.voice_engine == crate::dictate::VoiceEngine::LocalModel {
-        crate::voice_convo::call_local_model(&prefs.local_endpoint, &prefs.local_model, SYSTEM_PROMPT, &prompt)?
-    } else {
-        query_warm_claude(&prompt).or_else(|claude_err| query_agy_fallback(&prompt).map_err(|_| claude_err))?
+    let raw = match prefs.voice_engine {
+        crate::dictate::VoiceEngine::LocalModel => {
+            crate::voice_convo::call_local_model(&prefs.local_endpoint, &prefs.local_model, SYSTEM_PROMPT, &prompt)?
+        }
+        crate::dictate::VoiceEngine::DirectApi => crate::voice_convo::call_direct_api_with_system(SYSTEM_PROMPT, &prompt)
+            .or_else(|_| query_warm_claude(&prompt))
+            .or_else(|e| query_agy_json(SYSTEM_PROMPT, &prompt, false).map_err(|agy_e| format!("{e} (agy fallback: {agy_e})")))?,
+        crate::dictate::VoiceEngine::FastCli | crate::dictate::VoiceEngine::Marra => query_warm_claude(&prompt)
+            .or_else(|e| query_agy_json(SYSTEM_PROMPT, &prompt, false).map_err(|agy_e| format!("{e} (agy fallback: {agy_e})")))?,
     };
     parse_llm_json(&raw, ctx)
 }
@@ -788,6 +1059,7 @@ mod tests {
             org: Some("ctrl-hub".into()),
             me: Some("andrew-waters".into()),
             current_page: "Dashboard".into(),
+            active_item: Some("PR ctrl-hub/mono#1857 \"IAM: serve every iam operation\" by @cheeryfella".into()),
             repos: vec!["ctrl-hub/mono".into(), "ctrl-hub/product".into()],
             people: vec![
                 ("cheeryfella".into(), "Ian Wood".into()),
@@ -795,6 +1067,8 @@ mod tests {
                 ("andrew-waters".into(), "Andrew Waters".into()),
             ],
             tabs: vec!["Review mono#1857".into(), "Ask: Logs".into()],
+            open_prs: vec!["ctrl-hub/mono#1857 \"IAM: serve every iam operation\" by @cheeryfella (Ian Wood) [review-requested, checks:passing]".into()],
+            open_issues: vec!["ctrl-hub/product#4327 \"Monthly seat ledger by class and pool\" [assigned:@me]".into()],
         }
     }
 
@@ -824,16 +1098,11 @@ mod tests {
         );
         assert_eq!(
             parse_fast("show me all of the open PRs from Ian", &ctx),
-            Some(AppCommand::FilterPrs {
+            Some(AppCommand::FilterPrs(PrFilterSpec {
                 state: Some("open".into()),
                 author: Some("cheeryfella".into()),
-                reviewer: None,
-                requested_of_me: false,
-                repo: None,
-                status: None,
-                checks: None,
-                search: None,
-            })
+                ..Default::default()
+            }))
         );
     }
 
@@ -845,19 +1114,36 @@ mod tests {
         assert_eq!(ctx.resolve_person("my"), "@me");
         assert_eq!(ctx.resolve_repo("mono"), "ctrl-hub/mono");
 
-        let json = r#"{"action":"filter_prs","state":"open","author":"Ian","repo":"mono","requested_of_me":true}"#;
+        let json = r#"{"action":"filter_prs","state":"open","author":"Ian","repo":"mono","requested_of_me":true,"bots":false,"min_lines":500,"date_field":"updated","date_preset":"last_7d","sort":"biggest"}"#;
         assert_eq!(
             parse_llm_json(json, &ctx).unwrap(),
-            RouteResult::Command(AppCommand::FilterPrs {
+            RouteResult::Command(AppCommand::FilterPrs(PrFilterSpec {
                 state: Some("open".into()),
                 author: Some("cheeryfella".into()),
-                reviewer: None,
                 requested_of_me: true,
                 repo: Some("ctrl-hub/mono".into()),
-                status: None,
-                checks: None,
-                search: None,
-            })
+                date: Some(DateFilter::from_preset(
+                    crate::date_filter::DateField::Updated,
+                    crate::date_filter::DatePreset::Last7d,
+                )),
+                bots: Some(false),
+                min_lines: Some(500),
+                sort: Some("biggest".into()),
+                ..Default::default()
+            }))
+        );
+
+        let issue_json = r#"{"action":"filter_issues","state":"open","unassigned":true,"issue_type":"bug","date_field":"created","after":"2026-11-01","before":"2026-11-30","sort":"oldest"}"#;
+        assert_eq!(
+            parse_llm_json(issue_json, &ctx).unwrap(),
+            RouteResult::Command(AppCommand::FilterIssues(IssueFilterSpec {
+                state: Some("open".into()),
+                unassigned: Some(true),
+                issue_type: Some("bug".into()),
+                date: DateFilter::from_parts(Some("created"), None, Some("2026-11-01"), Some("2026-11-30")),
+                sort: Some("oldest".into()),
+                ..Default::default()
+            }))
         );
 
         let ask = "```json\n{\"action\":\"open_ask\",\"title\":\"Logs (24h)\",\"prompt\":\"Inspect logs from the last 24 hours\"}\n```";
@@ -867,6 +1153,43 @@ mod tests {
                 title: Some("Logs (24h)".into()),
                 prompt: "Inspect logs from the last 24 hours".into(),
             })
+        );
+
+        let topic_issue = r#"{"action":"work_on_issue","query":"seat ledger","repo":"product"}"#;
+        assert_eq!(
+            parse_llm_json(topic_issue, &ctx).unwrap(),
+            RouteResult::Command(AppCommand::FindIssue {
+                query: "seat ledger".into(),
+                work: true,
+                repo: Some("ctrl-hub/product".into()),
+            })
+        );
+
+        let topic_pr = r#"{"action":"review_pr","query":"IAM oapi"}"#;
+        assert_eq!(
+            parse_llm_json(topic_pr, &ctx).unwrap(),
+            RouteResult::Command(AppCommand::FindPr {
+                query: "IAM oapi".into(),
+                review: true,
+                repo: None,
+            })
+        );
+
+        assert_eq!(
+            parse_fast("my open PRs", &ctx),
+            Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                author: Some("@me".into()),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            parse_fast("stale PRs", &ctx),
+            Some(AppCommand::FilterPrs(PrFilterSpec {
+                state: Some("open".into()),
+                stale: Some(true),
+                ..Default::default()
+            }))
         );
     }
 }

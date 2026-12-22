@@ -65,6 +65,9 @@ pub struct MarraView {
     focus: FocusHandle,
     composer: Entity<editor::Editor>,
     dictation: crate::dictate::Dictation,
+    /// When enabled, reads a concise spoken summary of each Marra reply aloud.
+    speak_replies: bool,
+    last_spoken_reply: Option<(String, usize)>,
     /// The thread open: "main", "e:<id>" or "s:<window:id>".
     open: Option<String>,
     /// The org the window is narrowed to.
@@ -181,6 +184,36 @@ impl MarraView {
                 if thread.is_some_and(|t| marra.read(cx).is_unread(&t)) {
                     marra.update(cx, |m, _| m.mark_read(&open, true));
                 }
+                if this.speak_replies {
+                    let who = if open == "main" {
+                        Some(Who::Main)
+                    } else {
+                        open.strip_prefix("e:").map(|rest| Who::Errand(rest.to_string()))
+                    };
+                    if let Some(who) = who {
+                        let m = marra.read(cx);
+                        if let Some(convo) = m.convo(&who) {
+                            if !convo.busy() && convo.streaming.trim().is_empty() {
+                                let len = convo.chat.len();
+                                if this.last_spoken_reply.as_ref() != Some(&(open.clone(), len)) {
+                                    let reply_text = match convo.chat.last() {
+                                        Some(crate::marra::Entry::Marra { text, .. }) => Some(text.as_str()),
+                                        Some(crate::marra::Entry::Reply { point, .. }) => Some(point.as_str()),
+                                        Some(crate::marra::Entry::Note { text, .. }) => Some(text.as_str()),
+                                        _ => None,
+                                    };
+                                    if let Some(text) = reply_text {
+                                        this.last_spoken_reply = Some((open, len));
+                                        let summary = crate::voice_convo::summarize_for_speech(text);
+                                        for sentence in crate::voice_convo::split_sentences(&summary) {
+                                            crate::dictate::speak(&sentence);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             cx.notify();
         });
@@ -207,6 +240,8 @@ impl MarraView {
             focus: cx.focus_handle(),
             composer,
             dictation: crate::dictate::Dictation::new(),
+            speak_replies: false,
+            last_spoken_reply: None,
             open: None,
             scope: None,
             unread_only: false,
@@ -597,7 +632,35 @@ impl MarraView {
         cx.notify();
     }
 
+    fn toggle_speak_replies(&mut self, cx: &mut Context<Self>) {
+        if self.speak_replies {
+            self.speak_replies = false;
+            crate::dictate::stop_speaking();
+            cx.notify();
+            return;
+        }
+        self.speak_replies = true;
+        // Seed with the open thread's current length so enabling voice replies
+        // only reads new replies going forward.
+        if let Some(open) = self.open.clone() {
+            let who = if open == "main" {
+                Some(Who::Main)
+            } else {
+                open.strip_prefix("e:").map(|rest| Who::Errand(rest.to_string()))
+            };
+            if let Some(who) = who {
+                if let Some(convo) = self.marra.read(cx).convo(&who) {
+                    self.last_spoken_reply = Some((open, convo.chat.len()));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.speak_replies {
+            crate::dictate::stop_speaking();
+        }
         let hold = crate::dictate::prefs().hold_to_talk;
         let editor = self.composer.clone();
         self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::send);
@@ -611,6 +674,9 @@ impl MarraView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dictation.cancel();
+        if self.speak_replies {
+            crate::dictate::stop_speaking();
+        }
         let text = self.composer.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -3021,6 +3087,16 @@ impl MarraView {
                         }
                     }))
                     .child(div().flex_1().min_w_0().py_0p5().child(self.composer.clone()))
+                    .child(
+                        crate::dictate::speak_toggle_button(
+                            "marra-speak",
+                            self.speak_replies,
+                            self.speak_replies && crate::dictate::is_speaking(),
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_speak_replies(cx))),
+                    )
                     .child({
                         let hold = crate::dictate::prefs().hold_to_talk;
                         crate::dictate::mic_button(

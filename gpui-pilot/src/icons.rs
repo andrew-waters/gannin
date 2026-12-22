@@ -25,6 +25,8 @@ pub const NOTE: &str = "icons/file_text_outlined.svg";
 pub const SHIELD: &str = "icons/gannin_shield.svg";
 /// Microphone for voice dictation, in the same 1.2 stroke.
 pub const MIC: &str = "icons/gannin_mic.svg";
+/// Speaker for spoken voice replies, in the same 1.2 stroke.
+pub const SPEAKER: &str = "icons/gannin_speaker.svg";
 
 const OWN: &[(&str, &str)] = &[
     (
@@ -34,6 +36,10 @@ const OWN: &[(&str, &str)] = &[
     (
         MIC,
         r#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" stroke="black" stroke-width="1.2"/><path d="M3.75 7.75a4.25 4.25 0 0 0 8.5 0M8 12v2M5.75 14h4.5" stroke="black" stroke-width="1.2" stroke-linecap="round"/></svg>"#,
+    ),
+    (
+        SPEAKER,
+        r#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.5 6.25h2.4l3.35-2.75v9L4.9 9.75H2.5a.5.5 0 0 1-.5-.5v-2.5a.5.5 0 0 1 .5-.5Z" stroke="black" stroke-width="1.2" stroke-linejoin="round"/><path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.7 3.8a6 6 0 0 1 0 8.4" stroke="black" stroke-width="1.2" stroke-linecap="round"/></svg>"#,
     ),
     (
         COMMIT,

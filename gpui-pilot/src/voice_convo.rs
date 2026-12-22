@@ -28,6 +28,10 @@ pub struct VoiceApiKeys {
     pub gemini_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevenlabs_api_key: Option<String>,
 }
 
 fn keys_path() -> PathBuf {
@@ -76,6 +80,34 @@ pub fn active_direct_api() -> Option<(&'static str, String, &'static str)> {
     if let Ok(k) = std::env::var("ANTHROPIC_API_KEY") {
         if !k.trim().is_empty() {
             return Some(("anthropic", k.trim().to_string(), "ANTHROPIC_API_KEY env"));
+        }
+    }
+    None
+}
+
+/// Active OpenAI API key for TTS (`(key, source_label)`).
+pub fn active_openai_key() -> Option<(String, &'static str)> {
+    let saved = load_api_keys();
+    if let Some(k) = saved.openai_api_key.filter(|s| !s.trim().is_empty()) {
+        return Some((k, "saved OpenAI key"));
+    }
+    if let Ok(k) = std::env::var("OPENAI_API_KEY") {
+        if !k.trim().is_empty() {
+            return Some((k.trim().to_string(), "OPENAI_API_KEY env"));
+        }
+    }
+    None
+}
+
+/// Active ElevenLabs API key for TTS (`(key, source_label)`).
+pub fn active_elevenlabs_key() -> Option<(String, &'static str)> {
+    let saved = load_api_keys();
+    if let Some(k) = saved.elevenlabs_api_key.filter(|s| !s.trim().is_empty()) {
+        return Some((k, "saved ElevenLabs key"));
+    }
+    if let Ok(k) = std::env::var("ELEVENLABS_API_KEY") {
+        if !k.trim().is_empty() {
+            return Some((k.trim().to_string(), "ELEVENLABS_API_KEY env"));
         }
     }
     None
@@ -166,6 +198,74 @@ pub fn strip_markdown_for_speech(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Converts a potentially long Markdown/code coding-agent reply into a crisp,
+/// natural spoken summary (skipping fenced code blocks, tables, and URLs, and
+/// capping at a few clean sentences so TTS sounds like a dialogue).
+pub fn summarize_for_speech(raw: &str) -> String {
+    let mut prose = String::with_capacity(raw.len().min(1024));
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        // Skip markdown table rows / horizontal rules so TTS doesn't spell pipes.
+        if (trimmed.starts_with('|') && trimmed.ends_with('|'))
+            || trimmed.chars().all(|c| matches!(c, '-' | '_' | '*' | '=' | ' '))
+        {
+            continue;
+        }
+        if !prose.is_empty() {
+            prose.push('\n');
+        }
+        prose.push_str(trimmed);
+    }
+    // Replace markdown links `[label](url)` with just `label`.
+    let mut delinked = String::with_capacity(prose.len());
+    let mut rest = prose.as_str();
+    while let Some(open) = rest.find('[') {
+        delinked.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let label = &after_open[..mid];
+            let after_mid = &after_open[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                delinked.push_str(label);
+                rest = &after_mid[close + 1..];
+                continue;
+            }
+        }
+        delinked.push('[');
+        rest = after_open;
+    }
+    delinked.push_str(rest);
+
+    let sentences = split_sentences(&delinked);
+    if sentences.is_empty() {
+        return String::new();
+    }
+    let mut spoken = String::new();
+    for s in sentences.into_iter().take(3) {
+        if !spoken.is_empty() && spoken.chars().count() + s.chars().count() + 1 > 340 {
+            break;
+        }
+        if !spoken.is_empty() {
+            spoken.push(' ');
+        }
+        spoken.push_str(&s);
+    }
+    if spoken.chars().count() > 360 {
+        let clipped: String = spoken.chars().take(357).collect();
+        let trimmed = clipped.rsplit_once(' ').map(|(head, _)| head).unwrap_or(&clipped);
+        return format!("{trimmed}.");
+    }
+    spoken
+}
+
 /// Splits a reply into short sentences for responsive queued TTS playback.
 pub fn split_sentences(text: &str) -> Vec<String> {
     let clean = strip_markdown_for_speech(text);
@@ -192,24 +292,28 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 
 const CONVO_SYSTEM: &str = r#"You are Gannin in hands-free Voice Mode: a sharp, concise engineering partner talking aloud with the user while driving Gannin's UI.
 
+The user speaks casually via macOS dictation and will NOT use rigid command phrasing. Infer what they mean from their words and live Gannin state.
+
 Respond with ONE strict JSON object on one line (no prose outside JSON, no markdown):
 {"say":"<1 to 3 short, natural spoken sentences — plain English only, NO markdown, NO backticks, NO bullet lists, NO URLs>","command":<optional command object or null>,"end_conversation":false}
 
 Allowed "command" shapes (or null when purely answering a question):
 - {"action":"navigate","page":"dashboard|inbox|pull_requests|issues|epics|repositories|projects|releases|actions|everyone|activity|standup|waiting_on_you|schedule|blueprints|scans|sbom|files|settings"}
-- {"action":"filter_prs","state":"open|merged|closed|all|null","author":"<login or @me or null>","reviewer":"<login or @me or null>","requested_of_me":true|false,"repo":"<owner/repo or null>","status":"draft|in review|commented|changes requested|approved|null","checks":"failing|pending|passing|null","search":"<text or null>"}
-- {"action":"filter_issues","state":"open|closed|all|null","assignee":"<login or @me or null>","author":"<login or @me or null>","repo":"<owner/repo or null>","label":"<label or null>","search":"<text or null>"}
-- {"action":"open_issue","number":1234,"repo":"<owner/repo or null>"}
-- {"action":"open_pr","number":1234,"repo":"<owner/repo or null>"}
-- {"action":"work_on_issue","number":1234,"repo":"<owner/repo or null>"}
-- {"action":"review_pr","number":1234,"repo":"<owner/repo or null>"}
+- {"action":"filter_prs","state":"open|merged|closed|all|null","author":"<login or @me or null>","reviewer":"<login or @me or null>","requested_of_me":true|false,"repo":"<owner/repo or null>","status":"draft|in review|commented|changes requested|approved|null","checks":"failing|pending|passing|null","search":"<text or null>","date_field":"updated|created|merged|closed|null","date_preset":"today|yesterday|last_24h|last_7d|last_14d|last_30d|this_week|last_week|this_month|last_month|older_than_7d|older_than_14d|older_than_30d|null","after":"YYYY-MM-DD|null","before":"YYYY-MM-DD|null","draft":true|false|null,"bots":true|false|null,"stale":true|false|null,"min_lines":null,"max_lines":null,"min_files":null,"max_files":null,"has_linked_issue":true|false|null,"merged_by":"<login or @me or null>","branch":"<text or null>","sort":"oldest|newest|updated|merged|biggest|smallest|files|repo|author|title|null"}
+- {"action":"filter_issues","state":"open|closed|all|null","assignee":"<login or @me or null>","author":"<login or @me or null>","repo":"<owner/repo or null>","label":"<label or null>","search":"<text or null>","date_field":"updated|created|closed|null","date_preset":"today|yesterday|last_24h|last_7d|last_14d|last_30d|this_week|last_week|this_month|last_month|older_than_7d|older_than_14d|older_than_30d|null","after":"YYYY-MM-DD|null","before":"YYYY-MM-DD|null","board":"<name or null>","status":"<board status or null>","milestone":"<name or null>","issue_type":"<type or null>","unassigned":true|false|null,"has_linked_pr":true|false|null,"has_sub_issues":true|false|null,"sort":"oldest|newest|updated|closed|number|title|repo|status|null"}
+- {"action":"open_issue","number":1234,"repo":"<owner/repo or null>"} (or {"action":"open_issue","query":"<topic keywords>","repo":"<owner/repo or null>"})
+- {"action":"open_pr","number":1234,"repo":"<owner/repo or null>"} (or {"action":"open_pr","query":"<topic keywords>","repo":"<owner/repo or null>"})
+- {"action":"work_on_issue","number":1234,"repo":"<owner/repo or null>"} (or {"action":"work_on_issue","query":"<topic keywords>","repo":"<owner/repo or null>"})
+- {"action":"review_pr","number":1234,"repo":"<owner/repo or null>"} (or {"action":"review_pr","query":"<topic keywords>","repo":"<owner/repo or null>"})
 - {"action":"open_ask","title":"<short title>","prompt":"<clear prompt for the agent>"}
 - {"action":"switch_tab","query":"<tab title keywords>"}
 
 Rules:
 - Keep "say" brief and conversational (under ~35 words when possible) so it sounds natural spoken aloud.
-- When the user asks to see, filter, open, review, work on, or start a session, include BOTH a matching "command" AND a brief confirmation in "say".
-- Resolve teammate names to exact GitHub logins from People, and short repo names to owner/repo from Repos.
+- Use Today's date, Active item, Open PRs, Open Issues, Waiting on user, and Open sessions to resolve natural date ranges, size/bot/stale/board/milestone filters, and topic references ("that IAM PR", "PRs merged this week", "issues opened in November", "this one") without needing numbers.
+- Handle macOS dictation mishearings ("PRS"/"piers" = PRs, "Canon" = Gannin, "command tea" = Ask tab, "Mara"/"Marrow" = Marra, phonetic teammate/repo names).
+- When the user wants to see, filter, open, review, work on, or investigate something in a session, include BOTH a matching "command" AND a brief confirmation in "say".
+- Resolve teammate names to exact GitHub logins from People, "@me" for "my"/"me"/"I", and short repo names to owner/repo from Repos.
 - Set "end_conversation": true only if the user is wrapping up / saying goodbye."#;
 
 fn build_turn_prompt(utterance: &str, ctx: &ConvoContext, history: &[Turn]) -> String {
@@ -222,6 +326,7 @@ fn build_turn_prompt(utterance: &str, ctx: &ConvoContext, history: &[Turn]) -> S
         .collect::<Vec<_>>()
         .join(", ");
     let repos = ctx.nav.repos.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
+    let active = ctx.nav.active_item.as_deref().unwrap_or("none");
     let waiting = if ctx.waiting.is_empty() {
         "None".into()
     } else {
@@ -237,6 +342,16 @@ fn build_turn_prompt(utterance: &str, ctx: &ConvoContext, history: &[Turn]) -> S
     } else {
         format!("\nBlueprints: {}", ctx.blueprints.iter().take(6).cloned().collect::<Vec<_>>().join(" | "))
     };
+    let open_prs = if ctx.nav.open_prs.is_empty() {
+        String::new()
+    } else {
+        format!("\nOpen PRs:\n- {}", ctx.nav.open_prs.iter().take(25).cloned().collect::<Vec<_>>().join("\n- "))
+    };
+    let open_issues = if ctx.nav.open_issues.is_empty() {
+        String::new()
+    } else {
+        format!("\nOpen Issues:\n- {}", ctx.nav.open_issues.iter().take(25).cloned().collect::<Vec<_>>().join("\n- "))
+    };
     let hist = if history.is_empty() {
         String::new()
     } else {
@@ -249,16 +364,21 @@ fn build_turn_prompt(utterance: &str, ctx: &ConvoContext, history: &[Turn]) -> S
             .collect();
         format!("\nRecent conversation:\n{}\n", lines.join("\n"))
     };
+    let today = chrono::Local::now().format("%Y-%m-%d (%A)").to_string();
     format!(
-        "Live Gannin state: org={}, me={}, page={}\nRepos: {}\nPeople: {}\nWaiting on user: {}\nOpen sessions: {}{}{}\nUser just said: {}",
+        "Live Gannin state: today={}, org={}, me={}, page={}\nActive item: {}\nRepos: {}\nPeople: {}\nWaiting on user: {}\nOpen sessions: {}{}{}{}{}\nUser just said: {}",
+        today,
         ctx.nav.org.as_deref().unwrap_or("none"),
         ctx.nav.me.as_deref().unwrap_or("unknown"),
         ctx.nav.current_page,
+        active,
         repos,
         people,
         waiting,
         sessions,
         blueprints,
+        open_prs,
+        open_issues,
         hist,
         utterance
     )
@@ -404,21 +524,25 @@ pub fn call_local_model(endpoint: &str, model: &str, system: &str, prompt: &str)
 
 // MARK: - Direct HTTPS API (Fastest ~300-600ms)
 
-fn call_direct_api(prompt: &str) -> Result<String, String> {
+pub fn call_direct_api_with_system(system: &str, prompt: &str) -> Result<String, String> {
     let (provider, key, _) = active_direct_api().ok_or("No Direct API key configured")?;
     match provider {
-        "gemini" => call_gemini_api(&key, prompt),
-        "anthropic" => call_anthropic_api(&key, prompt),
+        "gemini" => call_gemini_api(&key, system, prompt),
+        "anthropic" => call_anthropic_api(&key, system, prompt),
         _ => Err("Unknown API provider".into()),
     }
 }
 
-fn call_gemini_api(key: &str, prompt: &str) -> Result<String, String> {
+fn call_direct_api(prompt: &str) -> Result<String, String> {
+    call_direct_api_with_system(CONVO_SYSTEM, prompt)
+}
+
+fn call_gemini_api(key: &str, system: &str, prompt: &str) -> Result<String, String> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
     );
     let body = json!({
-        "systemInstruction": { "parts": [{ "text": CONVO_SYSTEM }] },
+        "systemInstruction": { "parts": [{ "text": system }] },
         "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
         "generationConfig": {
             "responseMimeType": "application/json",
@@ -449,11 +573,11 @@ fn call_gemini_api(key: &str, prompt: &str) -> Result<String, String> {
         .ok_or_else(|| "Empty Gemini API reply".into())
 }
 
-fn call_anthropic_api(key: &str, prompt: &str) -> Result<String, String> {
+fn call_anthropic_api(key: &str, system: &str, prompt: &str) -> Result<String, String> {
     let body = json!({
         "model": "claude-haiku-4-5-20251001",
         "max_tokens": 300,
-        "system": CONVO_SYSTEM,
+        "system": system,
         "messages": [{ "role": "user", "content": prompt }]
     });
     let output = Command::new("curl")
@@ -621,39 +745,12 @@ fn call_warm_cli(model: &str, prompt: &str) -> Result<String, String> {
     Err("Voice CLI failed".into())
 }
 
-fn call_agy_convo(model: &str, prompt: &str) -> Result<String, String> {
-    use base64::Engine;
-    let combined = format!("{CONVO_SYSTEM}\n\n{prompt}");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(combined);
-    let script = format!(
-        "command -v agy >/dev/null 2>&1 || {{ echo 'Neither claude nor agy CLI is installed.' >&2; exit 127; }}\nPROMPT=$(printf %s '{encoded}' | base64 -d)\nexec agy --output-format json --mode plan --model {model} -p=\"$PROMPT\"\n"
-    );
-    let folder = crate::paths::app_dir().join("voice-convo");
-    let _ = std::fs::create_dir_all(&folder);
-    let mut cmd = Command::new(crate::paths::shell());
-    cmd.args(["-l", "-i", "-c", "bash -s"])
-        .current_dir(&folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start agy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(val) = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v.is_object())) {
-        if let Some(text) = val["result"].as_str().or_else(|| val["response"].as_str()).or_else(|| val["text"].as_str()) {
-            return Ok(text.to_string());
-        }
-        return Ok(val.to_string());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("No response from agy").to_string())
+fn call_agy_convo(deep: bool, prompt: &str) -> Result<String, String> {
+    crate::voice_cmd::query_agy_json(CONVO_SYSTEM, prompt, deep)
 }
 
 /// Runs one Voice Mode conversational turn off the main thread using the user's
-/// preferred speed tier (`DirectApi`, `FastCli`, or `Marra`).
+/// preferred speed tier (`LocalModel`, `DirectApi`, `FastCli`, or `Marra`).
 pub fn respond(engine: VoiceEngine, utterance: &str, ctx: &ConvoContext, history: &[Turn]) -> Result<ConvoReply, String> {
     if is_stop_phrase(utterance) {
         return Ok(ConvoReply {
@@ -667,12 +764,26 @@ pub fn respond(engine: VoiceEngine, utterance: &str, ctx: &ConvoContext, history
     if let Some(cmd) = crate::voice_cmd::parse_fast(utterance, &ctx.nav) {
         let say = match &cmd {
             AppCommand::Navigate { page } => format!("Opening {}.", page.label()),
-            AppCommand::FilterPrs { .. } => format!("Showing {}.", cmd.summary()),
-            AppCommand::FilterIssues { .. } => format!("Showing {}.", cmd.summary()),
+            AppCommand::FilterPrs(_) => format!("Showing {}.", cmd.summary()),
+            AppCommand::FilterIssues(_) => format!("Showing {}.", cmd.summary()),
             AppCommand::OpenIssue { number, .. } => format!("Opening issue {number}."),
             AppCommand::OpenPr { number, .. } => format!("Opening pull request {number}."),
             AppCommand::WorkOnIssue { number, .. } => format!("Starting work on ticket {number}."),
             AppCommand::ReviewPr { number, .. } => format!("Starting a review on pull request {number}."),
+            AppCommand::FindIssue { query, work, .. } => {
+                if *work {
+                    format!("Looking up the issue about {query} to start work.")
+                } else {
+                    format!("Looking up issues about {query}.")
+                }
+            }
+            AppCommand::FindPr { query, review, .. } => {
+                if *review {
+                    format!("Looking up the pull request about {query} to review.")
+                } else {
+                    format!("Looking up pull requests about {query}.")
+                }
+            }
             AppCommand::OpenAsk { .. } => "Opening a new Ask session with that prompt.".into(),
             AppCommand::SwitchTab { query } => format!("Switching to {query}."),
         };
@@ -687,11 +798,11 @@ pub fn respond(engine: VoiceEngine, utterance: &str, ctx: &ConvoContext, history
         }
         VoiceEngine::DirectApi => call_direct_api(&prompt)
             .or_else(|_| call_warm_cli("haiku", &prompt))
-            .or_else(|e| call_agy_convo("flash_lite", &prompt).map_err(|_| e))?,
+            .or_else(|e| call_agy_convo(false, &prompt).map_err(|agy_e| format!("{e} (agy fallback: {agy_e})")))?,
         VoiceEngine::FastCli => call_warm_cli("haiku", &prompt)
-            .or_else(|e| call_agy_convo("flash_lite", &prompt).map_err(|_| e))?,
+            .or_else(|e| call_agy_convo(false, &prompt).map_err(|agy_e| format!("{e} (agy fallback: {agy_e})")))?,
         VoiceEngine::Marra => call_warm_cli("sonnet", &prompt)
-            .or_else(|e| call_agy_convo("flash", &prompt).map_err(|_| e))?,
+            .or_else(|e| call_agy_convo(true, &prompt).map_err(|agy_e| format!("{e} (agy fallback: {agy_e})")))?,
     };
     parse_convo_json(&raw, &ctx.nav)
 }
@@ -729,11 +840,19 @@ mod tests {
         let raw = r#"{"say":"Showing Ian's open PRs now. Want me to review one?","command":{"action":"filter_prs","state":"open","author":"Ian"},"end_conversation":false}"#;
         let reply = parse_convo_json(raw, &ctx).unwrap();
         assert_eq!(reply.say, "Showing Ian's open PRs now. Want me to review one?");
-        assert!(matches!(reply.command, Some(AppCommand::FilterPrs { author: Some(ref a), .. }) if a == "cheeryfella"));
+        assert!(matches!(reply.command, Some(AppCommand::FilterPrs(ref s)) if s.author.as_deref() == Some("cheeryfella")));
         assert!(!reply.end_conversation);
 
         assert!(is_stop_phrase("That's all."));
         assert!(is_stop_phrase("goodbye!"));
         assert!(!is_stop_phrase("open pull requests"));
+
+        let agent_reply = "I fixed the race condition in [dictate_macos.m](file:///tmp/dictate_macos.m).\n\n```objc\n[g_active_utterances removeObject:utterance];\n```\n\n| File | Status |\n| --- | --- |\n| dictate_macos.m | Fixed |\n\nReady to test whenever you are.";
+        let spoken = summarize_for_speech(agent_reply);
+        assert!(spoken.contains("dictate_macos.m"));
+        assert!(!spoken.contains("file://"));
+        assert!(!spoken.contains("removeObject"));
+        assert!(!spoken.contains('|'));
+        assert!(spoken.contains("Ready to test whenever you are."));
     }
 }

@@ -9151,7 +9151,9 @@ impl Render for Workspace {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if crate::dictate::is_command_key_down(event) {
                     cx.stop_propagation();
-                    if !event.is_held {
+                    // On macOS, Command-key repeats come via performKeyEquivalent with
+                    // is_held == false; ignore repeats while a hold-to-talk press is active.
+                    if !event.is_held && !this.voice_hud.as_ref().is_some_and(|h| h.dictation.is_holding()) {
                         let hold = crate::dictate::prefs().hold_to_talk;
                         this.toggle_voice_hud(hold, window, cx);
                     }
@@ -9165,7 +9167,7 @@ impl Render for Workspace {
                     }
                     if let Some(hud) = &this.voice_hud {
                         match &hud.stage {
-                            VoiceHudStage::Confirm { command, .. } if event.keystroke.key == "enter" => {
+                            VoiceHudStage::Confirm { command, .. } if matches!(event.keystroke.key.as_str(), "enter" | "return") => {
                                 let cmd = command.clone();
                                 cx.stop_propagation();
                                 this.execute_voice_command(cmd, window, cx);
@@ -9442,6 +9444,7 @@ enum VoiceHudStage {
 }
 
 struct VoiceHud {
+    focus: FocusHandle,
     input: Entity<editor::Editor>,
     dictation: crate::dictate::Dictation,
     stage: VoiceHudStage,
@@ -9465,6 +9468,7 @@ struct VoiceMode {
     error: Option<String>,
     history: Vec<crate::voice_convo::Turn>,
     pending_end: bool,
+    speaking_started: Option<std::time::Instant>,
     generation: u64,
     _loop: gpui::Task<()>,
 }
@@ -9482,6 +9486,10 @@ impl Workspace {
             self.stop_voice_mode(cx);
             return;
         }
+        self.start_voice_mode_with(None, window, cx);
+    }
+
+    fn start_voice_mode_with(&mut self, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut hud) = self.voice_hud.take() {
             hud.dictation.cancel();
         }
@@ -9489,7 +9497,10 @@ impl Workspace {
         let engine = crate::dictate::prefs().voice_engine;
         crate::voice_convo::prewarm(engine);
         let owner = crate::dictate::new_owner();
-        crate::dictate::start(owner);
+        let initial_text = initial.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if initial_text.is_none() {
+            crate::dictate::start(owner);
+        }
         let handle = window.window_handle();
         let loop_task = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
@@ -9519,13 +9530,25 @@ impl Workspace {
                                     let spoken = mode.live_text.trim().to_string();
                                     crate::dictate::cancel(mode.owner);
                                     ws.submit_voice_mode_turn(spoken, window, cx);
+                                } else if !snap.active && snap.status == crate::dictate::Status::Idle && mode.live_text.trim().is_empty() {
+                                    // macOS SFSpeechRecognizer times out with benign code 1110 if
+                                    // the user pauses before speaking; seamlessly re-arm the mic.
+                                    crate::dictate::start(mode.owner);
+                                    cx.notify();
                                 } else {
                                     cx.notify();
                                 }
                             }
                             VoiceModePhase::Thinking => {}
                             VoiceModePhase::Speaking => {
-                                if !crate::dictate::is_speaking() {
+                                let timed_out = mode
+                                    .speaking_started
+                                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(45));
+                                if timed_out {
+                                    crate::dictate::stop_speaking();
+                                }
+                                if !crate::dictate::is_speaking() || timed_out {
+                                    mode.speaking_started = None;
                                     if mode.pending_end {
                                         ws.voice_mode = None;
                                         cx.notify();
@@ -9552,15 +9575,19 @@ impl Workspace {
         self.voice_mode = Some(VoiceMode {
             owner,
             phase: VoiceModePhase::Listening,
-            live_text: String::new(),
+            live_text: initial_text.clone().unwrap_or_default(),
             last_reply: String::new(),
             level: 0.0,
             error: None,
             history: Vec::new(),
             pending_end: false,
+            speaking_started: None,
             generation: 0,
             _loop: loop_task,
         });
+        if let Some(spoken) = initial_text {
+            self.submit_voice_mode_turn(spoken, window, cx);
+        }
         cx.notify();
     }
 
@@ -9644,6 +9671,7 @@ impl Workspace {
                                 }
                                 mode.last_reply = reply.say.clone();
                                 mode.phase = VoiceModePhase::Speaking;
+                                mode.speaking_started = Some(std::time::Instant::now());
                                 mode.pending_end = reply.end_conversation;
                             }
                             if let Some(cmd) = reply.command {
@@ -9706,6 +9734,9 @@ impl Workspace {
         };
         let has_live_text = mode.phase == VoiceModePhase::Listening && !mode.live_text.trim().is_empty();
         let speaking = mode.phase == VoiceModePhase::Speaking;
+        let last_reply = (!mode.last_reply.trim().is_empty() && mode.phase != VoiceModePhase::Speaking)
+            .then(|| mode.last_reply.clone());
+        let can_replay = !mode.last_reply.trim().is_empty() && !speaking;
         div()
             .absolute()
             .top(px(46.))
@@ -9785,6 +9816,36 @@ impl Workspace {
                                         .child("Send"),
                                 )
                             })
+                            .when(can_replay, |d| {
+                                d.child(
+                                    div()
+                                        .id("voice-mode-replay")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.secondary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            if let Some(mode) = this.voice_mode.as_mut() {
+                                                let reply = mode.last_reply.clone();
+                                                if !reply.trim().is_empty() {
+                                                    crate::dictate::cancel(mode.owner);
+                                                    mode.phase = VoiceModePhase::Speaking;
+                                                    mode.speaking_started = Some(std::time::Instant::now());
+                                                    for s in crate::voice_convo::split_sentences(&reply) {
+                                                        crate::dictate::speak(&s);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                        .child("Replay"),
+                                )
+                            })
                             .when(speaking, |d| {
                                 d.child(
                                     div()
@@ -9818,6 +9879,9 @@ impl Workspace {
                                     .child("End"),
                             ),
                     )
+                    .when_some(last_reply, |d, prev| {
+                        d.child(div().text_xs().text_color(theme.secondary).child(format!("Gannin: {prev}")))
+                    })
                     .child(div().text_sm().text_color(if mode.phase == VoiceModePhase::Listening && mode.live_text.is_empty() { theme.secondary } else { theme.fg }).child(subtitle))
                     .when_some(mode.error.clone(), |d, e| d.child(div().text_xs().text_color(theme.orange()).child(e))),
             )
@@ -9829,6 +9893,17 @@ impl Workspace {
 
     fn toggle_voice_hud(&mut self, hold: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hud) = self.voice_hud.as_mut() {
+            if hold {
+                // Hold-to-talk: ignore key-repeat presses while already listening;
+                // only releasing the key/modifier ends the hold.
+                if !hud.dictation.is_active() && matches!(hud.stage, VoiceHudStage::Input) {
+                    let input = hud.input.clone();
+                    hud.error = None;
+                    hud.dictation.start_command(input, true, window, cx, Self::voice_hud_dictation, Self::route_voice_hud);
+                    cx.notify();
+                }
+                return;
+            }
             if hud.dictation.is_active() {
                 hud.dictation.stop();
                 cx.notify();
@@ -9837,7 +9912,7 @@ impl Workspace {
             if matches!(hud.stage, VoiceHudStage::Input) {
                 let input = hud.input.clone();
                 hud.error = None;
-                hud.dictation.start_command(input, hold, window, cx, Self::voice_hud_dictation, Self::route_voice_hud);
+                hud.dictation.start_command(input, false, window, cx, Self::voice_hud_dictation, Self::route_voice_hud);
                 cx.notify();
                 return;
             }
@@ -9847,10 +9922,11 @@ impl Workspace {
         crate::voice_cmd::prewarm();
         let input = cx.new(|cx| {
             let mut editor = editor::Editor::single_line(window, cx);
-            editor.set_placeholder_text("Speak or type a command — e.g. \"open PRs from Ian\", \"start work on 3586\", \"open a session to check logs\"", window, cx);
+            editor.set_placeholder_text("Say what you want naturally — e.g. \"what's Ian waiting on me for?\", \"pick up the seat ledger ticket\", \"review this\"", window, cx);
             editor
         });
         let mut hud = VoiceHud {
+            focus: cx.focus_handle(),
             input: input.clone(),
             dictation: crate::dictate::Dictation::new(),
             stage: VoiceHudStage::Input,
@@ -9922,31 +9998,46 @@ impl Workspace {
         matches
     }
 
+    /// Pull requests matching a natural-language topic/title/author query,
+    /// from an open `PrsPage` tab or straight from the org's PR cache.
+    fn voice_search_prs(&self, query: &str, repo: Option<&str>, cx: &App) -> Vec<PrItem> {
+        if let Some(page) = self.prs_page() {
+            return page.read(cx).search_prs(query, repo);
+        }
+        let Some(org) = self.org.as_deref() else { return Vec::new() };
+        let Ok(prs) = crate::prs::load(org) else { return Vec::new() };
+        crate::prs::search_items(&prs, query, repo)
+    }
+
     fn voice_context(&self, cx: &App) -> crate::voice_cmd::ContextSnapshot {
+        let me = self.viewer.as_ref().map(|v| v.login.as_str());
         let mut people_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let pr_people: Vec<(String, String)> = match self.prs_page() {
-            Some(page) => page.read(cx).people(),
-            None => self
-                .org
-                .as_deref()
-                .and_then(|o| crate::prs::load(o).ok())
-                .map(|prs| {
-                    prs.into_iter()
-                        .filter_map(|p| p.author.map(|l| (l, p.author_name.unwrap_or_default())))
-                        .collect()
-                })
-                .unwrap_or_default(),
+        let mut repo_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let (pr_people, open_prs) = match self.prs_page() {
+            Some(page) => {
+                let p = page.read(cx);
+                for r in p.repos() {
+                    repo_set.insert(r);
+                }
+                (p.people(), p.open_pr_summaries(me, 35))
+            }
+            None => {
+                let cached = self.org.as_deref().and_then(|o| crate::prs::load(o).ok()).unwrap_or_default();
+                for pr in &cached {
+                    repo_set.insert(pr.repo.clone());
+                }
+                let people: Vec<(String, String)> = cached
+                    .iter()
+                    .filter_map(|p| p.author.clone().map(|l| (l, p.author_name.clone().unwrap_or_default())))
+                    .collect();
+                let summaries = crate::prs::voice_summary_lines(&cached, me, 35);
+                (people, summaries)
+            }
         };
         for (login, name) in pr_people.into_iter().chain(self.issues.read(cx).people()) {
             let entry = people_map.entry(login).or_default();
             if entry.is_empty() && !name.is_empty() {
                 *entry = name;
-            }
-        }
-        let mut repo_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        if let Some(page) = self.prs_page() {
-            for r in page.read(cx).repos() {
-                repo_set.insert(r);
             }
         }
         for r in self.issues.read(cx).repos() {
@@ -9966,14 +10057,44 @@ impl Workspace {
             })
             .filter(|s| !s.is_empty())
             .collect();
+        let active_item = if let Some(drawer) = self.drawers.last() {
+            match &drawer.item {
+                DrawerItem::Pull(pr) => Some(format!(
+                    "PR {}#{} \"{}\" by @{}",
+                    pr.repo,
+                    pr.number,
+                    pr.title,
+                    pr.author.as_deref().unwrap_or("unknown")
+                )),
+                DrawerItem::Issue(d) => Some(format!("Issue {}#{} \"{}\"", d.issue.repo, d.issue.number, d.issue.title)),
+                DrawerItem::Doc(doc) => Some(format!("Doc \"{}\"", doc.title)),
+            }
+        } else if let Page::Pull(pull) = self.current_page() {
+            let pr = pull.read(cx).pr();
+            Some(format!(
+                "PR {}#{} \"{}\" by @{}",
+                pr.repo,
+                pr.number,
+                pr.title,
+                pr.author.as_deref().unwrap_or("unknown")
+            ))
+        } else if let Some(Nav::Session(id)) = self.current() {
+            self.session(id, cx).map(|s| format!("Session tab \"{}\"", s.read(cx).title(cx)))
+        } else {
+            None
+        };
+        let open_issues = self.issues.read(cx).open_issue_summaries(me, 35);
         let current_page = self.current().map(|n| format!("{n:?}")).unwrap_or_else(|| "None".into());
         crate::voice_cmd::ContextSnapshot {
             org: self.org.clone(),
             me: self.viewer.as_ref().map(|v| v.login.clone()),
             current_page,
+            active_item,
             repos: repo_set.into_iter().collect(),
             people: people_map.into_iter().collect(),
             tabs,
+            open_prs,
+            open_issues,
         }
     }
 
@@ -9996,6 +10117,8 @@ impl Workspace {
         let gen = hud.generation;
         hud.error = None;
         hud.stage = VoiceHudStage::Routing(text.clone());
+        let hud_focus = hud.focus.clone();
+        window.focus(&hud_focus, cx);
         cx.notify();
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -10017,6 +10140,8 @@ impl Workspace {
                             if let Some(hud) = this.voice_hud.as_mut() {
                                 hud.stage = VoiceHudStage::Input;
                                 hud.error = Some(reason);
+                                let input_focus = hud.input.focus_handle(cx);
+                                window.focus(&input_focus, cx);
                             }
                             cx.notify();
                         }
@@ -10024,6 +10149,8 @@ impl Workspace {
                             if let Some(hud) = this.voice_hud.as_mut() {
                                 hud.stage = VoiceHudStage::Input;
                                 hud.error = Some(err);
+                                let input_focus = hud.input.focus_handle(cx);
+                                window.focus(&input_focus, cx);
                             }
                             cx.notify();
                         }
@@ -10044,6 +10171,8 @@ impl Workspace {
                     if let Some(hud) = self.voice_hud.as_mut() {
                         hud.stage = VoiceHudStage::Input;
                         hud.error = Some(format!("Couldn't find issue #{number} in this org's synced cache."));
+                        let input_focus = hud.input.focus_handle(cx);
+                        window.focus(&input_focus, cx);
                     }
                     cx.notify();
                     return;
@@ -10067,6 +10196,8 @@ impl Workspace {
                             title: format!("Multiple issues match #{number} — pick one (1–9):"),
                             choices,
                         };
+                        let hud_focus = hud.focus.clone();
+                        window.focus(&hud_focus, cx);
                     }
                     cx.notify();
                     return;
@@ -10086,6 +10217,8 @@ impl Workspace {
                     if let Some(hud) = self.voice_hud.as_mut() {
                         hud.stage = VoiceHudStage::Input;
                         hud.error = Some(format!("Couldn't find PR #{number} in this org's synced cache."));
+                        let input_focus = hud.input.focus_handle(cx);
+                        window.focus(&input_focus, cx);
                     }
                     cx.notify();
                     return;
@@ -10109,12 +10242,106 @@ impl Workspace {
                             title: format!("Multiple pull requests match #{number} — pick one (1–9):"),
                             choices,
                         };
+                        let hud_focus = hud.focus.clone();
+                        window.focus(&hud_focus, cx);
                     }
                     cx.notify();
                     return;
                 }
                 let matched = &matches[0];
                 let resolved = if matches!(cmd, AppCommand::ReviewPr { .. }) {
+                    AppCommand::ReviewPr { number: matched.number, repo: Some(matched.repo.clone()) }
+                } else {
+                    AppCommand::OpenPr { number: matched.number, repo: Some(matched.repo.clone()) }
+                };
+                self.confirm_or_execute_voice_command(resolved, window, cx);
+                return;
+            }
+            AppCommand::FindIssue { query, work, repo } => {
+                let matches = self.issues.read(cx).search_issues(query, repo.as_deref());
+                if matches.is_empty() {
+                    let fallback = AppCommand::FilterIssues(crate::date_filter::IssueFilterSpec {
+                        state: Some("open".into()),
+                        repo: repo.clone(),
+                        search: Some(query.clone()),
+                        ..Default::default()
+                    });
+                    self.confirm_or_execute_voice_command(fallback, window, cx);
+                    return;
+                }
+                if matches.len() > 1 {
+                    let is_work = *work;
+                    let choices = matches
+                        .into_iter()
+                        .take(9)
+                        .map(|i| {
+                            let next = if is_work {
+                                AppCommand::WorkOnIssue { number: i.number, repo: Some(i.repo.clone()) }
+                            } else {
+                                AppCommand::OpenIssue { number: i.number, repo: Some(i.repo.clone()) }
+                            };
+                            (format!("{}#{}", i.repo, i.number), i.title, next)
+                        })
+                        .collect();
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Pick {
+                            title: format!("Issues matching \"{query}\" — pick one (1–9):"),
+                            choices,
+                        };
+                        let hud_focus = hud.focus.clone();
+                        window.focus(&hud_focus, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let matched = &matches[0];
+                let resolved = if *work {
+                    AppCommand::WorkOnIssue { number: matched.number, repo: Some(matched.repo.clone()) }
+                } else {
+                    AppCommand::OpenIssue { number: matched.number, repo: Some(matched.repo.clone()) }
+                };
+                self.confirm_or_execute_voice_command(resolved, window, cx);
+                return;
+            }
+            AppCommand::FindPr { query, review, repo } => {
+                let matches = self.voice_search_prs(query, repo.as_deref(), cx);
+                if matches.is_empty() {
+                    let fallback = AppCommand::FilterPrs(crate::date_filter::PrFilterSpec {
+                        state: Some("open".into()),
+                        repo: repo.clone(),
+                        search: Some(query.clone()),
+                        ..Default::default()
+                    });
+                    self.confirm_or_execute_voice_command(fallback, window, cx);
+                    return;
+                }
+                if matches.len() > 1 {
+                    let is_review = *review;
+                    let choices = matches
+                        .into_iter()
+                        .take(9)
+                        .map(|p| {
+                            let next = if is_review {
+                                AppCommand::ReviewPr { number: p.number, repo: Some(p.repo.clone()) }
+                            } else {
+                                AppCommand::OpenPr { number: p.number, repo: Some(p.repo.clone()) }
+                            };
+                            (format!("{}#{}", p.repo, p.number), p.title, next)
+                        })
+                        .collect();
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Pick {
+                            title: format!("Pull requests matching \"{query}\" — pick one (1–9):"),
+                            choices,
+                        };
+                        let hud_focus = hud.focus.clone();
+                        window.focus(&hud_focus, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let matched = &matches[0];
+                let resolved = if *review {
                     AppCommand::ReviewPr { number: matched.number, repo: Some(matched.repo.clone()) }
                 } else {
                     AppCommand::OpenPr { number: matched.number, repo: Some(matched.repo.clone()) }
@@ -10157,6 +10384,8 @@ impl Workspace {
             };
             if let Some(hud) = self.voice_hud.as_mut() {
                 hud.stage = VoiceHudStage::Confirm { command: cmd, title, detail };
+                let hud_focus = hud.focus.clone();
+                window.focus(&hud_focus, cx);
             }
             cx.notify();
             return;
@@ -10222,41 +10451,22 @@ impl Workspace {
                 self.navigate(nav, false, window, cx);
                 self.show_voice_toast(format!("✓ {summary}"), false, cx);
             }
-            AppCommand::FilterPrs { state, author, reviewer, requested_of_me, repo, status, checks, search } => {
+            AppCommand::FilterPrs(spec) => {
                 self.navigate(Nav::PullRequests, false, window, cx);
                 if let Page::Prs(page) = self.current_page() {
                     page.update(cx, |prs, cx| {
-                        prs.apply_voice_filter(
-                            state.as_deref(),
-                            author.as_deref(),
-                            reviewer.as_deref(),
-                            requested_of_me,
-                            repo.as_deref(),
-                            status.as_deref(),
-                            checks.as_deref(),
-                            search.as_deref(),
-                            cx,
-                        );
+                        prs.apply_voice_filter(&spec, cx);
                     });
                     self.persist(cx);
                 }
                 self.show_voice_toast(format!("✓ {summary}"), false, cx);
             }
-            AppCommand::FilterIssues { state, assignee, author, repo, label, search } => {
+            AppCommand::FilterIssues(spec) => {
                 let me = self.viewer.as_ref().map(|v| v.login.clone());
                 self.navigate(Nav::Issues, false, window, cx);
                 if let Page::Issues(page) = self.current_page() {
                     page.update(cx, |issues, cx| {
-                        issues.apply_voice_filter(
-                            state.as_deref(),
-                            assignee.as_deref(),
-                            author.as_deref(),
-                            repo.as_deref(),
-                            label.as_deref(),
-                            search.as_deref(),
-                            me.as_deref(),
-                            cx,
-                        );
+                        issues.apply_voice_filter(&spec, me.as_deref(), cx);
                     });
                     self.persist(cx);
                 }
@@ -10313,6 +10523,75 @@ impl Workspace {
                         self.show_voice_toast(format!("✓ {summary}"), false, cx);
                     }
                     None => self.show_voice_toast(format!("PR #{number} not found"), true, cx),
+                }
+            }
+            AppCommand::FindIssue { query, work, repo } => {
+                let found = self.issues.read(cx).search_issues(&query, repo.as_deref()).into_iter().next();
+                match found {
+                    Some(issue) if work => {
+                        let label = format!("Start work on {}#{}", issue.repo, issue.number);
+                        self.work_on_as(issue, None, window, cx);
+                        self.show_voice_toast(format!("✓ {label}"), false, cx);
+                    }
+                    Some(issue) => {
+                        let label = format!("Open {}#{}", issue.repo, issue.number);
+                        self.navigate(Nav::Issues, false, window, cx);
+                        self.push_drawer(issue, cx);
+                        self.show_voice_toast(format!("✓ {label}"), false, cx);
+                    }
+                    None => {
+                        self.execute_voice_command(
+                            AppCommand::FilterIssues(crate::date_filter::IssueFilterSpec {
+                                state: Some("open".into()),
+                                repo,
+                                search: Some(query),
+                                ..Default::default()
+                            }),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+            AppCommand::FindPr { query, review, repo } => {
+                let found = self.voice_search_prs(&query, repo.as_deref(), cx).into_iter().next();
+                match found {
+                    Some(pr) if review => {
+                        let label = format!("Review {}#{}", pr.repo, pr.number);
+                        self.review_pr(pr, window, cx);
+                        self.show_voice_toast(format!("✓ {label}"), false, cx);
+                    }
+                    Some(pr) => {
+                        let label = format!("Open {}#{}", pr.repo, pr.number);
+                        self.navigate(Nav::PullRequests, false, window, cx);
+                        self.open_item(
+                            ItemLink {
+                                id: Some(pr.id),
+                                repo: pr.repo,
+                                number: pr.number,
+                                title: pr.title,
+                                url: pr.url,
+                                pull: Some(true),
+                                open: Some(pr.state == PrState::Open),
+                            },
+                            cx,
+                        );
+                        self.show_voice_toast(format!("✓ {label}"), false, cx);
+                    }
+                    None => {
+                        self.execute_voice_command(
+                            AppCommand::FilterPrs(crate::date_filter::PrFilterSpec {
+                                state: Some("open".into()),
+                                repo,
+                                search: Some(query),
+                                ..Default::default()
+                            }),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                 }
             }
             AppCommand::OpenAsk { title, prompt } => match self.open_ask_with_prompt(title, prompt, window, cx) {
@@ -10405,6 +10684,36 @@ impl Workspace {
                                 .hover(|s| s.opacity(0.9))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.route_voice_hud(window, cx)))
                                 .child("Go"),
+                        )
+                        .child(
+                            div()
+                                .id("voice-hud-talk")
+                                .flex_none()
+                                .h(px(26.))
+                                .px_2p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.good())
+                                .bg(theme.good().opacity(0.14))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.good())
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.good().opacity(0.24)))
+                                .tooltip(|_, cx| cx.new(|_| crate::issues::Tooltip("Switch to two-way Talk mode so Gannin speaks back aloud".into())).into())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    let existing = this
+                                        .voice_hud
+                                        .as_ref()
+                                        .map(|h| h.input.read(cx).text(cx).trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    this.start_voice_mode_with(existing, window, cx);
+                                }))
+                                .child(gpui::svg().path(crate::icons::SPEAKER).size(px(12.)).text_color(theme.good()))
+                                .child("Talk"),
                         ),
                 )
                 .when_some(err, |d, e| d.child(div().text_xs().text_color(theme.orange()).child(e)))
@@ -10504,6 +10813,7 @@ impl Workspace {
 
         div()
             .id("voice-hud-scrim")
+            .track_focus(&hud.focus)
             .absolute()
             .top_0()
             .left_0()
