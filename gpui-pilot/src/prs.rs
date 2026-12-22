@@ -1069,6 +1069,154 @@ impl PrsPage {
         Some(if count == self.pool_count { thousands(count) } else { format!("{} of {}", thousands(count), thousands(self.pool_count)) })
     }
 
+    /// Unique `(github_login, display_name)` pairs seen in synced pull requests.
+    pub fn people(&self) -> Vec<(String, String)> {
+        let mut by_login: BTreeMap<String, String> = BTreeMap::new();
+        for pr in self.prs.iter() {
+            if let Some(login) = &pr.author {
+                let entry = by_login.entry(login.clone()).or_default();
+                if entry.is_empty() {
+                    if let Some(name) = &pr.author_name {
+                        *entry = name.clone();
+                    }
+                }
+            }
+            for r in &pr.reviewers {
+                let entry = by_login.entry(r.login.clone()).or_default();
+                if entry.is_empty() {
+                    if let Some(name) = &r.name {
+                        *entry = name.clone();
+                    }
+                }
+            }
+        }
+        by_login.into_iter().collect()
+    }
+
+    /// Unique `owner/repo` names seen in synced pull requests.
+    pub fn repos(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for pr in self.prs.iter() {
+            set.insert(pr.repo.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Pull requests matching `number` (and optionally `repo`), open ones first.
+    pub fn prs_by_number(&self, number: i64, repo: Option<&str>) -> Vec<PrItem> {
+        let mut matches: Vec<PrItem> = self
+            .prs
+            .iter()
+            .filter(|pr| {
+                pr.number == number
+                    && repo.is_none_or(|r| {
+                        pr.repo.eq_ignore_ascii_case(r) || pr.repo_name.eq_ignore_ascii_case(r)
+                    })
+            })
+            .cloned()
+            .collect();
+        matches.sort_by_key(|p| (p.state != PrState::Open, p.repo.clone()));
+        matches
+    }
+
+    /// Applies a voice-command filter cleanly, replacing previous filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_voice_filter(
+        &mut self,
+        state: Option<&str>,
+        author: Option<&str>,
+        reviewer: Option<&str>,
+        requested_of_me: bool,
+        repo: Option<&str>,
+        status: Option<&str>,
+        checks: Option<&str>,
+        search: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.states.clear();
+        match state.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("open") => {
+                self.states.insert(PrState::Open);
+            }
+            Some("merged") => {
+                self.states.insert(PrState::Merged);
+            }
+            Some("closed") => {
+                self.states.insert(PrState::Closed);
+            }
+            Some("all") | None => {}
+            Some(_) => {
+                self.states.insert(PrState::Open);
+            }
+        }
+        let mut filters = Filters::default();
+        if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+            let resolved = if a == ME {
+                ME.to_string()
+            } else {
+                self.prs
+                    .iter()
+                    .filter_map(|p| p.author.as_deref())
+                    .find(|l| l.eq_ignore_ascii_case(a))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| a.to_string())
+            };
+            filters.authors.insert(resolved);
+        }
+        if let Some(r) = reviewer.filter(|s| !s.trim().is_empty()) {
+            let resolved = if r == ME {
+                ME.to_string()
+            } else {
+                self.prs
+                    .iter()
+                    .flat_map(|p| p.reviewers.iter().map(|rv| rv.login.as_str()))
+                    .find(|l| l.eq_ignore_ascii_case(r))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| r.to_string())
+            };
+            filters.reviewers.insert(resolved);
+        }
+        if requested_of_me {
+            filters.requested.insert(ASKED.to_string());
+        }
+        if let Some(r) = repo.filter(|s| !s.trim().is_empty()) {
+            let resolved = self
+                .prs
+                .iter()
+                .find(|p| p.repo.eq_ignore_ascii_case(r) || p.repo_name.eq_ignore_ascii_case(r))
+                .map(|p| p.repo.clone())
+                .unwrap_or_else(|| r.to_string());
+            filters.repositories.insert(resolved);
+        }
+        if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+            let lower = st.to_ascii_lowercase();
+            if let Some(standing) = Standing::ALL.into_iter().find(|s| s.title().to_ascii_lowercase() == lower) {
+                filters.statuses.insert(standing.title().to_string());
+            }
+        }
+        if let Some(ch) = checks.filter(|s| !s.trim().is_empty()) {
+            match ch.to_ascii_lowercase().as_str() {
+                "failing" | "failed" | "fail" => {
+                    filters.checks.insert(Checks::Failing.title().to_string());
+                }
+                "pending" | "running" => {
+                    filters.checks.insert(Checks::Running.title().to_string());
+                }
+                "passing" | "passed" | "pass" | "green" => {
+                    filters.checks.insert(Checks::Passing.title().to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+            filters.search = q.trim().to_string();
+        }
+        self.filters = filters;
+        self.open_menu = None;
+        self.refilter();
+        cx.notify();
+    }
+
     fn in_focus(&self, pr: &PrItem) -> bool {
         self.focus.as_ref().is_none_or(|repos| repos.contains(&pr.repo))
     }

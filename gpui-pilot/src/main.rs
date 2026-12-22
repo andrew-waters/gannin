@@ -112,6 +112,7 @@ mod sync;
 mod todo_editor;
 mod todos;
 mod updater;
+mod voice_cmd;
 mod work;
 mod zed;
 

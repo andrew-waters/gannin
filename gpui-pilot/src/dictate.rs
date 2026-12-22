@@ -27,6 +27,33 @@ pub fn default_shortcut() -> String {
     }
 }
 
+/// Default keyboard shortcut string for the global Voice Command Bar.
+pub fn default_command_shortcut() -> String {
+    if cfg!(target_os = "macos") {
+        "alt-cmd-space".into()
+    } else {
+        "ctrl-alt-space".into()
+    }
+}
+
+/// Built-in preset keybindings for the Voice Command Bar: `(stored, label)`.
+pub fn command_preset_shortcuts() -> Vec<(&'static str, &'static str)> {
+    if cfg!(target_os = "macos") {
+        vec![
+            ("alt-cmd-space", "⌥⌘Space"),
+            ("cmd-k", "⌘K"),
+            ("ctrl-cmd-space", "⌃⌘Space"),
+            ("f6", "F6"),
+        ]
+    } else {
+        vec![
+            ("ctrl-alt-space", "Ctrl+Alt+Space"),
+            ("ctrl-k", "Ctrl+K"),
+            ("f6", "F6"),
+        ]
+    }
+}
+
 /// Built-in preset keybindings shown in Settings: `(stored, label)`.
 pub fn preset_shortcuts() -> Vec<(&'static str, &'static str)> {
     if cfg!(target_os = "macos") {
@@ -57,14 +84,27 @@ pub struct DictatePrefs {
     /// and release to finish; when false, press once to start and again to stop.
     #[serde(default)]
     pub hold_to_talk: bool,
-    /// Keyboard shortcut that triggers dictation (e.g. `"cmd-shift-d"`, `"alt-space"`).
+    /// Keyboard shortcut that triggers in-session dictation (e.g. `"cmd-shift-d"`, `"alt-space"`).
     #[serde(default = "default_shortcut")]
     pub shortcut: String,
+    /// Keyboard shortcut that opens the global Voice Command Bar (e.g. `"alt-cmd-space"`).
+    #[serde(default = "default_command_shortcut")]
+    pub command_shortcut: String,
+    /// Automatically run side-effecting voice commands (Work on This, Review, Ask)
+    /// without waiting for Enter confirmation.
+    #[serde(default)]
+    pub command_auto_run: bool,
 }
 
 impl Default for DictatePrefs {
     fn default() -> Self {
-        Self { auto_send: false, hold_to_talk: false, shortcut: default_shortcut() }
+        Self {
+            auto_send: false,
+            hold_to_talk: false,
+            shortcut: default_shortcut(),
+            command_shortcut: default_command_shortcut(),
+            command_auto_run: false,
+        }
     }
 }
 
@@ -82,6 +122,9 @@ fn prefs_store() -> &'static Mutex<DictatePrefs> {
             .map(|mut p| {
                 if Shortcut::parse(&p.shortcut).is_none() {
                     p.shortcut = default_shortcut();
+                }
+                if Shortcut::parse(&p.command_shortcut).is_none() {
+                    p.command_shortcut = default_command_shortcut();
                 }
                 p
             })
@@ -286,6 +329,33 @@ impl Shortcut {
     }
 }
 
+/// Active configured Voice Command Bar shortcut.
+pub fn current_command_shortcut() -> Shortcut {
+    let p = prefs();
+    Shortcut::parse(&p.command_shortcut).unwrap_or_else(|| Shortcut::parse(&default_command_shortcut()).unwrap())
+}
+
+pub fn is_command_key_down(event: &KeyDownEvent) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_command_shortcut().matches_down(event)
+}
+
+pub fn is_command_key_up(event: &KeyUpEvent) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_command_shortcut().matches_release_key(event)
+}
+
+pub fn is_command_modifier_released(mods: &Modifiers) -> bool {
+    if is_recording_shortcut() {
+        return false;
+    }
+    current_command_shortcut().modifiers_released(mods)
+}
+
 /// Active configured shortcut (falls back to default if somehow malformed).
 pub fn current_shortcut() -> Shortcut {
     let p = prefs();
@@ -460,6 +530,8 @@ pub struct Dictation {
     holding: bool,
     /// True when explicitly cancelled (Esc / Close / manual Send) so auto-send won't fire.
     cancelled: bool,
+    /// True to always invoke `on_auto_send` on clean stop (used by Voice Command Bar).
+    always_finish: bool,
     _poll: Option<Task<()>>,
 }
 
@@ -480,6 +552,7 @@ impl Dictation {
             error: None,
             holding: false,
             cancelled: false,
+            always_finish: false,
             _poll: None,
         }
     }
@@ -557,6 +630,34 @@ impl Dictation {
         get: fn(&mut V) -> &mut Dictation,
         on_auto_send: fn(&mut V, &mut Window, &mut Context<V>),
     ) {
+        self.start_inner(editor, holding, false, window, cx, get, on_auto_send);
+    }
+
+    /// Starts dictating into `editor` and always invokes `on_finish` when speech
+    /// completes cleanly (used by the Voice Command Bar).
+    pub fn start_command<V: 'static>(
+        &mut self,
+        editor: Entity<editor::Editor>,
+        holding: bool,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        get: fn(&mut V) -> &mut Dictation,
+        on_finish: fn(&mut V, &mut Window, &mut Context<V>),
+    ) {
+        self.start_inner(editor, holding, true, window, cx, get, on_finish);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner<V: 'static>(
+        &mut self,
+        editor: Entity<editor::Editor>,
+        holding: bool,
+        always_finish: bool,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        get: fn(&mut V) -> &mut Dictation,
+        on_auto_send: fn(&mut V, &mut Window, &mut Context<V>),
+    ) {
         let existing = editor.read(cx).text(cx);
         self.prefix = existing.clone();
         self.last_written = existing;
@@ -565,6 +666,7 @@ impl Dictation {
         self.level = 0.0;
         self.holding = holding;
         self.cancelled = false;
+        self.always_finish = always_finish;
         let owner = self.owner;
         start(owner);
         window.focus(&editor.focus_handle(cx), cx);
@@ -592,7 +694,7 @@ impl Dictation {
                             let should_send = !d.cancelled
                                 && snap.error.is_none()
                                 && !snap.transcript.trim().is_empty()
-                                && prefs().auto_send;
+                                && (d.always_finish || prefs().auto_send);
                             d.holding = false;
                             d._poll = None;
                             cx.notify();
@@ -878,7 +980,13 @@ mod tests {
         assert!(!p.hold_to_talk);
         assert_eq!(p.shortcut, default_shortcut());
 
-        let custom = DictatePrefs { auto_send: true, hold_to_talk: true, shortcut: "alt-space".into() };
+        let custom = DictatePrefs {
+            auto_send: true,
+            hold_to_talk: true,
+            shortcut: "alt-space".into(),
+            command_shortcut: "cmd-k".into(),
+            command_auto_run: true,
+        };
         let json = serde_json::to_string(&custom).unwrap();
         let read: DictatePrefs = serde_json::from_str(&json).unwrap();
         assert_eq!(read, custom);

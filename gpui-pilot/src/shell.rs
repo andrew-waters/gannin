@@ -602,6 +602,12 @@ pub struct Workspace {
     paused_sessions: std::collections::HashSet<u32>,
     /// Message's composer and the sessions picked, while it's open.
     broadcast: Option<Broadcast>,
+    /// Spotlight-style Voice Command Bar overlay for navigating, filtering, and
+    /// launching sessions by speech or text.
+    voice_hud: Option<VoiceHud>,
+    /// Brief confirmation toast after a voice command runs: `(message, is_error, id)`.
+    voice_toast: Option<(String, bool, u64)>,
+    voice_toast_gen: u64,
     /// Kinds whose group of tabs is folded away.
     collapsed_kinds: std::collections::HashSet<TabKind>,
     /// Which window this is, for where its state is saved (0 is the first).
@@ -1102,6 +1108,9 @@ impl Workspace {
             tab_filter_open: false,
             paused_sessions: Default::default(),
             broadcast: None,
+            voice_hud: None,
+            voice_toast: None,
+            voice_toast_gen: 0,
             sync: SyncStatus { prefs: sync_prefs, ..SyncStatus::default() },
             _sync_loop: None,
             linked_todo,
@@ -6191,6 +6200,41 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .child({
+                let active = self.voice_hud.is_some();
+                let listening = self.voice_hud.as_ref().is_some_and(|h| h.dictation.is_active());
+                let key = crate::dictate::current_command_shortcut().display();
+                let tip = format!("Voice Command Bar ({key}) — navigate, filter PRs/issues, or start sessions by speech");
+                div()
+                    .id("title-voice-cmd")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if listening {
+                        theme.critical()
+                    } else if active {
+                        theme.selected
+                    } else {
+                        theme.border
+                    })
+                    .when(listening, |d| d.bg(theme.critical().opacity(0.15)).text_color(theme.critical()))
+                    .when(!listening && active, |d| d.bg(theme.row_selected).text_color(theme.fg))
+                    .when(!active, |d| d.text_color(theme.secondary).hover(|s| s.bg(theme.row_selected).text_color(theme.fg)))
+                    .tooltip(move |_, cx| cx.new(|_| crate::issues::Tooltip(tip.clone())).into())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_voice_hud(false, window, cx);
+                    }))
+                    .child(gpui::svg().path(crate::icons::MIC).size(px(12.)).text_color(if listening { theme.critical() } else if active { theme.fg } else { theme.secondary }))
+                    .child(if listening { "Listening…".to_string() } else { format!("Command  {key}") })
+            })
             .when(crate::state::beside(), |d| {
                 d.child(div().px_2().py_0p5().rounded_md().text_xs().bg(theme.orange().opacity(0.18)).text_color(theme.orange()).child("Test Copy"))
             })
@@ -9068,10 +9112,45 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.navigate(Nav::Settings, false, window, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_updates(window, cx)))
-            // Global voice dictation keybinding: routes to the active session tab
-            // (local or SSH) even when the terminal or sidebar has focus, while
-            // letting docked Marra handle its own dictation when focused there.
+            // Global Voice Command Bar shortcut (works anywhere in the window).
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::dictate::is_command_key_down(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        let hold = crate::dictate::prefs().hold_to_talk;
+                        this.toggle_voice_hud(hold, window, cx);
+                    }
+                    return;
+                }
+                if this.voice_hud.is_some() {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_voice_hud(window, cx);
+                        return;
+                    }
+                    if let Some(hud) = &this.voice_hud {
+                        match &hud.stage {
+                            VoiceHudStage::Confirm { command, .. } if event.keystroke.key == "enter" => {
+                                let cmd = command.clone();
+                                cx.stop_propagation();
+                                this.execute_voice_command(cmd, window, cx);
+                                return;
+                            }
+                            VoiceHudStage::Pick { choices, .. } => {
+                                if let Ok(n) = event.keystroke.key.parse::<usize>() {
+                                    if n >= 1 && n <= choices.len() {
+                                        let cmd = choices[n - 1].2.clone();
+                                        cx.stop_propagation();
+                                        this.confirm_or_execute_voice_command(cmd, window, cx);
+                                        return;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if !crate::dictate::is_trigger_key_down(event) {
                     return;
                 }
@@ -9088,6 +9167,11 @@ impl Render for Workspace {
                 }
             }))
             .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if this.voice_hud.as_ref().is_some_and(|h| h.dictation.is_holding()) && crate::dictate::is_command_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_voice_hud_hold(cx);
+                    return;
+                }
                 if !crate::dictate::is_trigger_key_up(event) {
                     return;
                 }
@@ -9101,6 +9185,10 @@ impl Render for Workspace {
                 }
             }))
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                if this.voice_hud.as_ref().is_some_and(|h| h.dictation.is_holding()) && crate::dictate::is_command_modifier_released(&event.modifiers) {
+                    this.release_voice_hud_hold(cx);
+                    return;
+                }
                 if !crate::dictate::is_trigger_modifier_released(&event.modifiers) {
                     return;
                 }
@@ -9272,6 +9360,792 @@ impl Render for Workspace {
                         .child(self.agent_picker_sheet(selected, &theme, cx)),
                 )
             })
+            .when(self.voice_hud.is_some(), |d| d.child(self.voice_hud_overlay(&theme, cx)))
+            .when_some(self.voice_toast.clone(), |d, (msg, is_err, _)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(38.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(if is_err { theme.orange() } else { theme.selected })
+                                .bg(theme.popover)
+                                .shadow_md()
+                                .text_xs()
+                                .text_color(if is_err { theme.orange() } else { theme.fg })
+                                .child(msg),
+                        ),
+                )
+            })
+    }
+}
+
+enum VoiceHudStage {
+    Input,
+    Routing(String),
+    Confirm {
+        command: crate::voice_cmd::AppCommand,
+        title: String,
+        detail: String,
+    },
+    Pick {
+        title: String,
+        choices: Vec<(String, String, crate::voice_cmd::AppCommand)>,
+    },
+}
+
+struct VoiceHud {
+    input: Entity<editor::Editor>,
+    dictation: crate::dictate::Dictation,
+    stage: VoiceHudStage,
+    error: Option<String>,
+    generation: u64,
+}
+
+impl Workspace {
+    fn voice_hud_dictation(&mut self) -> &mut crate::dictate::Dictation {
+        &mut self.voice_hud.as_mut().expect("voice_hud active").dictation
+    }
+
+    fn toggle_voice_hud(&mut self, hold: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hud) = self.voice_hud.as_mut() {
+            if hud.dictation.is_active() {
+                hud.dictation.stop();
+                cx.notify();
+                return;
+            }
+            if matches!(hud.stage, VoiceHudStage::Input) {
+                let input = hud.input.clone();
+                hud.error = None;
+                hud.dictation.start_command(input, hold, window, cx, Self::voice_hud_dictation, Self::route_voice_hud);
+                cx.notify();
+                return;
+            }
+            self.close_voice_hud(window, cx);
+            return;
+        }
+        crate::voice_cmd::prewarm();
+        let input = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_placeholder_text("Speak or type a command — e.g. \"open PRs from Ian\", \"start work on 3586\", \"open a session to check logs\"", window, cx);
+            editor
+        });
+        let mut hud = VoiceHud {
+            input: input.clone(),
+            dictation: crate::dictate::Dictation::new(),
+            stage: VoiceHudStage::Input,
+            error: None,
+            generation: 0,
+        };
+        hud.dictation.start_command(input, hold, window, cx, Self::voice_hud_dictation, Self::route_voice_hud);
+        self.voice_hud = Some(hud);
+        cx.notify();
+    }
+
+    fn release_voice_hud_hold(&mut self, cx: &mut Context<Self>) {
+        if let Some(hud) = self.voice_hud.as_mut() {
+            if hud.dictation.release_hold() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_voice_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut hud) = self.voice_hud.take() {
+            hud.dictation.cancel();
+        }
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    fn show_voice_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.voice_toast_gen += 1;
+        let id = self.voice_toast_gen;
+        self.voice_toast = Some((msg, is_err, id));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.voice_toast.as_ref().is_some_and(|(_, _, cur)| *cur == id) {
+                    this.voice_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Active or first open `PrsPage` tab in this window, if any.
+    fn prs_page(&self) -> Option<Entity<PrsPage>> {
+        if let Page::Prs(p) = self.current_page() {
+            return Some(p);
+        }
+        self.tabs.iter().find_map(|t| if let Page::Prs(p) = &t.page { Some(p.clone()) } else { None })
+    }
+
+    /// Pull requests matching `number` (and optionally `repo`), from an open
+    /// `PrsPage` tab or straight from the org's PR cache.
+    fn voice_prs_by_number(&self, number: i64, repo: Option<&str>, cx: &App) -> Vec<PrItem> {
+        if let Some(page) = self.prs_page() {
+            return page.read(cx).prs_by_number(number, repo);
+        }
+        let Some(org) = self.org.as_deref() else { return Vec::new() };
+        let Ok(prs) = crate::prs::load(org) else { return Vec::new() };
+        let mut matches: Vec<PrItem> = prs
+            .into_iter()
+            .filter(|pr| {
+                pr.number == number
+                    && repo.is_none_or(|r| pr.repo.eq_ignore_ascii_case(r) || pr.repo_name.eq_ignore_ascii_case(r))
+            })
+            .collect();
+        matches.sort_by_key(|p| (p.state != PrState::Open, p.repo.clone()));
+        matches
+    }
+
+    fn voice_context(&self, cx: &App) -> crate::voice_cmd::ContextSnapshot {
+        let mut people_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let pr_people: Vec<(String, String)> = match self.prs_page() {
+            Some(page) => page.read(cx).people(),
+            None => self
+                .org
+                .as_deref()
+                .and_then(|o| crate::prs::load(o).ok())
+                .map(|prs| {
+                    prs.into_iter()
+                        .filter_map(|p| p.author.map(|l| (l, p.author_name.unwrap_or_default())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        for (login, name) in pr_people.into_iter().chain(self.issues.read(cx).people()) {
+            let entry = people_map.entry(login).or_default();
+            if entry.is_empty() && !name.is_empty() {
+                *entry = name;
+            }
+        }
+        let mut repo_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(page) = self.prs_page() {
+            for r in page.read(cx).repos() {
+                repo_set.insert(r);
+            }
+        }
+        for r in self.issues.read(cx).repos() {
+            repo_set.insert(r);
+        }
+        for p in &self.projects {
+            for r in &p.repos {
+                repo_set.insert(r.clone());
+            }
+        }
+        let tabs: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t.nav {
+                Nav::Session(id) => Some(t.name.clone().unwrap_or_else(|| self.session(id, cx).map(|s| s.read(cx).title(cx)).unwrap_or_default())),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let current_page = self.current().map(|n| format!("{n:?}")).unwrap_or_else(|| "None".into());
+        crate::voice_cmd::ContextSnapshot {
+            org: self.org.clone(),
+            me: self.viewer.as_ref().map(|v| v.login.clone()),
+            current_page,
+            repos: repo_set.into_iter().collect(),
+            people: people_map.into_iter().collect(),
+            tabs,
+        }
+    }
+
+    fn route_voice_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hud) = self.voice_hud.as_mut() else { return };
+        hud.dictation.cancel();
+        let text = hud.input.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let ctx = self.voice_context(cx);
+        // Tier 1: instant local match (~0ms, zero spinner flicker).
+        if let Some(cmd) = crate::voice_cmd::parse_fast(&text, &ctx) {
+            self.handle_routed_voice_command(cmd, window, cx);
+            return;
+        }
+        // Tier 2: warm headless Haiku / Agy JSON router off the main thread.
+        let Some(hud) = self.voice_hud.as_mut() else { return };
+        hud.generation += 1;
+        let gen = hud.generation;
+        hud.error = None;
+        hud.stage = VoiceHudStage::Routing(text.clone());
+        cx.notify();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { crate::voice_cmd::route(&text, &ctx) })
+                .await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let still_same = this.voice_hud.as_ref().is_some_and(|h| h.generation == gen);
+                    if !still_same {
+                        return;
+                    }
+                    match outcome {
+                        Ok(crate::voice_cmd::RouteResult::Command(cmd)) => {
+                            this.handle_routed_voice_command(cmd, window, cx);
+                        }
+                        Ok(crate::voice_cmd::RouteResult::Unknown(reason)) => {
+                            if let Some(hud) = this.voice_hud.as_mut() {
+                                hud.stage = VoiceHudStage::Input;
+                                hud.error = Some(reason);
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            if let Some(hud) = this.voice_hud.as_mut() {
+                                hud.stage = VoiceHudStage::Input;
+                                hud.error = Some(err);
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn handle_routed_voice_command(&mut self, cmd: crate::voice_cmd::AppCommand, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::voice_cmd::AppCommand;
+        // Resolve ambiguous issue/PR numbers across repos before executing/confirming.
+        match &cmd {
+            AppCommand::OpenIssue { number, repo } | AppCommand::WorkOnIssue { number, repo } => {
+                let matches = self.issues.read(cx).issues_by_number(*number, repo.as_deref());
+                if matches.is_empty() {
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Input;
+                        hud.error = Some(format!("Couldn't find issue #{number} in this org's synced cache."));
+                    }
+                    cx.notify();
+                    return;
+                }
+                if matches.len() > 1 {
+                    let is_work = matches!(cmd, AppCommand::WorkOnIssue { .. });
+                    let choices = matches
+                        .into_iter()
+                        .take(9)
+                        .map(|i| {
+                            let next = if is_work {
+                                AppCommand::WorkOnIssue { number: i.number, repo: Some(i.repo.clone()) }
+                            } else {
+                                AppCommand::OpenIssue { number: i.number, repo: Some(i.repo.clone()) }
+                            };
+                            (format!("{}#{}", i.repo, i.number), i.title, next)
+                        })
+                        .collect();
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Pick {
+                            title: format!("Multiple issues match #{number} — pick one (1–9):"),
+                            choices,
+                        };
+                    }
+                    cx.notify();
+                    return;
+                }
+                let matched = &matches[0];
+                let resolved = if matches!(cmd, AppCommand::WorkOnIssue { .. }) {
+                    AppCommand::WorkOnIssue { number: matched.number, repo: Some(matched.repo.clone()) }
+                } else {
+                    AppCommand::OpenIssue { number: matched.number, repo: Some(matched.repo.clone()) }
+                };
+                self.confirm_or_execute_voice_command(resolved, window, cx);
+                return;
+            }
+            AppCommand::OpenPr { number, repo } | AppCommand::ReviewPr { number, repo } => {
+                let matches = self.voice_prs_by_number(*number, repo.as_deref(), cx);
+                if matches.is_empty() {
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Input;
+                        hud.error = Some(format!("Couldn't find PR #{number} in this org's synced cache."));
+                    }
+                    cx.notify();
+                    return;
+                }
+                if matches.len() > 1 {
+                    let is_review = matches!(cmd, AppCommand::ReviewPr { .. });
+                    let choices = matches
+                        .into_iter()
+                        .take(9)
+                        .map(|p| {
+                            let next = if is_review {
+                                AppCommand::ReviewPr { number: p.number, repo: Some(p.repo.clone()) }
+                            } else {
+                                AppCommand::OpenPr { number: p.number, repo: Some(p.repo.clone()) }
+                            };
+                            (format!("{}#{}", p.repo, p.number), p.title, next)
+                        })
+                        .collect();
+                    if let Some(hud) = self.voice_hud.as_mut() {
+                        hud.stage = VoiceHudStage::Pick {
+                            title: format!("Multiple pull requests match #{number} — pick one (1–9):"),
+                            choices,
+                        };
+                    }
+                    cx.notify();
+                    return;
+                }
+                let matched = &matches[0];
+                let resolved = if matches!(cmd, AppCommand::ReviewPr { .. }) {
+                    AppCommand::ReviewPr { number: matched.number, repo: Some(matched.repo.clone()) }
+                } else {
+                    AppCommand::OpenPr { number: matched.number, repo: Some(matched.repo.clone()) }
+                };
+                self.confirm_or_execute_voice_command(resolved, window, cx);
+                return;
+            }
+            _ => {}
+        }
+        self.confirm_or_execute_voice_command(cmd, window, cx);
+    }
+
+    fn confirm_or_execute_voice_command(&mut self, cmd: crate::voice_cmd::AppCommand, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::voice_cmd::AppCommand;
+        if cmd.needs_confirm() && !crate::dictate::prefs().command_auto_run {
+            let (title, detail) = match &cmd {
+                AppCommand::WorkOnIssue { number, repo } => {
+                    let item = self.issues.read(cx).issues_by_number(*number, repo.as_deref()).into_iter().next();
+                    match item {
+                        Some(i) => (format!("Start work on {}#{}", i.repo, i.number), i.title),
+                        None => (cmd.summary(), String::new()),
+                    }
+                }
+                AppCommand::ReviewPr { number, repo } => {
+                    let item = self.voice_prs_by_number(*number, repo.as_deref(), cx).into_iter().next();
+                    match item {
+                        Some(p) => (format!("Review {}#{}", p.repo, p.number), p.title),
+                        None => (cmd.summary(), String::new()),
+                    }
+                }
+                AppCommand::OpenAsk { title, prompt } => (
+                    title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .map(|t| format!("Open Ask: {t}"))
+                        .unwrap_or_else(|| "Open Ask session".into()),
+                    prompt.clone(),
+                ),
+                _ => (cmd.summary(), String::new()),
+            };
+            if let Some(hud) = self.voice_hud.as_mut() {
+                hud.stage = VoiceHudStage::Confirm { command: cmd, title, detail };
+            }
+            cx.notify();
+            return;
+        }
+        self.execute_voice_command(cmd, window, cx);
+    }
+
+    fn open_ask_with_prompt(&mut self, title: Option<String>, prompt_text: String, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        use crate::launch::{self, Flow};
+        let org = self.org.clone().ok_or("Open an org folder first to start an Ask session.")?;
+        let harness = self
+            .project
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            .ok_or("No harness is set up for this org.")?;
+        let short = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| launch::short_title(&prompt_text));
+        let mut launch = self.new_launch(Flow::Ask, format!("Ask: {short}"), &org, &harness, String::new(), None);
+        launch.branch = format!("ask-{}-{}", chrono::Local::now().format("%Y-%m-%d"), launch.id[..8].to_lowercase());
+        let brief = launch::ask_brief(&short, &harness, &launch.harness_path, &launch.branch);
+        let prompt = launch::ask_prompt(&prompt_text, &launch.branch);
+        let context = launch.dir().join("context");
+        let _ = std::fs::create_dir_all(&context);
+        let _ = std::fs::write(
+            context.join("README.md"),
+            format!("# {org}\n\nGannin's org view isn't written here yet: use `gh` and the code for what the question needs.\n\nWritten {}.\n", chrono::Utc::now().to_rfc3339()),
+        );
+        self.start_launch(launch, &brief, &prompt, false, window, cx);
+        Ok(())
+    }
+
+    fn execute_voice_command(&mut self, cmd: crate::voice_cmd::AppCommand, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::voice_cmd::{AppCommand, PageTarget};
+        let summary = cmd.summary();
+        self.voice_hud = None;
+        match cmd {
+            AppCommand::Navigate { page } => {
+                let nav = match page {
+                    PageTarget::Dashboard => Nav::Dashboard,
+                    PageTarget::Inbox => Nav::Inbox,
+                    PageTarget::PullRequests => Nav::PullRequests,
+                    PageTarget::Issues => Nav::Issues,
+                    PageTarget::Epics => Nav::Epics,
+                    PageTarget::Repositories => Nav::Repositories,
+                    PageTarget::Projects => Nav::Projects,
+                    PageTarget::Releases => Nav::Releases,
+                    PageTarget::Actions => Nav::Ci,
+                    PageTarget::Everyone => Nav::Everyone,
+                    PageTarget::Activity => Nav::Activity,
+                    PageTarget::Standup => Nav::Standup,
+                    PageTarget::WaitingOnYou => Nav::WaitingOnYou,
+                    PageTarget::Schedule => Nav::SchedulePreview,
+                    PageTarget::Blueprints => Nav::Blueprints,
+                    PageTarget::Scans => Nav::Scans,
+                    PageTarget::Sbom => Nav::Sbom,
+                    PageTarget::Files => Nav::HarnessFiles,
+                    PageTarget::Settings => Nav::Settings,
+                };
+                self.navigate(nav, false, window, cx);
+                self.show_voice_toast(format!("✓ {summary}"), false, cx);
+            }
+            AppCommand::FilterPrs { state, author, reviewer, requested_of_me, repo, status, checks, search } => {
+                self.navigate(Nav::PullRequests, false, window, cx);
+                if let Page::Prs(page) = self.current_page() {
+                    page.update(cx, |prs, cx| {
+                        prs.apply_voice_filter(
+                            state.as_deref(),
+                            author.as_deref(),
+                            reviewer.as_deref(),
+                            requested_of_me,
+                            repo.as_deref(),
+                            status.as_deref(),
+                            checks.as_deref(),
+                            search.as_deref(),
+                            cx,
+                        );
+                    });
+                    self.persist(cx);
+                }
+                self.show_voice_toast(format!("✓ {summary}"), false, cx);
+            }
+            AppCommand::FilterIssues { state, assignee, author, repo, label, search } => {
+                let me = self.viewer.as_ref().map(|v| v.login.clone());
+                self.navigate(Nav::Issues, false, window, cx);
+                if let Page::Issues(page) = self.current_page() {
+                    page.update(cx, |issues, cx| {
+                        issues.apply_voice_filter(
+                            state.as_deref(),
+                            assignee.as_deref(),
+                            author.as_deref(),
+                            repo.as_deref(),
+                            label.as_deref(),
+                            search.as_deref(),
+                            me.as_deref(),
+                            cx,
+                        );
+                    });
+                    self.persist(cx);
+                }
+                self.show_voice_toast(format!("✓ {summary}"), false, cx);
+            }
+            AppCommand::OpenIssue { number, repo } => {
+                let found = self.issues.read(cx).issues_by_number(number, repo.as_deref()).into_iter().next();
+                match found {
+                    Some(issue) => {
+                        self.navigate(Nav::Issues, false, window, cx);
+                        self.push_drawer(issue, cx);
+                        self.show_voice_toast(format!("✓ {summary}"), false, cx);
+                    }
+                    None => self.show_voice_toast(format!("Issue #{number} not found"), true, cx),
+                }
+            }
+            AppCommand::OpenPr { number, repo } => {
+                let found = self.voice_prs_by_number(number, repo.as_deref(), cx).into_iter().next();
+                match found {
+                    Some(pr) => {
+                        self.navigate(Nav::PullRequests, false, window, cx);
+                        self.open_item(
+                            ItemLink {
+                                id: Some(pr.id),
+                                repo: pr.repo,
+                                number: pr.number,
+                                title: pr.title,
+                                url: pr.url,
+                                pull: Some(true),
+                                open: Some(pr.state == PrState::Open),
+                            },
+                            cx,
+                        );
+                        self.show_voice_toast(format!("✓ {summary}"), false, cx);
+                    }
+                    None => self.show_voice_toast(format!("PR #{number} not found"), true, cx),
+                }
+            }
+            AppCommand::WorkOnIssue { number, repo } => {
+                let found = self.issues.read(cx).issues_by_number(number, repo.as_deref()).into_iter().next();
+                match found {
+                    Some(issue) => {
+                        self.work_on_as(issue, None, window, cx);
+                        self.show_voice_toast(format!("✓ {summary}"), false, cx);
+                    }
+                    None => self.show_voice_toast(format!("Issue #{number} not found"), true, cx),
+                }
+            }
+            AppCommand::ReviewPr { number, repo } => {
+                let found = self.voice_prs_by_number(number, repo.as_deref(), cx).into_iter().next();
+                match found {
+                    Some(pr) => {
+                        self.review_pr(pr, window, cx);
+                        self.show_voice_toast(format!("✓ {summary}"), false, cx);
+                    }
+                    None => self.show_voice_toast(format!("PR #{number} not found"), true, cx),
+                }
+            }
+            AppCommand::OpenAsk { title, prompt } => match self.open_ask_with_prompt(title, prompt, window, cx) {
+                Ok(()) => self.show_voice_toast(format!("✓ {summary}"), false, cx),
+                Err(err) => self.show_voice_toast(err, true, cx),
+            },
+            AppCommand::SwitchTab { query } => {
+                let q = query.to_ascii_lowercase();
+                let words: Vec<&str> = q.split_whitespace().collect();
+                let found = self.tabs.iter().enumerate().find_map(|(idx, tab)| {
+                    let label = match tab.nav {
+                        Nav::Session(id) => tab.name.clone().unwrap_or_else(|| self.session(id, cx).map(|s| s.read(cx).title(cx)).unwrap_or_default()),
+                        _ => tab.name.clone().unwrap_or_else(|| format!("{:?}", tab.nav)),
+                    }
+                    .to_ascii_lowercase();
+                    (label.contains(&q) || (!words.is_empty() && words.iter().all(|w| label.contains(w)))).then_some(idx)
+                });
+                match found {
+                    Some(idx) => {
+                        self.active = idx;
+                        self.focus_current(window, cx);
+                        self.show_voice_toast(format!("✓ {summary}"), false, cx);
+                    }
+                    None => self.show_voice_toast(format!("No open tab matching \"{query}\""), true, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn voice_hud_overlay(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(hud) = &self.voice_hud else {
+            return div().into_any_element();
+        };
+        let listening = hud.dictation.is_active();
+        let status = hud.dictation.status();
+        let level = hud.dictation.level();
+        let err = hud.error.clone().or_else(|| hud.dictation.error().map(str::to_string));
+        let key_hint = crate::dictate::current_command_shortcut().display();
+
+        let body = match &hud.stage {
+            VoiceHudStage::Input => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if listening { theme.critical() } else { theme.selected })
+                                .bg(theme.bg)
+                                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        cx.stop_propagation();
+                                        this.route_voice_hud(window, cx);
+                                    }
+                                }))
+                                .child(hud.input.clone()),
+                        )
+                        .child(
+                            crate::dictate::mic_button("voice-hud-mic", listening, status, level, true, false, theme)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_voice_hud(false, window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("voice-hud-go")
+                                .flex_none()
+                                .h(px(26.))
+                                .px_2p5()
+                                .rounded_md()
+                                .bg(theme.selected)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.on_selected)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.route_voice_hud(window, cx)))
+                                .child("Go"),
+                        ),
+                )
+                .when_some(err, |d, e| d.child(div().text_xs().text_color(theme.orange()).child(e)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.tertiary)
+                        .child(format!("Try: \"show open PRs from Ian\" · \"start work on 3586\" · \"open a session and look at the logs\" · {key_hint} or Esc")),
+                )
+                .into_any_element(),
+            VoiceHudStage::Routing(utterance) => div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(div().text_sm().text_color(theme.fg).child(format!("\"{utterance}\"")))
+                .child(div().text_xs().text_color(theme.secondary).child("Understanding command…"))
+                .into_any_element(),
+            VoiceHudStage::Confirm { command, title, detail } => {
+                let cmd = command.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme.fg).child(title.clone()))
+                    .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.secondary).child(detail.clone())))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("voice-hud-cancel")
+                                    .h(px(26.))
+                                    .px_2p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.row_selected).text_color(theme.fg))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_voice_hud(window, cx)))
+                                    .child("Cancel (Esc)"),
+                            )
+                            .child(
+                                div()
+                                    .id("voice-hud-confirm")
+                                    .h(px(26.))
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(theme.selected)
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.on_selected)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.execute_voice_command(cmd.clone(), window, cx)))
+                                    .child("Run (Enter)"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            VoiceHudStage::Pick { title, choices } => div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.secondary).child(title.clone()))
+                .children(choices.iter().enumerate().map(|(i, (key, label, cmd))| {
+                    let cmd = cmd.clone();
+                    div()
+                        .id(("voice-hud-pick", i))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.row_selected))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.confirm_or_execute_voice_command(cmd.clone(), window, cx)))
+                        .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.selected).child(format!("{}", i + 1)))
+                        .child(div().flex_none().text_xs().text_color(theme.secondary).child(key.clone()))
+                        .child(div().flex_1().min_w_0().text_sm().truncate().child(label.clone()))
+                }))
+                .into_any_element(),
+        };
+
+        div()
+            .id("voice-hud-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .occlude()
+            .bg(gpui::black().opacity(0.28))
+            .flex()
+            .justify_center()
+            .pt(px(72.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.close_voice_hud(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(600.))
+                    .max_w(px(640.))
+                    .p_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(gpui::svg().path(crate::icons::MIC).size(px(14.)).text_color(if listening { theme.critical() } else { theme.selected }))
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child("Voice Command"))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("voice-hud-close")
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(theme.tertiary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.fg))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_voice_hud(window, cx)))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(body),
+            )
+            .into_any_element()
     }
 }
 

@@ -1276,6 +1276,139 @@ impl IssuesPage {
         self.issues.iter().find(|i| i.number == number && i.repo == repo).cloned()
     }
 
+    /// Issues matching `number` (and optionally `repo`), open ones first.
+    pub fn issues_by_number(&self, number: i64, repo: Option<&str>) -> Vec<IssueItem> {
+        let mut matches: Vec<IssueItem> = self
+            .issues
+            .iter()
+            .filter(|i| {
+                i.number == number
+                    && repo.is_none_or(|r| {
+                        i.repo.eq_ignore_ascii_case(r)
+                            || i.repo.rsplit('/').next().unwrap_or(&i.repo).eq_ignore_ascii_case(r)
+                    })
+            })
+            .cloned()
+            .collect();
+        matches.sort_by_key(|i| (!i.is_open(), i.repo.clone()));
+        matches
+    }
+
+    /// Unique `(github_login, display_name)` pairs seen in synced issues.
+    pub fn people(&self) -> Vec<(String, String)> {
+        let mut by_login: BTreeMap<String, String> = BTreeMap::new();
+        for issue in self.issues.iter() {
+            if let Some(login) = &issue.author_login {
+                let entry = by_login.entry(login.clone()).or_default();
+                if entry.is_empty() {
+                    if let Some(name) = &issue.author {
+                        *entry = name.clone();
+                    }
+                }
+            }
+            for (i, login) in issue.assignee_logins.iter().enumerate() {
+                let entry = by_login.entry(login.clone()).or_default();
+                if entry.is_empty() {
+                    if let Some(name) = issue.assignees.get(i) {
+                        *entry = name.clone();
+                    }
+                }
+            }
+        }
+        by_login.into_iter().collect()
+    }
+
+    /// Unique `owner/repo` names seen in synced issues.
+    pub fn repos(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for issue in self.issues.iter() {
+            set.insert(issue.repo.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Applies a voice-command filter cleanly, replacing previous filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_voice_filter(
+        &mut self,
+        state: Option<&str>,
+        assignee: Option<&str>,
+        author: Option<&str>,
+        repo: Option<&str>,
+        label: Option<&str>,
+        search: Option<&str>,
+        me: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.states.clear();
+        match state.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("open") => {
+                self.states.insert(StateFilter::Open);
+            }
+            Some("closed") => {
+                self.states.insert(StateFilter::Closed);
+            }
+            Some("all") | None => {}
+            Some(_) => {
+                self.states.insert(StateFilter::Open);
+            }
+        }
+        let mut filters = Filters::default();
+        if let Some(a) = assignee.filter(|s| !s.trim().is_empty()) {
+            let target = if a == "@me" { me.unwrap_or(a) } else { a };
+            let resolved = self
+                .issues
+                .iter()
+                .flat_map(|i| i.assignee_logins.iter().map(String::as_str))
+                .find(|l| l.eq_ignore_ascii_case(target))
+                .map(str::to_string)
+                .unwrap_or_else(|| target.to_string());
+            filters.assignees.insert(resolved);
+        }
+        if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+            let target = if a == "@me" { me.unwrap_or(a) } else { a };
+            let resolved = self
+                .issues
+                .iter()
+                .filter_map(|i| i.author_login.as_deref())
+                .find(|l| l.eq_ignore_ascii_case(target))
+                .map(str::to_string)
+                .unwrap_or_else(|| target.to_string());
+            filters.authors.insert(resolved);
+        }
+        if let Some(r) = repo.filter(|s| !s.trim().is_empty()) {
+            let resolved = self
+                .issues
+                .iter()
+                .find(|i| {
+                    i.repo.eq_ignore_ascii_case(r)
+                        || i.repo.rsplit('/').next().unwrap_or(&i.repo).eq_ignore_ascii_case(r)
+                })
+                .map(|i| i.repo.clone())
+                .unwrap_or_else(|| r.to_string());
+            filters.repositories.insert(resolved);
+        }
+        if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
+            let resolved = self
+                .issues
+                .iter()
+                .flat_map(|i| i.labels.iter())
+                .find(|existing| existing.eq_ignore_ascii_case(l))
+                .cloned()
+                .unwrap_or_else(|| l.to_string());
+            filters.labels.insert(resolved);
+        }
+        if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+            filters.search = q.trim().to_string();
+        }
+        self.scope = None;
+        self.scope_set = None;
+        self.filters = filters;
+        self.open_menu = None;
+        self.refilter();
+        cx.notify();
+    }
+
     /// Its sub-issues, open ones first, then by number.
     pub fn sub_issues(&self, id: &str) -> Vec<IssueItem> {
         let mut children: Vec<IssueItem> = self.issues.iter().filter(|i| i.parent_id.as_deref() == Some(id)).cloned().collect();
