@@ -2590,11 +2590,11 @@ impl Workspace {
     }
 
     fn review_subject_as(&mut self, pr: crate::launch::Subject, provider: Option<crate::agent::Provider>, unattended: Option<u32>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        self.review_subject_with(pr, provider, None, unattended, context, window, cx)
+        self.review_subject_with(pr, provider, None, unattended, None, context, window, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn review_subject_with(&mut self, pr: crate::launch::Subject, provider: Option<crate::agent::Provider>, model: Option<String>, unattended: Option<u32>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    fn review_subject_with(&mut self, pr: crate::launch::Subject, provider: Option<crate::agent::Provider>, model: Option<String>, unattended: Option<u32>, from_window: Option<String>, context: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         use crate::launch::{self, Flow, Subject};
         let repo_name = pr.repo.rsplit('/').next().unwrap_or(&pr.repo).to_string();
         if unattended.is_none() {
@@ -2622,6 +2622,7 @@ impl Workspace {
         }
         launch.model = model;
         launch.unattended = unattended;
+        launch.window = from_window;
         if unattended.is_some() {
             // It posts by itself once its review is in.
             let _ = std::fs::create_dir_all(launch.dir());
@@ -3292,17 +3293,17 @@ impl Workspace {
                 if !win.allows_pr(p.author_is_bot, p.author.as_deref()) {
                     return None;
                 }
-                Some((p, target, win.provider, win.model.clone()))
+                Some((p, target, win.provider, win.model.clone(), win.id.clone()))
             })
         });
         // In the window that suits it (a server's, where its harness is
         // there), not this one's folder, which may be on this Mac.
-        if let Some((pr, target, provider, model)) = next {
+        if let Some((pr, target, provider, model, win_id)) = next {
             let subject = crate::launch::Subject { id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url };
             let here = self.window_handle.and_then(|h| h.downcast::<Workspace>());
             cx.defer(move |cx| {
                 let Some(target) = target.or(here) else { return };
-                let _ = target.update(cx, |workspace, window, cx| workspace.review_subject_with(subject, provider, model, Some(gap), None, window, cx));
+                let _ = target.update(cx, |workspace, window, cx| workspace.review_subject_with(subject, provider, model, Some(gap), Some(win_id), None, window, cx));
             });
         }
     }

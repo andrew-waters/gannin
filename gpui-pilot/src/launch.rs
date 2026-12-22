@@ -70,6 +70,10 @@ pub struct Launch {
     /// its pull requests the gap apart. Minutes of that gap.
     #[serde(default)]
     pub unattended: Option<u32>,
+    /// The review window that started it, whose rules say whether it may
+    /// approve by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
     /// The server it runs on (from the window's folder); None is this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<crate::servers::Server>,
@@ -95,6 +99,7 @@ impl Launch {
             subject,
             created_at: Utc::now(),
             unattended: None,
+            window: None,
             // Set from the window's folder (`Workspace::place`): a session
             // runs where the window's harness is.
             server: None,

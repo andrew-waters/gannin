@@ -10,6 +10,7 @@ mod assistant_preview;
 mod auth;
 mod activity;
 mod agent_metrics;
+mod approve;
 mod avatars;
 mod blueprint_run;
 mod blueprints;

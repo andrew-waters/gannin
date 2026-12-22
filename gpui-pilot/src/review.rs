@@ -336,7 +336,12 @@ pub struct Snapshot {
     /// The PR's GraphQL node ID, which a thread's PR is checked against.
     pub node_id: String,
     pub author: String,
+    pub author_is_bot: bool,
     pub viewer: String,
+    /// Lines added and removed, and files changed, when GitHub gave them.
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+    pub changed_files: Option<i64>,
     /// path -> new-side line numbers the diff shows.
     lines: std::collections::HashMap<String, HashSet<i64>>,
     /// path -> its unified diff, for the lines around a comment.
@@ -354,7 +359,11 @@ impl Snapshot {
             head_sha: "0000000".into(),
             node_id: String::new(),
             author: if own { "you".into() } else { "someone".into() },
+            author_is_bot: false,
             viewer: "you".into(),
+            additions: Some(40),
+            deletions: Some(12),
+            changed_files: Some(lines.len() as i64),
             lines: lines.iter().map(|(path, range)| (path.to_string(), range.clone().collect())).collect(),
             patches: Default::default(),
             comments: Vec::new(),
@@ -460,7 +469,11 @@ pub fn snapshot(token: &str, repo: &str, number: i64) -> Result<Snapshot, String
         head_sha: pr["head"]["sha"].as_str().unwrap_or_default().to_string(),
         node_id: pr["node_id"].as_str().unwrap_or_default().to_string(),
         author: pr["user"]["login"].as_str().unwrap_or_default().to_string(),
+        author_is_bot: pr["user"]["type"] == "Bot",
         viewer,
+        additions: pr["additions"].as_i64(),
+        deletions: pr["deletions"].as_i64(),
+        changed_files: pr["changed_files"].as_i64(),
         lines,
         patches,
         comments,
