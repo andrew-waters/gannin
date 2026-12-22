@@ -215,37 +215,48 @@ void gannin_dictate_start(uint64_t gen) {
             return;
         }
 
-        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-            dispatch_async(g_queue, ^{
-                if (gen != g_generation) {
-                    return;
-                }
-                if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-                    emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Speech Recognition for Gannin in System Settings → Privacy & Security → Speech Recognition.");
-                    return;
-                }
-                AVAuthorizationStatus micStatus = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-                if (micStatus == AVAuthorizationStatusAuthorized) {
-                    begin_recording_locked(gen);
-                } else if (micStatus == AVAuthorizationStatusNotDetermined) {
-                    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                                             completionHandler:^(BOOL granted) {
-                                                 dispatch_async(g_queue, ^{
-                                                     if (gen != g_generation) {
-                                                         return;
-                                                     }
-                                                     if (granted) {
-                                                         begin_recording_locked(gen);
-                                                     } else {
-                                                         emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Microphone access for Gannin in System Settings → Privacy & Security → Microphone.");
-                                                     }
-                                                 });
-                                             }];
-                } else {
-                    emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Microphone access for Gannin in System Settings → Privacy & Security → Microphone.");
-                }
-            });
-        }];
+        void (^checkMicAndStart)(void) = ^{
+            AVAuthorizationStatus micStatus = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (micStatus == AVAuthorizationStatusAuthorized) {
+                begin_recording_locked(gen);
+            } else if (micStatus == AVAuthorizationStatusNotDetermined) {
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                         completionHandler:^(BOOL granted) {
+                                             dispatch_async(g_queue, ^{
+                                                 if (gen != g_generation) {
+                                                     return;
+                                                 }
+                                                 if (granted) {
+                                                     begin_recording_locked(gen);
+                                                 } else {
+                                                     emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Microphone access for Gannin in System Settings → Privacy & Security → Microphone.");
+                                                 }
+                                             });
+                                         }];
+            } else {
+                emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Microphone access for Gannin in System Settings → Privacy & Security → Microphone.");
+            }
+        };
+
+        SFSpeechRecognizerAuthorizationStatus speechStatus = [SFSpeechRecognizer authorizationStatus];
+        if (speechStatus == SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            checkMicAndStart();
+        } else if (speechStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+            [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+                dispatch_async(g_queue, ^{
+                    if (gen != g_generation) {
+                        return;
+                    }
+                    if (status == SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                        checkMicAndStart();
+                    } else {
+                        emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Speech Recognition for Gannin in System Settings → Privacy & Security → Speech Recognition.");
+                    }
+                });
+            }];
+        } else {
+            emit_state(gen, GANNIN_DICTATE_ERROR, @"Enable Speech Recognition for Gannin in System Settings → Privacy & Security → Speech Recognition.");
+        }
     });
 }
 
