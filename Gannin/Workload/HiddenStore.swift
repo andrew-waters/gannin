@@ -20,7 +20,7 @@ final class HiddenStore {
         }
     }
 
-    static func personKey(_ login: String) -> String { "person:\(login)" }
+    nonisolated static func personKey(_ login: String) -> String { "person:\(login)" }
 
     func isHidden(_ key: String) -> Bool { keys.contains(key) }
 

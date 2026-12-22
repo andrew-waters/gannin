@@ -267,7 +267,9 @@ extension SessionStore {
                         self.lastFullPullRequestLook[id] = (fingerprints, .now)
                     }
                 }
-                let pending = self.pullRequestInfo.values.joined().contains { $0.state == "OPEN" && !$0.pending.isEmpty }
+                let pending = self.sessions.keys.contains { id in
+                    (self.pullRequestInfo[id] ?? []).contains { $0.state == "OPEN" && !$0.pending.isEmpty }
+                }
                 try? await Task.sleep(for: .seconds(SyncSettings.interval(pending ? .sessionChecks : .sessionPullRequests)))
             }
         }
@@ -284,9 +286,10 @@ extension SessionStore {
         let requests = watched.map { session in
             let searched = foundBySearch[session.id] ?? []
             return SessionPRProbeRequest(
-                id: session.id, org: session.org, branch: session.branch,
+                id: session.id, org: session.org, branches: session.searchedBranches,
                 urls: session.pullRequests.filter { !searched.contains($0) },
-                repos: [session.issue.repo, session.repo]
+                repos: [session.issue.repo, session.repo],
+                tracking: trackedPullRequestCount(session)
             )
         }
         do {
@@ -325,6 +328,12 @@ extension SessionStore {
     /// sees no change.
     nonisolated static let fullLookInterval: TimeInterval = 10 * 60
 
+    /// How many PRs the session has: the larger of those read last and those
+    /// recorded, so the probe and the full read size their searches alike.
+    private func trackedPullRequestCount(_ session: CodeSession) -> Int {
+        max(pullRequestInfo[session.id]?.count ?? 0, session.pullRequests.count)
+    }
+
     private func needsWatching(_ session: CodeSession) -> Bool {
         guard session.archivedAt == nil else { return false }
         return isRunning(session.id) || (pullRequestInfo[session.id] ?? []).contains { $0.state == "OPEN" }
@@ -341,15 +350,20 @@ extension SessionStore {
         // only the others are looked up by URL.
         let searched = foundBySearch[id] ?? []
         let urls = session.pullRequests.filter { !searched.contains($0) }
+        let tracking = trackedPullRequestCount(session)
         do {
             let result = try await chargingTo(.sessionPullRequests) {
-                try await api.sessionPullRequests(org: session.org, branch: session.branch, urls: urls, repos: [session.issue.repo, session.repo])
+                try await api.sessionPullRequests(
+                    org: session.org, branches: session.searchedBranches, urls: urls,
+                    repos: [session.issue.repo, session.repo], tracking: tracking
+                )
             }
             let found = result.pullRequests
             foundBySearch[id] = result.searched
             pullRequestErrors[id] = nil
             if pullRequestInfo[id] != found { pullRequestInfo[id] = found }
             noticeNews(in: found, for: id)
+            lastPullRequestRead[id] = (session.pullRequests, .now)
             return true
         } catch is CancellationError {
             return false
@@ -357,6 +371,17 @@ extension SessionStore {
             pullRequestErrors[id] = error.localizedDescription
             return false
         }
+    }
+
+    /// `refreshPullRequests`, unless the session's PRs were read less than
+    /// `maxAge` ago and it has no PR URL it lacked then (claude opening one
+    /// is read at once). True when it read them or they were recent enough.
+    @discardableResult
+    func refreshPullRequests(_ id: UUID, unlessReadWithin maxAge: TimeInterval) async -> Bool {
+        if let last = lastPullRequestRead[id], last.urls == sessions[id]?.pullRequests, Date.now.timeIntervalSince(last.at) < maxAge {
+            return true
+        }
+        return await refreshPullRequests(id)
     }
 
     /// Send new PR feedback to the session's claude by default.

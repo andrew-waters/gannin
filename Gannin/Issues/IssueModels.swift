@@ -2,7 +2,7 @@ import Foundation
 
 /// An issue with the history issue metrics are built from: project status
 /// changes, assignments, reopenings, sub-issues and the PRs that close it.
-struct IssueRecord: Codable, Hashable, Identifiable {
+nonisolated struct IssueRecord: Codable, Hashable, Identifiable {
     let id: String
     let number: Int
     let title: String
@@ -42,6 +42,10 @@ struct IssueRecord: Codable, Hashable, Identifiable {
     /// already held at that time. Optional so records from before it was
     /// fetched still load; they're fetched once when next seen changed.
     var updatedAt: Date? = nil
+    /// Which sub-issue each `subIssuesAddedAt` entry was, for the timeline.
+    /// Optional so records from before it was fetched still load; they gain
+    /// it when next fetched, and until then the timeline shows the date only.
+    var subIssuesAdded: [IssueSubIssueAdded]? = nil
 
     func fields(onProject number: Int) -> IssueProjectFields? {
         projectFields.first { $0.projectNumber == number }
@@ -50,6 +54,35 @@ struct IssueRecord: Codable, Hashable, Identifiable {
     var isOpen: Bool { closedAt == nil }
     var isCompleted: Bool { closedAt != nil && stateReason == "COMPLETED" }
     var isNotPlanned: Bool { closedAt != nil && (stateReason == "NOT_PLANNED" || stateReason == "DUPLICATE") }
+}
+
+/// A sub-issue being added to an issue, and which one it was.
+nonisolated struct IssueSubIssueAdded: Codable, Hashable, Sendable {
+    let at: Date
+    let id: String
+    let number: Int
+    let title: String
+    let url: URL
+    /// `owner/name` of the sub-issue's repo.
+    let repo: String
+
+    /// One entry per date in `dates` (an issue's `subIssuesAddedAt`), in order,
+    /// with the sub-issue that was added then, or nil where it isn't known.
+    /// An entry pairs by timestamp rather than position so a sub-issue GitHub
+    /// returned as null, or an issue cached before names were kept, leaves only
+    /// its own entry unnamed. A sub-issue the history holds shows its current
+    /// title, number and repo: renaming it doesn't refetch the parent.
+    static func entries(
+        dates: [Date], named: [IssueSubIssueAdded]?, current: (_ id: String) -> IssueRecord?
+    ) -> [(at: Date, sub: IssueSubIssueAdded?)] {
+        var unused = named ?? []
+        return dates.map { date in
+            guard let index = unused.firstIndex(where: { $0.at == date }) else { return (date, nil) }
+            let stored = unused.remove(at: index)
+            guard let live = current(stored.id) else { return (date, stored) }
+            return (date, IssueSubIssueAdded(at: stored.at, id: stored.id, number: live.number, title: live.title, url: live.url, repo: live.repo))
+        }
+    }
 }
 
 nonisolated struct IssueStatusChange: Codable, Hashable, Sendable {
@@ -114,7 +147,7 @@ nonisolated struct IssueLinkedPullRequest: Codable, Hashable, Sendable {
 }
 
 /// Issues per org: those closed since `coveredFrom`, and every open one.
-struct IssueHistory: Codable {
+nonisolated struct IssueHistory: Codable {
     /// Bumped when the stored shape gains fields old caches can't fill in,
     /// so they're fetched again.
     static let currentVersion = 1
@@ -150,7 +183,7 @@ struct IssueHistory: Codable {
 }
 
 /// How an org's issues move through its board, for cycle time.
-struct IssueWorkflow: Codable, Hashable {
+nonisolated struct IssueWorkflow: Codable, Hashable {
     /// Only this project's statuses count; nil means any project.
     var projectNumber: Int?
     /// Statuses that count as work in progress. Compared case-insensitively.
@@ -171,7 +204,7 @@ struct IssueWorkflow: Codable, Hashable {
 /// Where an org files its issues (Org settings › Issues › Where issues go).
 /// A missing field or a kind this Gannin doesn't know reads as per repo, so
 /// the file still decodes.
-struct IssueStrategy: Codable, Hashable {
+nonisolated struct IssueStrategy: Codable, Hashable {
     enum Kind: String, Codable, CaseIterable, Identifiable {
         /// Each issue in the repo it touches, collected on a board.
         case perRepo

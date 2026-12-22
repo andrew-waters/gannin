@@ -16,6 +16,41 @@ enum StatsCellContent: Equatable {
     case person(avatar: URL?, name: String, needsAttention: Bool)
     /// One line of text in one of a few shared looks.
     case text(String, style: TextStyle = .plain, help: String? = nil)
+    /// How many runs or jobs fell in each duration bucket, `HistogramCell`.
+    case histogram([Int])
+    /// A value per week as small bars, oldest first, `SparkBars`.
+    case sparkBars([Double], help: String)
+    /// A value per week as a line, with gaps where there's none, `SparkLine`.
+    case sparkLine([Double?], help: String)
+    /// A run of outcomes, newest first, drawn oldest first as ticks, `OutcomeTicks`.
+    case outcomes([RunOutcome])
+    /// The default branch's state: red, green, or `nil` for no runs. Drawn
+    /// with a word as well as a colour, `BranchBadge`.
+    case branch(isRed: Bool?, help: String)
+    /// A figure with its change on the period before, `ChangeLabel`. Pass
+    /// `nil` where there's no period to compare with.
+    case change(String, StatChange?)
+    /// A name with a smaller grey detail after it.
+    case pair(String, secondary: String)
+    /// A name with an icon after it when `mark` is set. `help` is the whole
+    /// cell's tooltip.
+    case marked(String, mark: Mark?, help: String? = nil)
+    /// A title with a smaller grey line under it, which is left out when
+    /// `detail` is nil.
+    case twoLine(String, detail: String?, titleStyle: TextStyle = .plain)
+
+    /// An icon after a name, with what it means as its tooltip and its
+    /// accessibility label.
+    struct Mark: Equatable {
+        let symbol: String
+        let tone: Tone
+        let help: String
+
+        enum Tone: Equatable {
+            case critical
+            case secondary
+        }
+    }
 
     enum BarFormat: Equatable {
         case duration
@@ -127,15 +162,47 @@ struct StatsCellView: View {
         case .waiting(let pending, let oldestSince):
             WaitingCell(pending: pending, oldestSince: oldestSince)
         case .text(let text, let style, let help):
-            Group {
-                switch style {
-                case .plain: Text(text).lineLimit(1)
-                case .emphasised: Text(text).fontWeight(.medium).lineLimit(1)
-                case .digits: Text(text).monospacedDigit().lineLimit(1)
-                case .secondary: Text(text).foregroundStyle(.secondary).lineLimit(1)
+            Self.styled(text, style).lineLimit(1)
+                .help(help ?? "")
+        case .histogram(let counts):
+            HistogramCell(counts: counts)
+        case .sparkBars(let values, let help):
+            SparkBars(values: values, help: help)
+        case .sparkLine(let values, let help):
+            SparkLine(values: values, help: help)
+        case .outcomes(let outcomes):
+            OutcomeTicks(outcomes: outcomes)
+        case .branch(let isRed, let help):
+            BranchBadge(isRed: isRed, help: help)
+        case .change(let text, let change):
+            HStack(spacing: 6) {
+                Text(text).monospacedDigit()
+                ChangeLabel(change: change).font(.caption)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .pair(let name, let secondary):
+            HStack(spacing: 6) {
+                Text(name).lineLimit(1)
+                Text(secondary).foregroundStyle(.secondary).lineLimit(1)
+            }
+        case .marked(let text, let mark, let help):
+            HStack(spacing: 6) {
+                Text(text).lineLimit(1)
+                if let mark {
+                    Image(systemName: mark.symbol)
+                        .foregroundStyle(mark.tone.color)
+                        .help(mark.help)
+                        .accessibilityLabel(mark.help)
                 }
             }
             .help(help ?? "")
+        case .twoLine(let title, let detail, let titleStyle):
+            VStack(alignment: .leading, spacing: 2) {
+                Self.styled(title, titleStyle).lineLimit(1)
+                if let detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
         case .person(let avatar, let name, let needsAttention):
             HStack(spacing: 8) {
                 Avatar(url: avatar, size: 22)
@@ -147,6 +214,26 @@ struct StatsCellView: View {
                         .accessibilityLabel("Slow or unresponsive reviewer")
                 }
             }
+        }
+    }
+
+    /// `text` in one of the shared looks, still a `Text` so callers can
+    /// limit its lines.
+    private static func styled(_ text: String, _ style: StatsCellContent.TextStyle) -> Text {
+        switch style {
+        case .plain: Text(text)
+        case .emphasised: Text(text).fontWeight(.medium)
+        case .digits: Text(text).monospacedDigit()
+        case .secondary: Text(text).foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension StatsCellContent.Mark.Tone {
+    var color: Color {
+        switch self {
+        case .critical: ChartPalette.critical
+        case .secondary: .secondary
         }
     }
 }

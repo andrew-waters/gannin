@@ -8,7 +8,7 @@ import Foundation
 // bucket is always what GitHub says; Gannin keeps no priority of its own.
 
 /// One of a scheme's buckets, in the scheme's order (most urgent first).
-struct PriorityBucket: Codable, Hashable, Identifiable {
+nonisolated struct PriorityBucket: Codable, Hashable, Identifiable {
     var id = UUID()
     var name: String
     /// 0-7, a categorical colour slot as investment categories have; follows
@@ -40,7 +40,7 @@ struct PriorityBucket: Codable, Hashable, Identifiable {
 }
 
 /// Where a project keeps its issues' buckets on GitHub.
-enum PriorityTracking: Codable, Hashable {
+nonisolated enum PriorityTracking: Codable, Hashable {
     /// A label per bucket.
     case labels
     /// A single-select field on one board, an option per bucket.
@@ -87,7 +87,7 @@ enum PriorityReading: Hashable {
 }
 
 /// A project's priority scheme, as the team keeps it in `.gannin/triage.json`.
-struct PriorityScheme: Codable, Hashable {
+nonisolated struct PriorityScheme: Codable, Hashable {
     var buckets: [PriorityBucket]
     var tracking: PriorityTracking
     /// The day the last pass's changes were written, at local midnight, so

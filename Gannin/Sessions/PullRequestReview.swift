@@ -360,10 +360,17 @@ struct ReviewedPullRequest: Equatable {
             }
             inline.append(["path": finding.path, "line": line, "side": "RIGHT", "body": text])
         }
-        for comment in draft.comments {
+        for comment in draft.comments where canPost(comment) {
             inline.append(["path": comment.path, "line": comment.line, "side": comment.isOld ? "LEFT" : "RIGHT", "body": comment.body])
         }
         return (inline, general, omitted)
+    }
+
+    /// Whether the diff still shows the line a comment of the reviewer's own
+    /// is on. After a push the line can be gone, and GitHub rejects the
+    /// whole review for an inline comment on a line it doesn't show.
+    func canPost(_ comment: ReviewDraft.Comment) -> Bool {
+        files.first { $0.path == comment.path }?.hasLine(comment.line, isOld: comment.isOld) ?? false
     }
 
     /// The PR's reviews other than `review`'s own post, if it's on GitHub.
@@ -1240,7 +1247,7 @@ struct PullRequestReviewView: View {
     private func loadStatus() async {
         guard let api = auth.api else { return }
         let found = try? await chargingTo(.sessionPullRequests) {
-            try await api.sessionPullRequests(org: reference.org, branch: SessionStore.reviewBranch(reference), urls: [reference.url])
+            try await api.sessionPullRequests(org: reference.org, branches: [SessionStore.reviewBranch(reference)], urls: [reference.url])
         }
         if let found { status = found.pullRequests.first { $0.id == reference.id } }
     }
@@ -2043,6 +2050,9 @@ private struct ReviewDiff: View {
         let placed = Set(file.lines.compactMap(\.newLine))
         let unplaced = findings.filter { $0.line.map { !placed.contains($0) } ?? true }
         let unplacedExisting = existingComments.filter { comment in !file.lines.contains { matches(comment, $0) } }
+        // The reviewer's own comments on lines a push has removed from the
+        // diff: kept visible so they can be removed, and left out of the post.
+        let strandedOwn = drafts.comments.filter { comment in comment.path == file.path && !file.hasLine(comment.line, isOld: comment.isOld) }
         VStack(spacing: 0) {
             HStack {
                 Text(file.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
@@ -2079,6 +2089,10 @@ private struct ReviewDiff: View {
                     }
                     ForEach(unplacedExisting) { comment in
                         ExistingCommentCard(comment: comment, showsLocation: true)
+                            .padding(8)
+                    }
+                    ForEach(strandedOwn) { comment in
+                        OwnCommentCard(session: session, comment: comment, isStranded: true)
                             .padding(8)
                     }
                     if file.lines.isEmpty {
@@ -2432,14 +2446,24 @@ private struct OwnCommentCard: View {
     @Environment(SessionStore.self) private var sessions
     let session: CodeSession
     let comment: ReviewDraft.Comment
+    /// The comment's line is no longer in the diff, so it won't be posted.
+    var isStranded = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "text.bubble.fill").foregroundStyle(Color.accentColor)
-            Text(comment.body)
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+            Image(systemName: isStranded ? "exclamationmark.triangle.fill" : "text.bubble.fill")
+                .foregroundStyle(isStranded ? Color.orange : Color.accentColor)
+            VStack(alignment: .leading, spacing: 4) {
+                if isStranded {
+                    Text("Line \(comment.line) is no longer in the diff, so this comment won't be posted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(comment.body)
+                    .font(.callout)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
             Button {
                 sessions.reviewDrafts[session.id]?.comments.removeAll { $0.id == comment.id }
             } label: {

@@ -190,7 +190,7 @@ nonisolated struct ActionsBucket: Identifiable, Hashable {
     var id: Date { start }
 
     /// Runs by day, or by week from Mondays, across `[from, to]`.
-    @MainActor static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
+    static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
         let byStart = Dictionary(grouping: runs) { granularity.start(of: $0.createdAt) }
         var buckets: [ActionsBucket] = []
         var start = granularity.start(of: from)
@@ -236,7 +236,7 @@ nonisolated struct StackedRunTime: Hashable {
 
     /// `items` are (when, group, duration); at most `top` groups keep
     /// their own series.
-    @MainActor init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
+    init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
         let totals = Dictionary(grouping: items, by: \.group).mapValues { $0.reduce(0) { $0 + $1.duration } }
         let ranked = totals.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
         let kept = Set(ranked.prefix(top))
@@ -296,7 +296,7 @@ nonisolated struct ActionsAttention: Identifiable, Hashable {
 
 /// Actions insights for an org over the metrics window: per workflow, per
 /// week and per trigger, from the stored runs.
-struct ActionsMetrics {
+nonisolated struct ActionsMetrics: Sendable {
     let window: MetricsWindow
     let windowStart: Date
     /// The start of the period before the window, as long as it.

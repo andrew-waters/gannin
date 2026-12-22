@@ -45,7 +45,9 @@ struct IssueTimelineSection: View {
         // assignee's, as on the Standup.
         items += record.assignedAt.map { StandupItem(at: $0, kind: .assigned, subject: issue, person: owner) }
         items += record.statusChanges.map { StandupItem(at: $0.at, kind: .moved($0.status), subject: issue, person: owner) }
-        items += record.subIssuesAddedAt.map { StandupItem(at: $0, kind: .subIssueAdded, subject: issue, person: owner) }
+        let history = issueStore.history(for: reference.org)
+        let added = IssueSubIssueAdded.entries(dates: record.subIssuesAddedAt, named: record.subIssuesAdded) { history?.issues[$0] }
+        items += added.map { StandupItem(at: $0.at, kind: .subIssueAdded($0.sub), subject: issue, person: owner) }
         items += record.reopenedAt.map { StandupItem(at: $0, kind: .reopened, subject: issue, person: owner) }
         if let closedAt = record.closedAt {
             items.append(StandupItem(at: closedAt, kind: .issueClosed, subject: issue, person: owner))

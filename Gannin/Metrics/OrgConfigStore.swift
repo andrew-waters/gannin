@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// Per-org settings for the stats: repos and authors left out of them.
-struct OrgConfig: Codable, Hashable {
+nonisolated struct OrgConfig: Codable, Hashable, Sendable {
     /// `owner/name` of repos whose PRs are left out.
     var excludedRepos: Set<String> = []
     /// Logins whose PRs and reviews are left out.

@@ -125,6 +125,10 @@ struct CodeSession: Codable, Identifiable, Hashable {
     /// started with (`SessionStore.wantsGate` when they were written). Nil for
     /// a session started before it was kept, or one never started here.
     var gateInstalled: Bool? = nil
+    /// Branches other than `branch` that were checked out when a push reached
+    /// the local review gate, so the PRs of a branch the agent made itself are
+    /// searched for too. Nil until the gate has seen one.
+    var pushedBranches: [String]? = nil
 
     var isRemote: Bool { connect != nil }
     var isSandboxed: Bool { sandbox != nil }
@@ -196,6 +200,39 @@ extension CodeSession {
         reviewStep = try? container.decodeIfPresent(ReviewStepReference.self, forKey: .reviewStep)
         localReview = try? container.decodeIfPresent(LocalReviewRun.self, forKey: .localReview)
         gateInstalled = try? container.decodeIfPresent(Bool.self, forKey: .gateInstalled)
+        pushedBranches = try? container.decodeIfPresent([String].self, forKey: .pushedBranches)
+    }
+
+    /// Every branch to search GitHub for this session's PRs on: its own, then
+    /// those the gate saw pushed.
+    var searchedBranches: [String] {
+        [branch] + (pushedBranches ?? []).filter { $0 != branch }
+    }
+
+    /// Branch names never recorded as pushed: a search for `head:main` matches
+    /// any PR whose head is a branch of that name, a fork's included.
+    static let unrecordedBranches: Set<String> = ["main", "master"]
+
+    /// Whether `notePushedBranch` would change the list, so a caller can skip
+    /// a save that changes nothing: a branch that isn't kept yet, or one kept
+    /// but not the newest.
+    func wouldRecord(pushedBranch pushed: String) -> Bool {
+        !pushed.isEmpty && pushed != branch && !Self.unrecordedBranches.contains(pushed) && pushedBranches?.last != pushed
+    }
+
+    /// Keeps `pushed` as the newest branch to be searched for, unless it is
+    /// the session's own, a default branch name or empty. A branch already
+    /// kept moves to the end, so one pushed again isn't the next to drop. Only
+    /// the newest `SessionPRLimits.branches - 1` are kept, so the session's
+    /// own branch and every kept one fit in one search; the oldest drops
+    /// first, as the branch just pushed is the PR that is likely missing.
+    /// Returns whether the list changed.
+    @discardableResult
+    mutating func notePushedBranch(_ pushed: String) -> Bool {
+        guard wouldRecord(pushedBranch: pushed) else { return false }
+        let others = (pushedBranches ?? []).filter { $0 != pushed }
+        pushedBranches = Array((others + [pushed]).suffix(SessionPRLimits.branches - 1))
+        return true
     }
 }
 
@@ -413,7 +450,13 @@ final class SessionStore {
     }
     /// Sessions that finished a turn or want an answer since you last looked
     /// at them, and since when: tabs marked, the Dock badge, a notification.
-    private(set) var attention: [UUID: Date] = [:]
+    /// Observed per session, so a tab's mark doesn't re-run for another's.
+    @ObservationIgnored let attention = PerSession<Date>()
+
+    /// How many open sessions are waiting on you.
+    var waitingCount: Int {
+        sessions.keys.filter { attention[$0] != nil }.count
+    }
     /// Comments on a session's diff, not yet sent to claude.
     private(set) var drafts: [UUID: [DiffComment]] = [:]
     /// Each session's message box, kept here so its text survives the
@@ -450,12 +493,15 @@ final class SessionStore {
             if changed { save() }
         }
     }
-    private(set) var states: [UUID: SessionState] = [:]
+    /// Each session's state, observed per session: a tab or composer showing
+    /// one doesn't re-run when another's changes.
+    @ObservationIgnored private let states = PerSession<SessionState>()
     /// A permission prompt's approval, sent but not yet confirmed: the
     /// tool's id just approved, so its card hides at once rather than
     /// waiting on the hook, and comes back if the state never leaves
-    /// `needsYou` (`confirmApproval`).
-    var optimisticApprovals: [UUID: String] = [:]
+    /// `needsYou` (`confirmApproval`). Observed per session, so approving in
+    /// one doesn't re-run the views of another that is also at a prompt.
+    @ObservationIgnored let optimisticApprovals = PerSession<String>()
     /// Sessions whose terminal showed a permission prompt on the last look.
     @ObservationIgnored private var promptSeen: Set<UUID> = []
     /// claude's permission mode in each session, as its terminal's footer
@@ -508,18 +554,29 @@ final class SessionStore {
     /// (`startStackReviews`).
     @ObservationIgnored var stackReviewRuns: [String: Task<Void, Never>] = [:]
     /// What each session's transcript says, read while its terminal runs.
-    var transcripts: [UUID: SessionTranscript] = [:]
+    /// Observed per session, so one session's turn doesn't re-run the views
+    /// showing another's.
+    @ObservationIgnored let transcripts = PerSession<SessionTranscript>()
     @ObservationIgnored var readers: [UUID: any TranscriptParsing] = [:]
     @ObservationIgnored var transcriptFiles: [UUID: URL] = [:]
     @ObservationIgnored var readingTranscript: Set<UUID> = []
     @ObservationIgnored private var transcriptWaiters: [UUID: [() -> Void]] = [:]
     /// Each session's PRs, watched in the background so failing checks and
     /// new reviews flag it like a question would.
-    var pullRequestInfo: [UUID: [SessionPullRequest]] = [:]
-    var pullRequestErrors: [UUID: String] = [:]
+    /// Observed per session, so a tab or pane showing one session's PRs doesn't
+    /// re-run when another's checks change.
+    @ObservationIgnored let pullRequestInfo = PerSession<[SessionPullRequest]>()
+    /// Why a session's PRs couldn't be read. A read that works clears it, so
+    /// `PerSession` ignoring an equal write keeps that from re-running the PRs
+    /// pane each time.
+    @ObservationIgnored let pullRequestErrors = PerSession<String>()
     /// The URLs of each session's PRs its branch search found last time,
     /// which needn't be looked up by URL as well.
     @ObservationIgnored var foundBySearch: [UUID: Set<URL>] = [:]
+    /// When each session's PRs were last read, and the PR URLs it had then, so
+    /// showing its tab again soon after doesn't read them again
+    /// (`refreshPullRequests(_:unlessReadWithin:)`).
+    @ObservationIgnored var lastPullRequestRead: [UUID: (urls: [URL], at: Date)] = [:]
     /// What each session's PRs looked like at the last full look, and when,
     /// for `sessionsDue` to compare the next cheap probe with.
     @ObservationIgnored var lastFullPullRequestLook: [UUID: (fingerprints: Set<String>, at: Date)] = [:]
@@ -918,6 +975,17 @@ final class SessionStore {
         sessions.values.filter { $0.parentID == id }.sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// Every session's helpers by the session they help, each list as
+    /// `helpers(of:)` gives it. For a view that needs many sessions' helpers:
+    /// one pass here replaces a filter and sort of all sessions per session.
+    func helpersByParent() -> [UUID: [CodeSession]] {
+        var byParent: [UUID: [CodeSession]] = [:]
+        for session in sessions.values {
+            if let parent = session.parentID { byParent[parent, default: []].append(session) }
+        }
+        return byParent.mapValues { $0.sorted { $0.createdAt < $1.createdAt } }
+    }
+
     func state(_ id: UUID) -> SessionState { states[id] ?? .stopped }
 
     /// The issue's session, made in the harness checkout at `harnessPath` if
@@ -1132,6 +1200,7 @@ final class SessionStore {
         contextWindows[id] = nil
         transcriptFiles[id] = nil
         pullRequestInfo[id] = nil
+        lastPullRequestRead[id] = nil
         // A Design and Refine page and its web content process.
         RefinePages.forget(id)
         if besideTab == id { besideTab = nil }
@@ -1358,7 +1427,9 @@ final class SessionStore {
 
     /// The session waiting on you longest.
     var nextWaiting: UUID? {
-        attention.filter { sessions[$0.key] != nil }.min { $0.value < $1.value }?.key
+        sessions.keys
+            .compactMap { id in attention[id].map { (id, $0) } }
+            .min { $0.1 < $1.1 }?.0
     }
 
     private func setState(_ state: SessionState, for id: UUID) {
@@ -1475,7 +1546,7 @@ final class SessionStore {
     }
 
     private func updateBadge() {
-        let count = attention.keys.filter { sessions[$0] != nil }.count
+        let count = waitingCount
         NSApp.dockTile.badgeLabel = count == 0 ? nil : "\(count)"
     }
 

@@ -17,6 +17,7 @@ paths:
 - Treat `MetricsWindow` as a range plus the period before it; new metrics must take it, drop what's after a closed period's end, and keep `syncDays()` covering the previous period.
 - Scorecard count targets must be scaled to the column length and to the share of an unfinished period (`Measurable.goal(share:)`); never judge hand-entered numbers outside their own periods.
 - Sync issue cycle time and flaky-run data only when a goal needs them.
+- Keep `ActionsMetrics`, `PullRequestCIMetrics`, `OrgMetrics`, `OrgConfig` and every type they store or call `nonisolated`: the Actions page builds them in `Task.detached`, and one main-actor member anywhere in that chain stops it compiling. Put `@MainActor` on a single method that needs main-actor state (as `FieldKey.values(of:in:)` does) instead of on its type, which would make the type's `Codable` and `Hashable` conformances main-actor and unusable off it.
 
 ## Investments
 - Build only on issues, never PRs.

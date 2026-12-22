@@ -223,77 +223,77 @@ private struct JobsTable: View {
                     id: "job", title: "Job", help: "Jobs, with matrix variants together",
                     width: nil, minWidth: 200,
                     sortKey: { .text($0.name.lowercased()) },
-                    cell: { job in
-                        AnyView(HStack(spacing: 6) {
-                            Text(job.name).lineLimit(1)
-                            Text(job.labels.joined(separator: ", ")).foregroundStyle(.secondary).lineLimit(1)
-                        })
-                    }
+                    content: { job in .pair(job.name, secondary: job.labels.joined(separator: ", ")) }
                 ),
                 StatsColumn(
                     id: "time", title: "Run time", help: "Job time summed over runs",
                     width: 76,
                     sortKey: { .number($0.runTime) },
-                    cell: { AnyView(NumberCell(text: $0.runTime.compactDuration, dimmed: false)) }
+                    content: { .number($0.runTime.compactDuration) }
                 ),
                 StatsColumn(
                     id: "share", title: "Share", help: "Share of the workflow's job time",
                     width: 56,
                     sortKey: { .number($0.share) },
-                    cell: { AnyView(NumberCell(text: $0.share < 0.005 ? "~0%" : ActionsView.percent($0.share), dimmed: false)) }
+                    content: { .number($0.share < 0.005 ? "~0%" : ActionsView.percent($0.share)) }
                 ),
                 StatsColumn(
                     id: "runs", title: "Runs", help: "Times the job ran",
                     width: 56,
                     sortKey: { .number(Double($0.counts.ran)) },
-                    cell: { AnyView(NumberCell(text: "\($0.counts.ran)", dimmed: false)) }
+                    content: { .number("\($0.counts.ran)") }
                 ),
                 StatsColumn(
                     id: "distribution", title: "Distribution", help: "Jobs by how long they took: up to 60s, 5, 10, 20, 60 minutes, and longer",
                     width: 96,
                     sortKey: { .number($0.duration.median ?? -1) },
-                    cell: { AnyView(HistogramCell(histogram: $0.histogram)) }
+                    content: { .histogram($0.histogram.counts) }
                 ),
                 StatsColumn(
                     id: "median", title: "Median", help: "Median job duration",
                     width: 170,
                     sortKey: { .number($0.duration.median ?? -1) },
-                    cell: { AnyView(BarCell(value: $0.duration.median, scale: durationScale)) }
+                    content: { .bar($0.duration.median, full: durationScale.full) }
                 ),
                 StatsColumn(
                     id: "p90trend", title: "p90 trend", help: "90th percentile job duration, week by week",
                     width: 110,
                     sortKey: { .number($0.duration.p90 ?? -1) },
-                    cell: { job in
-                        AnyView(SparkLine(values: job.weeks.map(\.duration.p90), help: job.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.duration.p90?.compactDuration ?? "-")" }.joined(separator: "\n")))
+                    content: { job in
+                        .sparkLine(
+                            job.weeks.map(\.duration.p90),
+                            help: job.weeks.map { "\($0.start.formatted(.dateTime.day().month())): \($0.duration.p90?.compactDuration ?? "-")" }.joined(separator: "\n")
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "p90", title: "p90", help: "90th percentile job duration",
                     width: 60,
                     sortKey: { .number($0.duration.p90 ?? -1) },
-                    cell: { AnyView(NumberCell(text: $0.duration.p90?.compactDuration ?? "-", dimmed: $0.duration.p90 == nil)) }
+                    content: { .number($0.duration.p90?.compactDuration ?? "-", dimmed: $0.duration.p90 == nil) }
                 ),
                 StatsColumn(
                     id: "queue", title: "Queue", help: "Median wait for a runner",
                     width: 64,
                     sortKey: { .number($0.queue.median ?? -1) },
-                    cell: { job in
-                        AnyView(NumberCell(text: job.queue.median?.compactDuration ?? "-", dimmed: job.queue.median == nil)
-                            .help(job.queue.p90.map { "p90 wait \($0.compactDuration)" } ?? ""))
+                    content: { job in
+                        .number(
+                            job.queue.median?.compactDuration ?? "-", dimmed: job.queue.median == nil,
+                            help: job.queue.p90.map { "p90 wait \($0.compactDuration)" }
+                        )
                     }
                 ),
                 StatsColumn(
                     id: "failed", title: "Failed", help: "Share of jobs that failed, of those that passed or failed",
                     width: 64,
                     sortKey: { .number($0.counts.failureRate ?? -1) },
-                    cell: { AnyView(NumberCell(text: ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0)) }
+                    content: { .number(ActionsView.percent($0.counts.failureRate), dimmed: ($0.counts.failureRate ?? 0) == 0) }
                 ),
                 StatsColumn(
                     id: "retry", title: "Re-run", help: "Failed, then passed when the run was re-run",
                     width: 64,
                     sortKey: { .number(Double($0.passedOnRetry)) },
-                    cell: { AnyView(NumberCell(text: "\($0.passedOnRetry)", dimmed: $0.passedOnRetry == 0)) }
+                    content: { .number("\($0.passedOnRetry)", dimmed: $0.passedOnRetry == 0) }
                 ),
             ],
             sort: $sort,

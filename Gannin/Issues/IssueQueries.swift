@@ -36,6 +36,15 @@ private struct RawIssueRecord: Decodable {
         let createdAt: Date?
         let status: String?
         let project: Project?
+        /// On a `SubIssueAddedEvent`; nil when the sub-issue isn't readable.
+        let subIssue: SubIssue?
+    }
+    struct SubIssue: Decodable {
+        let id: String
+        let number: Int
+        let title: String
+        let url: URL
+        let repository: Repository
     }
     struct PullRequest: Decodable {
         struct CommitNode: Decodable {
@@ -144,7 +153,7 @@ private struct RawIssueRecord: Decodable {
               ... on ProjectV2ItemStatusChangedEvent { createdAt status project { number title } }
               ... on AssignedEvent { createdAt }
               ... on ReopenedEvent { createdAt }
-              ... on SubIssueAddedEvent { createdAt }
+              ... on SubIssueAddedEvent { createdAt subIssue { id number title url repository { nameWithOwner } } }
             }
           }
           projectItems(first: 5) {
@@ -228,7 +237,14 @@ private struct RawIssueRecord: Decodable {
             },
             mentionedInPullRequests: mentionedPullRequests(issueRepo: repository.nameWithOwner),
             projectFields: (projectItems?.nodes ?? []).compactMap(\.value).map(\.model),
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            subIssuesAdded: events
+                .filter { $0.__typename == "SubIssueAddedEvent" }
+                .compactMap { event in
+                    guard let at = event.createdAt, let sub = event.subIssue else { return nil }
+                    return IssueSubIssueAdded(at: at, id: sub.id, number: sub.number, title: sub.title, url: sub.url, repo: sub.repository.nameWithOwner)
+                }
+                .sorted { $0.at < $1.at }
         )
     }
 

@@ -24,6 +24,10 @@ paths:
 ## Tabs
 - Insert a tab only through `insertionIndex` and walk them through `displayedTabs`, never `tabs` directly: `tabs` is the one stored order, and the groups (work, then reviews) are derived from it by `tabGroups`, so a writer that skips the helper leaves reviews among work. `SessionTabBar` likewise renders from `tabGroups`, with the group divider only when both groups are non-empty.
 
+## Per-session state
+- Keep a value that changes while a session works in a `PerSession` (`@ObservationIgnored let`), not a `[UUID: Value]` property: `@Observable` tracks the property, not the key, so one session's change re-runs every view that read any session's. `transcripts` and `states` are; the other per-session dictionaries still aren't.
+- Never iterate or filter a `PerSession`: it has no whole-collection read. Walk `sessions` and read each by ID.
+
 ## Wrap-up on close (`WrapUp.swift`)
 - Measure unpushed commits against the upstream, else `origin/<branch>`: a sandbox records no upstream. Read it with its own `SessionChanges`, whatever mode the pane is in (`WorktreeChanges.notPushed`).
 - Ask only for an issue's own session or a quick change's, and only while `isClaudeRunning` (claude or a helper, not its leftover shell). Never ask on Close Other Tabs.

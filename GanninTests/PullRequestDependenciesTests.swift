@@ -140,6 +140,52 @@ struct PullRequestDependenciesTests {
         #expect(order.map(\.key.number) == [9, 3, 5])
     }
 
+    @Test func aStackedPairGetsANoteEach() {
+        let notes = PullRequestDependencies.stackNotes([
+            item("acme/app", 2, head: "part-2", base: "part-1"),
+            item("acme/app", 1, head: "part-1"),
+        ])
+        #expect(notes[PRKey(repo: "acme/app", number: 2)] == "Merge after acme/app#1")
+        #expect(notes[PRKey(repo: "acme/app", number: 1)] == "Needed by acme/app#2")
+    }
+
+    @Test func aMiddlePRSaysWhatItWaitsForAndWhatWaitsForIt() {
+        let notes = PullRequestDependencies.stackNotes([
+            item("acme/app", 3, head: "c", base: "b"),
+            item("acme/app", 2, head: "b", base: "a"),
+            item("acme/app", 1, head: "a"),
+        ])
+        #expect(notes[PRKey(repo: "acme/app", number: 2)] == "Merge after acme/app#1. Needed by acme/app#3")
+    }
+
+    @Test func aPRInNoStackHasNoNote() {
+        let notes = PullRequestDependencies.stackNotes([item("acme/app", 1), item("acme/app", 2)])
+        #expect(notes.isEmpty)
+    }
+
+    @Test func aPRNamedButNotGivenHasNoNoteForIt() {
+        // Its state isn't known (it may have merged), so nothing is said.
+        let notes = PullRequestDependencies.stackNotes([item("acme/app", 2, body: "Depends on acme/api#9")])
+        #expect(notes.isEmpty)
+    }
+
+    @Test func aMergedPRIsNotWaitedFor() {
+        let notes = PullRequestDependencies.stackNotes([
+            item("acme/app", 2, body: "Depends on #1"),
+            item("acme/app", 1, state: "MERGED"),
+        ])
+        #expect(notes.isEmpty)
+    }
+
+    @Test func aWrittenDependencyBetweenReposGetsANoteEach() {
+        let notes = PullRequestDependencies.stackNotes([
+            item("acme/app", 2, body: "Depends on acme/api#1"),
+            item("acme/api", 1),
+        ])
+        #expect(notes[PRKey(repo: "acme/app", number: 2)] == "Merge after acme/api#1")
+        #expect(notes[PRKey(repo: "acme/api", number: 1)] == "Needed by acme/app#2")
+    }
+
     @Test func repoNamesCompareWithoutCase() {
         let order = PullRequestDependencies.order([
             item("Acme/App", 2, body: "Depends on acme/app#1"),

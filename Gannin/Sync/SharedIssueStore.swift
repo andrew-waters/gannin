@@ -78,6 +78,8 @@ nonisolated struct HistoryIssueExtras: Codable, Hashable, Sendable {
     let linkedPullRequests: [IssueLinkedPullRequest]
     let mentionedInPullRequests: [IssueLinkedPullRequest]?
     var projectFields: [IssueProjectFields]
+    /// Nil on an issue stored before the sub-issues were kept.
+    var subIssuesAdded: [IssueSubIssueAdded]? = nil
 }
 
 /// What only the work log fetch reads, kept beside the core.
@@ -447,7 +449,7 @@ nonisolated extension StoredIssue {
             stateReason: record.stateReason, statusChanges: record.statusChanges, assignedAt: record.assignedAt,
             reopenedAt: record.reopenedAt, subIssuesAddedAt: record.subIssuesAddedAt,
             linkedPullRequests: record.linkedPullRequests, mentionedInPullRequests: record.mentionedInPullRequests,
-            projectFields: record.projectFields
+            projectFields: record.projectFields, subIssuesAdded: record.subIssuesAdded
         )
     }
 
@@ -462,7 +464,7 @@ nonisolated extension StoredIssue {
             statusChanges: history.statusChanges, assignedAt: history.assignedAt, reopenedAt: history.reopenedAt,
             subIssuesAddedAt: history.subIssuesAddedAt, linkedPullRequests: history.linkedPullRequests,
             mentionedInPullRequests: history.mentionedInPullRequests, projectFields: history.projectFields,
-            updatedAt: history.updatedAt
+            updatedAt: history.updatedAt, subIssuesAdded: history.subIssuesAdded
         )
     }
 }

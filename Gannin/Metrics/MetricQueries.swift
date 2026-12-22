@@ -119,7 +119,7 @@ extension GitHubAPI {
     }
 }
 
-extension Calendar {
+nonisolated extension Calendar {
     /// Weeks start on Monday for every metric bucket.
     static let metrics: Calendar = {
         var calendar = Calendar(identifier: .iso8601)

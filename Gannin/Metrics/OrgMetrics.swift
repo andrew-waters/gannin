@@ -24,7 +24,7 @@ nonisolated struct DurationStat: Hashable {
 
 /// A stage across PRs: its median overall, and how often and how long it
 /// takes when it happens at all (rework, say, is zero for most PRs).
-struct StageSummary: Hashable {
+nonisolated struct StageSummary: Hashable {
     /// Anything under a minute counts as not happening.
     static let threshold: TimeInterval = 60
 
@@ -45,7 +45,7 @@ struct StageSummary: Hashable {
 }
 
 /// The four stages cycle time is split into, in order.
-enum CycleStage: String, CaseIterable, Identifiable {
+nonisolated enum CycleStage: String, CaseIterable, Identifiable {
     case coding = "Coding"
     case waiting = "Waiting for review"
     case rework = "Rework"
@@ -63,7 +63,7 @@ enum CycleStage: String, CaseIterable, Identifiable {
     }
 }
 
-extension MetricPullRequest {
+nonisolated extension MetricPullRequest {
     /// Cycle time runs from the earlier of first commit and PR creation.
     var startedAt: Date { min(firstCommitAt ?? createdAt, createdAt) }
 
@@ -87,7 +87,7 @@ extension MetricPullRequest {
     }
 }
 
-struct WeekMetrics: Identifiable, Hashable {
+nonisolated struct WeekMetrics: Identifiable, Hashable {
     let start: Date
     let opened: Int?
     let merged: Int
@@ -145,7 +145,7 @@ nonisolated struct PullRequestSizes: Hashable {
 /// author, merge date, lines and files changed, and the ID and URL for its
 /// hide and open actions) except `reviewableAt`, which an outcome needs for
 /// `waitingFrom`.
-struct MetricPullRequestSummary: Identifiable, Hashable {
+nonisolated struct MetricPullRequestSummary: Identifiable, Hashable {
     let id: String
     let number: Int
     let title: String
@@ -173,12 +173,12 @@ struct MetricPullRequestSummary: Identifiable, Hashable {
     }
 }
 
-extension MetricPullRequest {
+nonisolated extension MetricPullRequest {
     var summary: MetricPullRequestSummary { MetricPullRequestSummary(self) }
 }
 
 /// One review request on a merged PR and how (or whether) it was answered.
-struct ReviewRequestOutcome: Identifiable, Hashable {
+nonisolated struct ReviewRequestOutcome: Identifiable, Hashable {
     /// Not looked up in `OrgMetrics.pullRequest(id:)`: with a team selected,
     /// the PR's author can be outside it while the reviewer is in it.
     let pr: MetricPullRequestSummary
@@ -199,7 +199,7 @@ struct ReviewRequestOutcome: Identifiable, Hashable {
 }
 
 /// An open PR currently waiting on someone's review.
-struct PendingReview: Identifiable, Hashable {
+nonisolated struct PendingReview: Identifiable, Hashable {
     let pr: PullRequest
     let login: String
     let since: Date
@@ -239,7 +239,7 @@ nonisolated struct RepoMetrics: Identifiable, Hashable {
 
 /// The headline numbers for a span, to compare the window with the period
 /// before it.
-struct DeliverySummary: Hashable {
+nonisolated struct DeliverySummary: Hashable {
     let merged: Int
     let cycleTime: DurationStat
     let timeToFirstReview: DurationStat
@@ -266,7 +266,7 @@ struct DeliverySummary: Hashable {
 }
 
 /// PR sizes in a span: lines added and deleted.
-struct SizeStat: Hashable {
+nonisolated struct SizeStat: Hashable {
     /// Lines changed above which a PR counts as large.
     static let largeLines = 400
 
@@ -314,7 +314,7 @@ struct SizeStat: Hashable {
     }
 }
 
-extension MetricPullRequest {
+nonisolated extension MetricPullRequest {
     var size: Int { additions + deletions }
 
     /// A large PR approved quickly with no changes asked for, or merged
@@ -329,7 +329,7 @@ extension MetricPullRequest {
 }
 
 /// A repo's large PRs and how many were rushed through review.
-struct RepoRisk: Identifiable, Hashable {
+nonisolated struct RepoRisk: Identifiable, Hashable {
     let repo: String
     let large: Int
     let rushed: [MetricPullRequest]
@@ -340,7 +340,7 @@ struct RepoRisk: Identifiable, Hashable {
 
 /// Metrics for one window over an org's merged-PR history, optionally
 /// scoped to a team. Bot-authored PRs are left out.
-struct OrgMetrics {
+nonisolated struct OrgMetrics {
     let window: MetricsWindow
     let interval: DateInterval
     let windowStart: Date
@@ -638,7 +638,7 @@ struct OrgMetrics {
     }
 }
 
-extension TimeInterval {
+nonisolated extension TimeInterval {
     /// Compact duration: seconds under a minute, minutes under an hour,
     /// hours under two days, else days.
     var compactDuration: String {

@@ -3,7 +3,7 @@ import Foundation
 /// The org's harness: a repo of plans, requirements, findings and skills
 /// kept beside the code, read from GitHub so
 /// everyone in the org sees the same documents.
-struct HarnessConfig: Codable, Hashable {
+nonisolated struct HarnessConfig: Codable, Hashable {
     /// `owner/name`.
     var repo: String
     /// The branch the harness is read from; nil for the repo's default.

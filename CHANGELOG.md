@@ -10,6 +10,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 ## [Unreleased]
 
 ### Added
+- The Inbox marks a PR that is stacked with another PR in it with a stack icon after its title; hover it for the PRs it merges after and the ones that merge after it. It reads the PR's branches and its "Depends on", "Blocked by" or "Needs" lines, and leaves out a PR it names that isn't in the Inbox, since that one may have merged. The Inbox now asks GitHub for each of its PRs' branches and description once, as it does for their checks
 - A review's button row has **Review Stack**, beside Explain, so a PR already being reviewed can be reviewed with the PRs it's stacked with without going back to its drawer. The review that's open is kept as it is
 - **Review Stack** on a PR's drawer, window and right-click menu reviews it with the PRs it's stacked with. It finds what the PR needs merged first and what needs it (PRs stacked on its branch, and PRs whose description names it), shows them in merge order to untick, then reviews the ticked ones in that order, each starting once the one before has a result and told the stack and what the earlier reviews found. Merged and closed PRs are shown but not followed, and nothing is posted to GitHub
 - A session's PRs pane lists its pull requests in merge order and shows **Merge after** on an open PR that needs others merged first, read from a PR stacked on another's branch in the same repo or a "Depends on", "Blocked by" or "Needs" line (or a "Dependencies" list) in its description. Work sessions are now told to write that line when a PR needs another
@@ -18,13 +19,18 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Harness › Workflows offers **Rounds** for a reviewer step in a `local` stage, from 1 to 5, and its card shows them (three when the step sets none). A step set to 1 round keeps 1 instead of reading as unset, which means three. A finding holds the push only while some local reviewer has a round left after the current one, so a lone reviewer with 1 round sends the session its findings without holding the push
 
 ### Changed
+- The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.
 - Changing an issue's labels, assignees, status or board fields now redraws only the pages showing that org's issues or that board, not every issue and board page, so the change shows straight away on large orgs.
 - Avatars are downloaded at the size they're shown (twice it, for Retina) instead of GitHub's 460px original, which cuts memory and network use on pages with many people.
 - Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.
 
 ### Fixed
+- A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push (not `main` or `master`, and the newest four) and searches GitHub for each one.
+- A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included.
+- An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh
 - The Overview's attention list (Act now, Today, Keep an eye on) finds the workflows that are red on their default branch without working out every Actions insight each time the page redraws, which shortens the pause when its rows change.
 - The REST response cache (kept so an unchanged request costs nothing against GitHub's REST budget) now stores each response in storage sized to its length, so the memory it holds matches the 20 MB limit it counts against.
+- A comment you add to a PR review on a line that a later push removes from the diff no longer blocks posting. It's shown at the top of its file as one that won't be posted, with the button to remove it, and is left out of what Post Review sends
 
 ## [0.0.7] - 2026-12-02
 

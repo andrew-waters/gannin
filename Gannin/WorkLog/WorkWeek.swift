@@ -3,7 +3,7 @@ import SwiftUI
 /// Working days and hours, in each person's own time: the org's, or a
 /// person's own pattern (part time, or different hours on some days). The
 /// work log shades the days off, and the punchcards count what falls outside.
-struct WorkWeek: Codable, Hashable {
+nonisolated struct WorkWeek: Codable, Hashable {
     /// Hours of one day, `[start, end)`.
     struct Hours: Codable, Hashable {
         var start: Int

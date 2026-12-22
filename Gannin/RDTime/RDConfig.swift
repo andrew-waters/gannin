@@ -10,7 +10,7 @@ import Foundation
 
 /// A project's R&D settings. Every field is optional so older files still
 /// decode, and a missing one is its default.
-struct RDConfig: Codable, Hashable {
+nonisolated struct RDConfig: Codable, Hashable {
     /// What the work is called here, "R&D" unless set.
     var name: String?
     /// Which issues count, before any marked by hand.
@@ -59,7 +59,7 @@ struct RDConfig: Codable, Hashable {
 
 /// How a project says which issues count as R&D. Rule-based marking comes
 /// from investment categories, whose rules already match issues.
-enum RDQualification: Codable, Hashable {
+nonisolated enum RDQualification: Codable, Hashable {
     /// Only issues marked by hand.
     case byHand
     /// Issues in any of these investment categories.
@@ -97,7 +97,7 @@ enum RDQualification: Codable, Hashable {
 }
 
 /// An issue marked by hand: whether it counts, how much of it, and why.
-struct RDMark: Codable, Hashable {
+nonisolated struct RDMark: Codable, Hashable {
     var counts: Bool
     /// The part of it that's R&D, 0 to 1; nil for all of it.
     var share: Double?
@@ -142,7 +142,7 @@ enum RDTimeSource: String, Codable, CaseIterable, Identifiable {
 }
 
 /// How activity becomes time.
-struct RDActivityOptions: Codable, Hashable {
+nonisolated struct RDActivityOptions: Codable, Hashable {
     enum Weighting: String, Codable, CaseIterable, Identifiable {
         /// Each issue touched that day gets the same share.
         case even
