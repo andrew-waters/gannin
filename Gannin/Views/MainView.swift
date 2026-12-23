@@ -181,6 +181,24 @@ enum IssueList: String, CaseIterable {
     }
 }
 
+/// What a drill-in page's `ActionsMetrics` is built from. The history is too
+/// large to compare, so its store's revision stands in for it, and the
+/// metrics read the current time, so the key moves on once an hour.
+private struct ActionsKey: Equatable {
+    var org: String
+    var windowDays: Int
+    var config: OrgConfig
+    var hour: Int
+    var actionsRevision: Int
+}
+
+/// `ActionsKey` plus the PR histories `PullRequestCIMetrics` also reads.
+private struct CIKey: Equatable {
+    var actions: ActionsKey
+    var metricsRevision: Int
+    var pullRequestsRevision: Int
+}
+
 struct MainView: View {
     @Environment(OrgStore.self) private var orgs
     @Environment(HiddenStore.self) private var hidden
@@ -763,6 +781,9 @@ private struct PageStack: View {
     /// New Issue, while its sheet is open.
     @State private var newIssue: NewIssueContext?
     @State private var stackID = UUID()
+    /// The drill-in pages' CI numbers, kept while their inputs are unchanged.
+    @State private var actionsMemo = Memo<ActionsKey, ActionsMetrics?>()
+    @State private var ciMemo = Memo<CIKey, PullRequestCIMetrics?>()
 
     var body: some View {
         Group {
@@ -1205,16 +1226,31 @@ private struct PageStack: View {
 
     // MARK: Pages
 
+    private var actionsKey: ActionsKey {
+        ActionsKey(
+            org: org, windowDays: windowDays, config: configs.config(for: org), hour: WindowModel.Inputs.hour(),
+            actionsRevision: actionsStore.revision
+        )
+    }
+
+    /// Built once per change of its key, not on every read: a drill-in page
+    /// reads this each time `MainView`'s body runs.
     private var actions: ActionsMetrics? {
-        actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: windowDays), config: configs.config(for: org)) }
+        let key = actionsKey
+        return actionsMemo.value(for: key) {
+            actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: key.windowDays), config: key.config) }
+        }
     }
 
     private var pullRequestCI: PullRequestCIMetrics? {
-        actionsStore.history(for: org).map {
-            PullRequestCIMetrics(
-                history: $0, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                open: orgs.openPullRequests(for: org), window: MetricsWindow(code: windowDays), config: configs.config(for: org)
-            )
+        let key = CIKey(actions: actionsKey, metricsRevision: metricsStore.revision, pullRequestsRevision: orgs.revision(for: org))
+        return ciMemo.value(for: key) {
+            actionsStore.history(for: org).map {
+                PullRequestCIMetrics(
+                    history: $0, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
+                    open: orgs.openPullRequests(for: org), window: MetricsWindow(code: key.actions.windowDays), config: key.actions.config
+                )
+            }
         }
     }
 
