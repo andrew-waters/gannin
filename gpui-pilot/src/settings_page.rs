@@ -1795,6 +1795,10 @@ impl SettingsPage {
                 overridden, active_windows
             )
         };
+        let trigger = sched.settings.re_review_trigger;
+        let settle = sched.settings.re_review_settle_seconds;
+        let finish_outside = sched.settings.re_review_finish_outside_window;
+        let max_rounds = sched.settings.re_review_max_rounds;
         div()
             .flex()
             .flex_col()
@@ -1803,7 +1807,7 @@ impl SettingsPage {
             .pb_4()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Review Auto-Approve"))
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Review Auto-Approve & Re-Review"))
             .child(div().text_sm().text_color(theme.secondary).child(
                 "Maximum merge risk level that unattended reviews may approve automatically after finishing. Unmet acceptance criteria and changes to agent instruction files (CLAUDE.md, AGENTS.md, etc.) still post as comments.",
             ))
@@ -1828,6 +1832,91 @@ impl SettingsPage {
             )
             .child(div().text_xs().text_color(theme.secondary).child(desc))
             .child(div().text_xs().text_color(theme.tertiary).child(window_note))
+            .child(div().mt_1().h(px(1.)).bg(theme.border))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Multi-Round Auto Re-Review"))
+            .child(div().text_xs().text_color(theme.secondary).child(
+                "When an unattended review posts a comment or requests changes, automatically re-review follow-up revisions until the PR is ready to approve.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(140.)).flex_none().text_sm().text_color(theme.secondary).child("Re-review trigger"))
+                    .children(crate::schedule::ReReviewTrigger::ALL.into_iter().enumerate().map(|(i, mode)| {
+                        let on = trigger == mode;
+                        Self::button(format!("rereview-trigger-{i}"), mode.label(), on, theme)
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(mode.description().into())).into())
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                let mut sched = crate::schedule::Schedule::load();
+                                sched.settings.re_review_trigger = mode;
+                                sched.save();
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.secondary).child(trigger.description()))
+            .when(trigger != crate::schedule::ReReviewTrigger::Off, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(140.)).flex_none().text_sm().text_color(theme.secondary).child("Settle timeout"))
+                        .children([(0_u64, "Instant"), (30, "30s"), (60, "60s"), (120, "2 min"), (300, "5 min")].into_iter().enumerate().map(|(i, (secs, label))| {
+                            let on = settle == secs;
+                            Self::button(format!("rereview-settle-{i}"), label, on, theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                let mut sched = crate::schedule::Schedule::load();
+                                sched.settings.re_review_settle_seconds = secs;
+                                sched.save();
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(140.)).flex_none().text_sm().text_color(theme.secondary).child("Window boundary"))
+                        .child(Self::button("rereview-always-finish", "Always finish PR", finish_outside, theme).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut sched = crate::schedule::Schedule::load();
+                            sched.settings.re_review_finish_outside_window = true;
+                            sched.save();
+                            cx.notify();
+                        })))
+                        .child(Self::button("rereview-window-only", "Window hours only", !finish_outside, theme).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut sched = crate::schedule::Schedule::load();
+                            sched.settings.re_review_finish_outside_window = false;
+                            sched.save();
+                            cx.notify();
+                        }))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(140.)).flex_none().text_sm().text_color(theme.secondary).child("Max rounds"))
+                        .children([(3_u32, "3"), (5, "5"), (10, "10"), (0, "Unlimited")].into_iter().enumerate().map(|(i, (rounds, label))| {
+                            let on = max_rounds == rounds;
+                            Self::button(format!("rereview-max-{i}"), label, on, theme).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                let mut sched = crate::schedule::Schedule::load();
+                                sched.settings.re_review_max_rounds = rounds;
+                                sched.save();
+                                cx.notify();
+                            }))
+                        })),
+                )
+            })
     }
 
     fn agent_section(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

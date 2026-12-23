@@ -500,15 +500,43 @@ fn cache_path(org: &str) -> PathBuf {
     crate::cache::path(crate::cache::Kind::PullRequests, org)
 }
 
-pub(crate) fn load(org: &str) -> Result<Vec<PrItem>, String> {
-    // Nothing synced yet (a fresh install) is an empty cache, not an error.
-    let bytes = match std::fs::read(cache_path(org)) {
+type PrCacheEntry = (Option<std::time::SystemTime>, u64, Arc<Vec<PrItem>>);
+
+static PR_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PrCacheEntry>>> = std::sync::OnceLock::new();
+
+/// Loads `org`'s PR cache, returning a shared `Arc` from memory when the cache
+/// file's `(mtime, size)` hasn't changed since the last parse.
+pub(crate) fn load_cached(org: &str) -> Result<Arc<Vec<PrItem>>, String> {
+    let path = cache_path(org);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(Vec::new())),
+        Err(e) => return Err(e.to_string()),
+    };
+    let stamp = (meta.modified().ok(), meta.len());
+    let cache = PR_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((mtime, len, items)) = guard.get(org) {
+            if *mtime == stamp.0 && *len == stamp.1 {
+                return Ok(Arc::clone(items));
+            }
+        }
+    }
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(Vec::new())),
         Err(e) => return Err(e.to_string()),
     };
     let file: File = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(file.pull_requests.into_values().filter_map(PrItem::from).collect())
+    let items: Arc<Vec<PrItem>> = Arc::new(file.pull_requests.into_values().filter_map(PrItem::from).collect());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(org.to_string(), (stamp.0, stamp.1, Arc::clone(&items)));
+    }
+    Ok(items)
+}
+
+pub(crate) fn load(org: &str) -> Result<Vec<PrItem>, String> {
+    load_cached(org).map(|items| (*items).clone())
 }
 
 // MARK: - Filters

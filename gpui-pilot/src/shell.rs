@@ -3104,9 +3104,11 @@ impl Workspace {
                     None => {}
                 }
             }
-            // Review windows: one more review of a PR asked of you whose harness
-            // has an active review window now, up to the number at once.
+            // Review windows: first drive follow-up rounds on PRs already in
+            // auto-review (continuing outside window hours when configured),
+            // then fill any remaining review-window slots with new PRs.
             let active_windows: Vec<crate::schedule::ReviewWindow> = sched.windows_now(chrono::Local::now()).into_iter().cloned().collect();
+            self.process_auto_re_reviews(&sched.settings, &active_windows, window, cx);
             if !active_windows.is_empty() {
                 self.fill_review_window(sched.settings.reviews_at_once, gap, &active_windows, window, cx);
             }
@@ -3274,6 +3276,235 @@ impl Workspace {
     /// Starts one review of an open PR where you're a requested reviewer,
     /// none has been started, and its harness has an active review window,
     /// while fewer than `at_once` are running.
+    /// Drives automatic follow-up revision rounds for unattended auto-post PR
+    /// reviews (both open review tabs and closed launches whose PR updated)
+    /// until approved, merged/closed, or the configured round cap is reached.
+    fn process_auto_re_reviews(
+        &mut self,
+        settings: &crate::schedule::Settings,
+        active_windows: &[crate::schedule::ReviewWindow],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::review_panel::{load_auto_post_state, AutoReReviewAction};
+        use crate::schedule::ReReviewTrigger;
+        if settings.paused_all || settings.re_review_trigger == ReReviewTrigger::Off {
+            return;
+        }
+        let counts = |sessions: &[Entity<SessionPage>], cx: &App| {
+            sessions.iter().filter(|s| s.read(cx).is_active_unattended_review(cx)).count()
+        };
+        let own = window.window_handle();
+        let other_windows: Vec<gpui::WindowHandle<Workspace>> = cx
+            .windows()
+            .into_iter()
+            .filter(|h| *h != own)
+            .filter_map(|h| h.downcast::<Workspace>())
+            .collect();
+        let others_running: usize = other_windows
+            .iter()
+            .filter_map(|h| h.read(cx).ok().map(|ws| counts(&ws.sessions, cx)))
+            .sum();
+        let mut running = counts(&self.sessions, cx) + others_running;
+        if running >= settings.reviews_at_once {
+            return;
+        }
+
+        // 1. Check open review tabs in this window first.
+        let mut open_subject_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut local_reopen: Vec<(usize, crate::launch::Launch)> = Vec::new();
+        let sessions = self.sessions.clone();
+        for sess in &sessions {
+            let (subject_id, review, launch, tab_idx) = {
+                let s = sess.read(cx);
+                let sid = s.launch.as_ref().and_then(|l| l.subject.as_ref().map(|sub| sub.id.clone()));
+                let idx = self.tabs.iter().position(|t| t.nav == Nav::Session(s.id));
+                (sid, s.review(), s.launch.clone(), idx)
+            };
+            if let Some(sid) = subject_id {
+                open_subject_ids.insert(sid);
+            }
+            if running >= settings.reviews_at_once {
+                continue;
+            }
+            let Some(review) = review else { continue };
+            let (action, exited) = {
+                let r = review.read(cx);
+                let in_win = r
+                    .harness_repo()
+                    .as_deref()
+                    .is_some_and(|h| crate::schedule::ReviewWindow::pick(active_windows, h).is_some());
+                (r.auto_re_review_action(in_win, settings), r.is_live_exited())
+            };
+            let note = match action {
+                AutoReReviewAction::Wait(secs) => Some(format!("Auto re-review in {secs}s")),
+                AutoReReviewAction::MaxRoundsReached(n) => Some(format!("Auto re-review cap reached ({n} rounds)")),
+                _ => None,
+            };
+            review.update(cx, |r, cx| r.set_auto_rereview_note(note, cx));
+            if action == AutoReReviewAction::Trigger {
+                if !exited {
+                    if review.update(cx, |r, cx| r.trigger_auto_re_review(window, cx)) {
+                        running += 1;
+                    }
+                } else if let (Some(idx), Some(launch)) = (tab_idx, launch) {
+                    local_reopen.push((idx, launch));
+                    running += 1;
+                }
+            }
+        }
+        // Resume any open-but-exited review tabs in place (from highest index down).
+        local_reopen.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+        for (idx, launch) in local_reopen {
+            self.remove_tab(idx, cx);
+            let folder = launch.harness_path.clone();
+            let kind = Kind::from_provider(launch.provider);
+            self.open_session_at(kind, folder, Some(launch), None, None, Some(idx), window, cx);
+        }
+
+        // 2. Collect open review subject IDs from other windows & trigger any ready live tabs there.
+        let mut trigger_in_other: Vec<gpui::WindowHandle<Workspace>> = Vec::new();
+        for other in &other_windows {
+            if let Ok(ws) = other.read(cx) {
+                for sess in &ws.sessions {
+                    let s = sess.read(cx);
+                    if let Some(sid) = s.launch.as_ref().and_then(|l| l.subject.as_ref().map(|sub| sub.id.clone())) {
+                        open_subject_ids.insert(sid);
+                    }
+                    if running < settings.reviews_at_once {
+                        if let Some(review) = s.review() {
+                            let r = review.read(cx);
+                            let in_win = r
+                                .harness_repo()
+                                .as_deref()
+                                .is_some_and(|h| crate::schedule::ReviewWindow::pick(active_windows, h).is_some());
+                            if r.auto_re_review_action(in_win, settings) == AutoReReviewAction::Trigger && !r.is_live_exited() {
+                                trigger_in_other.push(*other);
+                                running += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !trigger_in_other.is_empty() {
+            let settings_copy = settings.clone();
+            let active_copy = active_windows.to_vec();
+            cx.defer(move |cx| {
+                for other in trigger_in_other {
+                    let _ = other.update(cx, |ws, win, cx| {
+                        for sess in ws.sessions.clone() {
+                            if let Some(review) = sess.read(cx).review() {
+                                let in_win = review
+                                    .read(cx)
+                                    .harness_repo()
+                                    .as_deref()
+                                    .is_some_and(|h| crate::schedule::ReviewWindow::pick(&active_copy, h).is_some());
+                                if review.read(cx).auto_re_review_action(in_win, &settings_copy) == AutoReReviewAction::Trigger {
+                                    if review.update(cx, |r, cx| r.trigger_auto_re_review(win, cx)) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        if running >= settings.reviews_at_once {
+            return;
+        }
+
+        // 3. Re-open a closed auto-post review launch whose PR has updated since
+        //    its last non-approved round — run off the main thread so scanning
+        //    saved launches and loading PR caches never stalls the UI.
+        static REOPEN_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if REOPEN_SCAN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let fallback_viewer = crate::auth::saved_viewer().map(|v| v.login);
+        let me = self.viewer.as_ref().map(|v| v.login.clone()).or(fallback_viewer);
+        let settings_bg = settings.clone();
+        let active_bg = active_windows.to_vec();
+        let here = self.window_handle.and_then(|h| h.downcast::<Workspace>());
+        cx.spawn(async move |this, cx| {
+            let candidate = cx
+                .background_executor()
+                .spawn(async move {
+                    let now = chrono::Utc::now();
+                    let settle = chrono::Duration::seconds(settings_bg.re_review_settle_seconds as i64);
+                    let mut prs_by_org: std::collections::HashMap<String, Option<std::sync::Arc<Vec<PrItem>>>> =
+                        std::collections::HashMap::new();
+                    let found = crate::launch::saved().into_iter().find(|launch| {
+                        if launch.flow != crate::launch::Flow::Review {
+                            return false;
+                        }
+                        let Some(subject) = launch.subject.as_ref() else { return false };
+                        if open_subject_ids.contains(&subject.id) {
+                            return false;
+                        }
+                        let dir = launch.dir();
+                        if !dir.join("auto-post").exists() {
+                            return false;
+                        }
+                        let state = load_auto_post_state(&dir);
+                        if state.rounds == 0 || state.last_event.as_deref() == Some("APPROVE") {
+                            return false;
+                        }
+                        if settings_bg.re_review_max_rounds > 0 && state.rounds >= settings_bg.re_review_max_rounds {
+                            return false;
+                        }
+                        let in_win = crate::schedule::ReviewWindow::pick(&active_bg, &launch.harness_repo).is_some();
+                        if !settings_bg.re_review_finish_outside_window && !in_win {
+                            return false;
+                        }
+                        let prs = prs_by_org
+                            .entry(launch.org.clone())
+                            .or_insert_with(|| crate::prs::load_cached(&launch.org).ok());
+                        let Some(prs) = prs.as_ref() else { return false };
+                        let Some(pr) = prs.iter().find(|p| p.id == subject.id) else { return false };
+                        if pr.state != PrState::Open || pr.draft {
+                            return false;
+                        }
+                        match settings_bg.re_review_trigger {
+                            ReReviewTrigger::OnNewCommits => {
+                                let latest_commit = pr.last_commit_at.unwrap_or(pr.updated_at);
+                                let newer = state.last_posted_at.is_some_and(|posted| latest_commit > posted);
+                                newer && now.signed_duration_since(latest_commit) >= settle
+                            }
+                            ReReviewTrigger::OnReRequest => {
+                                let requested = me
+                                    .as_deref()
+                                    .is_some_and(|m| pr.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(m)));
+                                requested && now.signed_duration_since(pr.updated_at) >= settle
+                            }
+                            ReReviewTrigger::Off => false,
+                        }
+                    });
+                    REOPEN_SCAN.store(false, std::sync::atomic::Ordering::SeqCst);
+                    found
+                })
+                .await;
+            let Some(launch) = candidate else { return };
+            let target = this
+                .update(cx, |ws, cx| {
+                    let repo = launch.subject.as_ref().map(|s| s.repo.as_str()).unwrap_or("");
+                    ws.review_target(repo, cx).map(|(t, _)| t).flatten()
+                })
+                .ok()
+                .flatten()
+                .or(here);
+            let Some(target) = target else { return };
+            let _ = target.update(cx, |workspace, window, cx| {
+                let folder = launch.harness_path.clone();
+                let kind = Kind::from_provider(launch.provider);
+                workspace.open_session(kind, folder, Some(launch), window, cx);
+            });
+        })
+        .detach();
+    }
+
     fn fill_review_window(&mut self, at_once: usize, gap: u32, windows: &[crate::schedule::ReviewWindow], window: &mut Window, cx: &mut Context<Self>) {
         // Check every org currently open across all windows (preferring server windows).
         let mut orgs: Vec<(String, String)> = Vec::new();
@@ -3317,8 +3548,8 @@ impl Workspace {
         }
         let reviewed: Vec<String> = crate::launch::saved().into_iter().filter(|l| l.flow == crate::launch::Flow::Review).filter_map(|l| l.subject.map(|s| s.id)).collect();
         let next = orgs.into_iter().find_map(|(org, me)| {
-            let prs = crate::prs::load(&org).ok()?;
-            prs.into_iter().find_map(|p| {
+            let prs = crate::prs::load_cached(&org).ok()?;
+            prs.iter().find_map(|p| {
                 if p.state != PrState::Open || p.draft || reviewed.contains(&p.id) || !p.reviewers.iter().any(|r| r.requested && r.login.eq_ignore_ascii_case(&me)) {
                     return None;
                 }
@@ -3327,7 +3558,7 @@ impl Workspace {
                 if !win.allows_pr(p.author_is_bot, p.author.as_deref()) {
                     return None;
                 }
-                Some((p, target, win.provider, win.model.clone(), win.id.clone()))
+                Some((p.clone(), target, win.provider, win.model.clone(), win.id.clone()))
             })
         });
         // In the window that suits it (a server's, where its harness is
@@ -9986,13 +10217,14 @@ impl Workspace {
             return page.read(cx).prs_by_number(number, repo);
         }
         let Some(org) = self.org.as_deref() else { return Vec::new() };
-        let Ok(prs) = crate::prs::load(org) else { return Vec::new() };
+        let Ok(prs) = crate::prs::load_cached(org) else { return Vec::new() };
         let mut matches: Vec<PrItem> = prs
-            .into_iter()
+            .iter()
             .filter(|pr| {
                 pr.number == number
                     && repo.is_none_or(|r| pr.repo.eq_ignore_ascii_case(r) || pr.repo_name.eq_ignore_ascii_case(r))
             })
+            .cloned()
             .collect();
         matches.sort_by_key(|p| (p.state != PrState::Open, p.repo.clone()));
         matches
@@ -10005,7 +10237,7 @@ impl Workspace {
             return page.read(cx).search_prs(query, repo);
         }
         let Some(org) = self.org.as_deref() else { return Vec::new() };
-        let Ok(prs) = crate::prs::load(org) else { return Vec::new() };
+        let Ok(prs) = crate::prs::load_cached(org) else { return Vec::new() };
         crate::prs::search_items(&prs, query, repo)
     }
 
@@ -10022,8 +10254,12 @@ impl Workspace {
                 (p.people(), p.open_pr_summaries(me, 35))
             }
             None => {
-                let cached = self.org.as_deref().and_then(|o| crate::prs::load(o).ok()).unwrap_or_default();
-                for pr in &cached {
+                let cached = self
+                    .org
+                    .as_deref()
+                    .and_then(|o| crate::prs::load_cached(o).ok())
+                    .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
+                for pr in cached.iter() {
                     repo_set.insert(pr.repo.clone());
                 }
                 let people: Vec<(String, String)> = cached

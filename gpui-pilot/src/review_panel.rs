@@ -230,6 +230,18 @@ pub struct ReviewPanel {
     /// its time): set by the first check after a result that finds no new
     /// commits, kept in the session's folder.
     reviewed_head: Option<(String, Option<chrono::DateTime<chrono::Utc>>)>,
+    /// Cached `auto-post` flag and multi-round state so `render()` never hits disk.
+    auto_post: bool,
+    auto_post_state: AutoPostState,
+    auto_rereview_note: Option<String>,
+    /// True while an `auto_post` request is in flight so concurrent polls don't double-post.
+    auto_posting: bool,
+    /// When the current changed PR state (`head:re_requested`) was first spotted,
+    /// for enforcing `re_review_settle_seconds`.
+    changes_first_seen: Option<(String, Instant)>,
+    /// Signature (`head:rounds`) of the last automatic `Review Again` we fired,
+    /// preventing duplicate triggers on the same revision.
+    auto_rereview_key: Option<String>,
     /// The Post sheet: whether the body shows as its text to edit rather
     /// than as GitHub draws it, and which folded sections are open.
     editing_body: bool,
@@ -453,6 +465,8 @@ impl ReviewPanel {
         let shortcuts = Self::shortcut_bar(Some((&launch.org, &launch.harness_repo)), window, cx);
         let provider = launch.provider;
         let pr_state = launch.dir().join("merged").exists().then(|| "MERGED".to_string());
+        let auto_post = launch.dir().join("auto-post").exists();
+        let auto_post_state = if auto_post { load_auto_post_state(&launch.dir()) } else { AutoPostState::default() };
         Self {
             focus: cx.focus_handle(),
             posted,
@@ -470,6 +484,12 @@ impl ReviewPanel {
             plans: Vec::new(),
             author: None,
             reviewed_head,
+            auto_post,
+            auto_post_state,
+            auto_rereview_note: None,
+            auto_posting: false,
+            changes_first_seen: None,
+            auto_rereview_key: None,
             editing_body: false,
             open_details: HashSet::new(),
             resumable: false,
@@ -535,6 +555,12 @@ impl ReviewPanel {
             plans: Vec::new(),
             author: None,
             reviewed_head: None,
+            auto_post: false,
+            auto_post_state: AutoPostState::default(),
+            auto_rereview_note: None,
+            auto_posting: false,
+            changes_first_seen: None,
+            auto_rereview_key: None,
             editing_body: false,
             open_details: HashSet::new(),
             resumable: false,
@@ -668,11 +694,7 @@ impl ReviewPanel {
         if self.result.is_none() {
             return false;
         }
-        let auto_post = match &self.source {
-            Source::Live { launch, .. } => launch.dir().join("auto-post").exists(),
-            _ => false,
-        };
-        !auto_post || self.posted_latest().is_some() || self.record_note.is_some()
+        !self.auto_post || self.posted_latest().is_some() || self.record_note.is_some()
     }
 
     fn working(&self) -> bool {
@@ -956,7 +978,15 @@ impl ReviewPanel {
         cx.spawn(async move |this, cx| {
             let found = if preview {
                 cx.background_executor().timer(Duration::from_millis(800)).await;
-                Ok(review::Changes { state: "OPEN".into(), new_commits: 2, head: "preview-head".into(), new_comments: 1, mine: None })
+                Ok(review::Changes {
+                    state: "OPEN".into(),
+                    new_commits: 2,
+                    head: "preview-head".into(),
+                    new_comments: 1,
+                    mine: None,
+                    re_requested: false,
+                    draft: false,
+                })
             } else {
                 cx.background_executor()
                     .spawn(async move {
@@ -1138,7 +1168,21 @@ impl ReviewPanel {
                         this.remember_head(changes.head.clone());
                     }
                     let before = this.commits_since();
-                    let moved = this.watched.as_ref().is_none_or(|(_, c)| c.head != changes.head || c.state != changes.state || c.new_commits != changes.new_commits);
+                    let moved = this.watched.as_ref().is_none_or(|(_, c)| {
+                        c.head != changes.head
+                            || c.state != changes.state
+                            || c.new_commits != changes.new_commits
+                            || c.re_requested != changes.re_requested
+                            || c.draft != changes.draft
+                    });
+                    if changes.new_commits > 0 || changes.re_requested {
+                        let sig = format!("{}:{}", changes.head, changes.re_requested);
+                        if this.changes_first_seen.as_ref().is_none_or(|(prev, _)| *prev != sig) {
+                            this.changes_first_seen = Some((sig, Instant::now()));
+                        }
+                    } else {
+                        this.changes_first_seen = None;
+                    }
                     this.watched = Some((chrono::Utc::now(), changes));
                     if moved || before != this.commits_since() {
                         this.hold_to_comment();
@@ -1213,24 +1257,121 @@ impl ReviewPanel {
         }
     }
 
-    /// A review a review window started posts by itself, once, when its
-    /// result is in: the event from the verdict, but an approval only when
-    /// that window's rules allow it (else a comment, saying why); then it's
-    /// recorded, and noted in the schedule's history.
+    /// The harness repo for this review session, if live.
+    pub fn harness_repo(&self) -> Option<String> {
+        match &self.source {
+            Source::Live { launch, .. } => Some(launch.harness_repo.clone()),
+            _ => None,
+        }
+    }
+
+    /// True when this is a live review session whose agent process has exited.
+    pub fn is_live_exited(&self) -> bool {
+        matches!(self.source, Source::Live { .. }) && !self.running()
+    }
+
+    /// Updates the cached UI status text for auto re-review (called on schedule
+    /// ticks instead of inside `render()`).
+    pub fn set_auto_rereview_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        if self.auto_rereview_note != note {
+            self.auto_rereview_note = note;
+            cx.notify();
+        }
+    }
+
+    /// Evaluates whether this live review session should automatically trigger
+    /// another `Review Again` round right now.
+    pub fn auto_re_review_action(&self, in_active_window: bool, settings: &crate::schedule::Settings) -> AutoReReviewAction {
+        if !self.auto_post || self.auto_posting || self.again_pending() {
+            return AutoReReviewAction::Skip;
+        }
+        // Only trigger when we already posted the latest result (or the session exited after posting).
+        if self.result.is_some() && self.posted_latest().is_none() {
+            return AutoReReviewAction::Skip;
+        }
+        let Some((_, changes)) = &self.watched else {
+            return AutoReReviewAction::Skip;
+        };
+        let state = &self.auto_post_state;
+        let trigger_key = format!("{}:{}", changes.head, state.rounds);
+        let already_triggered = self.auto_rereview_key.as_deref() == Some(trigger_key.as_str());
+        let elapsed = self.changes_first_seen.as_ref().map(|(_, at)| at.elapsed());
+        evaluate_auto_re_review(
+            true,
+            settings,
+            in_active_window,
+            changes.state == "OPEN",
+            changes.draft,
+            state,
+            changes.new_commits,
+            changes.re_requested,
+            already_triggered,
+            elapsed,
+        )
+    }
+
+    /// Fires an automatic `Review Again` round on an idle live review session.
+    /// Returns `true` if the prompt was sent.
+    pub fn trigger_auto_re_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.takes_input() || !self.idle() || self.again_pending() {
+            return false;
+        }
+        let Some((_, changes)) = self.watched.clone() else {
+            return false;
+        };
+        let rounds = self.auto_post_state.rounds;
+        let key = format!("{}:{}", changes.head, rounds);
+        if self.auto_rereview_key.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        self.auto_rereview_key = Some(key);
+        self.changes_first_seen = None;
+        self.auto_rereview_note = None;
+        self.record_note = None;
+        self.review_again(window, cx);
+        if let Source::Live { launch, .. } = &self.source {
+            if let Some(win_id) = &launch.window {
+                let (repo, number) = self.subject();
+                let next_round = rounds + 1;
+                let mut sched = crate::schedule::Schedule::load();
+                sched.note(
+                    win_id,
+                    &format!("{repo}#{number}"),
+                    "started",
+                    &format!("Auto re-review round {next_round}"),
+                );
+                sched.save();
+            }
+        }
+        true
+    }
+
+    /// A review a review window started posts by itself whenever a new review
+    /// result lands (round 1 and subsequent automatic re-review rounds): the
+    /// event from the verdict, with approval gated by the window's rules (else
+    /// a comment, saying why); then it's recorded and noted in schedule history.
     fn auto_post(&mut self, cx: &mut Context<Self>) {
         let Source::Live { launch, .. } = &self.source else { return };
-        let dir = launch.dir();
-        if !dir.join("auto-post").exists() || dir.join("auto-posted").exists() || self.posted_latest().is_some() {
+        if !self.auto_post || self.auto_posting || self.posted_latest().is_some() {
             return;
         }
+        let dir = launch.dir();
         let Some(result) = self.kept() else { return };
-        let _ = std::fs::write(dir.join("auto-posted"), "");
+        if result.at.is_some() && self.auto_post_state.last_posted_at == result.at {
+            return;
+        }
+        self.auto_post_state.rounds += 1;
+        self.auto_post_state.last_posted_at = result.at;
+        let round = self.auto_post_state.rounds;
+        save_auto_post_state(&dir, &self.auto_post_state);
+        self.auto_posting = true;
         let (repo, number) = self.subject();
         let from = launch.window.clone();
         let sched = crate::schedule::Schedule::load();
         let default_max_risk = sched.settings.auto_approve_max_risk.clone();
         let rules = from.as_deref().and_then(|id| sched.windows.into_iter().find(|w| w.id == id)).map(|w| w.approve);
         let risk = self.risk();
+        let state_dir = dir.clone();
         cx.spawn(async move |this, cx| {
             let label = format!("{repo}#{number}");
             let posted = cx
@@ -1253,17 +1394,30 @@ impl ReviewPanel {
                     }
                     let url = review::post(&token, &repo, number, event, &draft, &snapshot).map_err(|e| e.to_string())?;
                     let resolved = review::resolve_threads(&token, &snapshot, &result.resolved);
-                    Ok::<_, String>((event, url, held, resolved))
+                    Ok::<_, String>((event, url, held, resolved, snapshot.head_sha))
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.auto_posting = false;
                 let note = match posted {
-                    Ok((event, url, held, resolved)) => {
+                    Ok((event, url, held, resolved, head)) => {
                         this.resolve_note = resolved;
                         let at = chrono::Utc::now();
                         this.record_posted(Posted { event: event.to_string(), at, url, held: held.clone() });
+                        if !head.is_empty() {
+                            this.remember_head(head.clone());
+                        }
+                        this.auto_post_state.last_event = Some(event.to_string());
+                        this.auto_post_state.last_held = held.is_some();
+                        if !head.is_empty() {
+                            this.auto_post_state.last_posted_head = Some(head);
+                        }
+                        save_auto_post_state(&state_dir, &this.auto_post_state);
+                        this.changes_first_seen = None;
+                        this.auto_rereview_note = None;
                         this.record(Some((event.to_string(), at)), cx);
-                        held.unwrap_or_else(|| posted_label(event).to_string())
+                        let base = held.unwrap_or_else(|| posted_label(event).to_string());
+                        if round > 1 { format!("Round {round}: {base}") } else { base }
                     }
                     Err(error) => {
                         let note = format!("Couldn't post by itself: {error}");
@@ -1283,10 +1437,13 @@ impl ReviewPanel {
         .detach();
     }
 
-    /// What the last check found, for beside its button.
+    /// What the last check found, for beside its button (zero disk I/O).
     fn check_text(&self) -> Option<String> {
         if self.checking {
             return Some("Checking".into());
+        }
+        if let Some(note) = &self.auto_rereview_note {
+            return Some(note.clone());
         }
         let (at, found) = self.checked.as_ref()?;
         Some(match found {
@@ -3772,5 +3929,191 @@ impl Render for ReviewPanel {
                     ),
             )
             .when(self.shows_conversation(), |d| d.child(self.conversation_pane(&theme, cx)))
+    }
+}
+
+// MARK: - Multi-round auto-post & auto re-review state
+
+/// Persisted multi-round state for an unattended auto-post review session,
+/// stored in `<launch_dir>/auto-post-state.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoPostState {
+    pub rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_posted_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_posted_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<String>,
+    #[serde(default)]
+    pub last_held: bool,
+}
+
+/// Loads `auto-post-state.json`, transparently upgrading legacy round-1
+/// `auto-posted` sentinel files so existing sessions continue smoothly.
+pub fn load_auto_post_state(dir: &std::path::Path) -> AutoPostState {
+    if let Ok(bytes) = std::fs::read(dir.join("auto-post-state.json")) {
+        if let Ok(state) = serde_json::from_slice::<AutoPostState>(&bytes) {
+            return state;
+        }
+    }
+    if dir.join("auto-posted").exists() {
+        let posted = std::fs::read(dir.join("posted.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Posted>(&b).ok());
+        let head = std::fs::read(dir.join("reviewed-head.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<(String, Option<chrono::DateTime<chrono::Utc>>)>(&b).ok())
+            .map(|(h, _)| h);
+        return AutoPostState {
+            rounds: 1,
+            last_posted_at: posted.as_ref().map(|p| p.at),
+            last_posted_head: head,
+            last_event: posted.as_ref().map(|p| p.event.clone()),
+            last_held: posted.as_ref().is_some_and(|p| p.held.is_some()),
+        };
+    }
+    AutoPostState::default()
+}
+
+pub fn save_auto_post_state(dir: &std::path::Path, state: &AutoPostState) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = std::fs::write(dir.join("auto-post-state.json"), bytes);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoReReviewAction {
+    /// Not eligible right now.
+    Skip,
+    /// Waiting for `re_review_settle_seconds` to elapse (`remaining_secs` left).
+    Wait(u64),
+    /// Ready to kick off the next revision round now.
+    Trigger,
+    /// Reached `re_review_max_rounds` cap; requires manual Review Again.
+    MaxRoundsReached(u32),
+}
+
+/// Pure decision function determining whether an unattended auto-post review
+/// should start another revision round.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_auto_re_review(
+    has_auto_post: bool,
+    settings: &crate::schedule::Settings,
+    in_active_window: bool,
+    pr_open: bool,
+    pr_draft: bool,
+    state: &AutoPostState,
+    new_commits: usize,
+    re_requested: bool,
+    already_triggered_same: bool,
+    elapsed_since_seen: Option<Duration>,
+) -> AutoReReviewAction {
+    use crate::schedule::ReReviewTrigger;
+    if !has_auto_post
+        || settings.paused_all
+        || settings.re_review_trigger == ReReviewTrigger::Off
+        || !pr_open
+        || pr_draft
+        || already_triggered_same
+    {
+        return AutoReReviewAction::Skip;
+    }
+    if state.rounds == 0 {
+        return AutoReReviewAction::Skip;
+    }
+    if state.last_event.as_deref() == Some("APPROVE") {
+        return AutoReReviewAction::Skip;
+    }
+    if !settings.re_review_finish_outside_window && !in_active_window {
+        return AutoReReviewAction::Skip;
+    }
+    let triggered = match settings.re_review_trigger {
+        ReReviewTrigger::OnNewCommits => new_commits > 0,
+        ReReviewTrigger::OnReRequest => re_requested,
+        ReReviewTrigger::Off => false,
+    };
+    if !triggered {
+        return AutoReReviewAction::Skip;
+    }
+    if settings.re_review_max_rounds > 0 && state.rounds >= settings.re_review_max_rounds {
+        return AutoReReviewAction::MaxRoundsReached(state.rounds);
+    }
+    let settle = settings.re_review_settle_seconds;
+    if settle == 0 {
+        return AutoReReviewAction::Trigger;
+    }
+    match elapsed_since_seen {
+        Some(elapsed) if elapsed.as_secs() >= settle => AutoReReviewAction::Trigger,
+        Some(elapsed) => AutoReReviewAction::Wait(settle.saturating_sub(elapsed.as_secs()).max(1)),
+        None => AutoReReviewAction::Wait(settle),
+    }
+}
+
+#[cfg(test)]
+mod auto_rereview_tests {
+    use super::*;
+    use crate::schedule::{ReReviewTrigger, Settings};
+
+    fn round1(event: &str) -> AutoPostState {
+        AutoPostState {
+            rounds: 1,
+            last_posted_at: Some(chrono::Utc::now()),
+            last_posted_head: Some("abc123".into()),
+            last_event: Some(event.into()),
+            last_held: false,
+        }
+    }
+
+    #[test]
+    fn triggers_after_settle_on_new_commits_and_stops_on_approve() {
+        let s = Settings::default(); // OnNewCommits, 60s settle, finish_outside_window=true, max_rounds=5
+        // Waiting during settle window
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, false, true, false, &round1("REQUEST_CHANGES"), 1, false, false, Some(Duration::from_secs(20))),
+            AutoReReviewAction::Wait(40)
+        );
+        // Fires after settle window, even outside review window because default is always finish
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, false, true, false, &round1("COMMENT"), 2, false, false, Some(Duration::from_secs(65))),
+            AutoReReviewAction::Trigger
+        );
+        // Stops permanently once approved
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, true, true, false, &round1("APPROVE"), 2, true, false, Some(Duration::from_secs(120))),
+            AutoReReviewAction::Skip
+        );
+    }
+
+    #[test]
+    fn respects_rerequest_mode_window_restriction_and_round_cap() {
+        let mut s = Settings::default();
+        s.re_review_trigger = ReReviewTrigger::OnReRequest;
+        s.re_review_settle_seconds = 0;
+        // New commits alone do not trigger in OnReRequest mode
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, true, true, false, &round1("REQUEST_CHANGES"), 3, false, false, None),
+            AutoReReviewAction::Skip
+        );
+        // Explicit re-request triggers immediately when settle == 0
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, true, true, false, &round1("REQUEST_CHANGES"), 0, true, false, None),
+            AutoReReviewAction::Trigger
+        );
+        // Window-only setting blocks outside active window
+        s.re_review_finish_outside_window = false;
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, false, true, false, &round1("REQUEST_CHANGES"), 1, true, false, None),
+            AutoReReviewAction::Skip
+        );
+        // Round cap stops runaway loops
+        s.re_review_finish_outside_window = true;
+        s.re_review_max_rounds = 3;
+        let mut capped = round1("COMMENT");
+        capped.rounds = 3;
+        assert_eq!(
+            evaluate_auto_re_review(true, &s, true, true, false, &capped, 1, true, false, None),
+            AutoReReviewAction::MaxRoundsReached(3)
+        );
     }
 }

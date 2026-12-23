@@ -347,6 +347,52 @@ fn default_auto_approve_max_risk() -> Option<String> {
     Some("low".into())
 }
 
+fn default_re_review_settle_seconds() -> u64 {
+    60
+}
+
+fn default_re_review_max_rounds() -> u32 {
+    5
+}
+
+/// What causes an unattended auto-review to start another revision round after
+/// posting a comment or requesting changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReReviewTrigger {
+    /// Automatically re-review whenever new commits are pushed since the last reviewed head.
+    #[default]
+    OnNewCommits,
+    /// Only re-review automatically when the author explicitly re-requests your review on GitHub.
+    OnReRequest,
+    /// Never automatically re-review after the initial review round.
+    Off,
+}
+
+impl ReReviewTrigger {
+    pub const ALL: [ReReviewTrigger; 3] = [
+        ReReviewTrigger::OnNewCommits,
+        ReReviewTrigger::OnReRequest,
+        ReReviewTrigger::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReReviewTrigger::OnNewCommits => "On new commits",
+            ReReviewTrigger::OnReRequest => "On re-request",
+            ReReviewTrigger::Off => "Off (manual)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ReReviewTrigger::OnNewCommits => "Automatically re-review after new commits are pushed to a PR that wasn't approved yet, waiting for the settle delay first.",
+            ReReviewTrigger::OnReRequest => "Only automatically re-review when the author explicitly re-requests your review on GitHub.",
+            ReReviewTrigger::Off => "Post only the initial unattended review; trigger follow-up rounds manually with Review Again.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     /// Minutes between unattended pull requests.
@@ -364,6 +410,21 @@ pub struct Settings {
     /// `"high"`, or `"any"`.
     #[serde(default = "default_auto_approve_max_risk")]
     pub auto_approve_max_risk: Option<String>,
+    /// When to automatically re-review a PR after an unattended comment or
+    /// changes-requested round.
+    #[serde(default)]
+    pub re_review_trigger: ReReviewTrigger,
+    /// Seconds to wait after the latest commit/update is spotted before
+    /// starting an automatic re-review (avoids firing mid-push-burst).
+    #[serde(default = "default_re_review_settle_seconds")]
+    pub re_review_settle_seconds: u64,
+    /// Keep running follow-up revision rounds until approval even after the
+    /// review window that started the review has ended.
+    #[serde(default = "default_true")]
+    pub re_review_finish_outside_window: bool,
+    /// Maximum automatic review rounds per PR (`0` = unlimited).
+    #[serde(default = "default_re_review_max_rounds")]
+    pub re_review_max_rounds: u32,
 }
 
 impl Default for Settings {
@@ -374,6 +435,10 @@ impl Default for Settings {
             approve_by_itself: false,
             reviews_at_once: 2,
             auto_approve_max_risk: default_auto_approve_max_risk(),
+            re_review_trigger: ReReviewTrigger::OnNewCommits,
+            re_review_settle_seconds: default_re_review_settle_seconds(),
+            re_review_finish_outside_window: true,
+            re_review_max_rounds: default_re_review_max_rounds(),
         }
     }
 }
