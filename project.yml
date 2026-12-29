@@ -147,6 +147,7 @@ targets:
       - package: Sparkle
       - package: HighlighterSwift
         product: Highlighter
+      - package: GanninRemote
     scheme:
       testTargets:
         - GanninDemoTests
