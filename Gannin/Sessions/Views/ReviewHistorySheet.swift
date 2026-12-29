@@ -18,7 +18,7 @@ struct ReviewHistorySheet: View {
     /// Finished reviews, most recently finished first. Read from the store
     /// so a review removed elsewhere drops out.
     private var finished: [CodeSession] {
-        SessionSidebarGroups(sessions.sessions(for: org), awaitsAuthor: { _ in false }).finishedReviews
+        SessionSidebarGroups(active: [], archived: sessions.archivedSessions(for: org), awaitsAuthor: { _ in false }).finishedReviews
     }
 
     var body: some View {

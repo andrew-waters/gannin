@@ -2313,7 +2313,7 @@ struct SessionSidebarRows: View {
     var body: some View {
         // An active review posted with comments or requested changes is in
         // its own group: it waits on the author.
-        let groups = SessionSidebarGroups(sessions.sessions(for: org), awaitsAuthor: sessions.awaitsAuthor)
+        let groups = SessionSidebarGroups(active: sessions.activeSessions(for: org), archived: sessions.archivedSessions(for: org), awaitsAuthor: sessions.awaitsAuthor)
         group("Working on issues", symbol: "terminal", sessions: groups.issues, expanded: $issuesExpanded)
         group("Reviews", symbol: "eye", sessions: groups.reviews, expanded: $reviewsExpanded, listsHistory: true)
         group("Awaiting author", symbol: "hourglass", sessions: groups.awaitingAuthor, expanded: $awaitingExpanded)
