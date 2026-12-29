@@ -26,7 +26,7 @@ struct SessionSidebarGroupsTests {
     @Test func helpersAndReviewsStayOutOfIssueWork() {
         let work = session(1)
         let helper = session(2) { $0.parentID = work.id }
-        let groups = SessionSidebarGroups([work, helper, review(3)], awaitsAuthor: { _ in false })
+        let groups = SessionSidebarGroups(active: [work, helper, review(3)], archived: [], awaitsAuthor: { _ in false })
         #expect(groups.issues.map(\.id) == [work.id])
     }
 
@@ -37,14 +37,14 @@ struct SessionSidebarGroupsTests {
             $0.refine = RefineInfo(name: "Page", slug: "page", url: "https://example.com", repos: [], attendees: [])
         }
         let step = session(4) { $0.reviewStep = ReviewStepReference(lead: work.id, step: "security") }
-        let groups = SessionSidebarGroups([work, ask, refine, step], awaitsAuthor: { _ in false })
+        let groups = SessionSidebarGroups(active: [work, ask, refine, step], archived: [], awaitsAuthor: { _ in false })
         #expect(groups.issues.map(\.id) == [work.id])
     }
 
     @Test func postedActiveReviewsWaitOnTheAuthor() {
         let waiting = review(1)
         let open = review(2)
-        let groups = SessionSidebarGroups([waiting, open], awaitsAuthor: { $0.id == waiting.id })
+        let groups = SessionSidebarGroups(active: [waiting, open], archived: [], awaitsAuthor: { $0.id == waiting.id })
         #expect(groups.awaitingAuthor.map(\.id) == [waiting.id])
         #expect(groups.reviews.map(\.id) == [open.id])
     }
@@ -53,7 +53,7 @@ struct SessionSidebarGroupsTests {
         let active = review(1)
         let older = review(2, archivedAt: Date(timeIntervalSince1970: 100))
         let newer = review(3, archivedAt: Date(timeIntervalSince1970: 200))
-        let groups = SessionSidebarGroups([older, active, newer], awaitsAuthor: { _ in false })
+        let groups = SessionSidebarGroups(active: [active], archived: [older, newer], awaitsAuthor: { _ in false })
         #expect(groups.reviews.map(\.id) == [active.id, newer.id, older.id])
     }
 
@@ -63,7 +63,7 @@ struct SessionSidebarGroupsTests {
         let older = review(2, archivedAt: Date(timeIntervalSince1970: 100))
         let newer = review(3, archivedAt: Date(timeIntervalSince1970: 200))
         let work = session(5) { $0.archivedAt = Date(timeIntervalSince1970: 300) }
-        let groups = SessionSidebarGroups([older, active, waiting, newer, work], awaitsAuthor: { $0.id == waiting.id })
+        let groups = SessionSidebarGroups(active: [active, waiting], archived: [older, newer, work], awaitsAuthor: { $0.id == waiting.id })
         #expect(groups.finishedReviews.map(\.id) == [newer.id, older.id])
     }
 
@@ -71,7 +71,7 @@ struct SessionSidebarGroupsTests {
         let info = PlanningInfo(topic: "Topic", documentPath: nil, slug: "topic")
         let live = session(1) { $0.planning = info }
         let done = session(2) { $0.planning = info; $0.archivedAt = .now }
-        let groups = SessionSidebarGroups([live, done], awaitsAuthor: { _ in false })
+        let groups = SessionSidebarGroups(active: [live], archived: [done], awaitsAuthor: { _ in false })
         #expect(groups.planning.map(\.id) == [live.id])
     }
 }

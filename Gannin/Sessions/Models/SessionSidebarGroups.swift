@@ -17,20 +17,21 @@ struct SessionSidebarGroups: Equatable {
     var planning: [CodeSession]
 
     /// - Parameters:
-    ///   - sessions: The org's sessions, in the order the groups keep
-    ///     (`SessionStore.sessions(for:)` gives newest first).
+    ///   - active: The org's sessions that aren't archived, in the order the
+    ///     groups keep (`SessionStore.activeSessions(for:)` gives newest first).
+    ///   - archived: The org's archived sessions. Only finished reviews are
+    ///     listed from them.
     ///   - awaitsAuthor: Whether a review's latest result is already posted.
-    init(_ sessions: [CodeSession], awaitsAuthor: (CodeSession) -> Bool) {
-        issues = sessions.filter {
+    init(active: [CodeSession], archived: [CodeSession], awaitsAuthor: (CodeSession) -> Bool) {
+        issues = active.filter {
             !$0.isPullRequestReview && !$0.isHelper && $0.reviewStep == nil && !$0.isPlanning && !$0.isAsk && !$0.isRefine
         }
-        let all = sessions.filter { $0.isPullRequestReview && !$0.isHelper }
-        let active = all.filter { $0.archivedAt == nil }
-        let finished = all.filter { $0.archivedAt != nil }
+        let activeReviews = active.filter { $0.isPullRequestReview && !$0.isHelper }
+        let finished = archived.filter { $0.isPullRequestReview && !$0.isHelper }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
-        reviews = active.filter { !awaitsAuthor($0) } + finished
+        reviews = activeReviews.filter { !awaitsAuthor($0) } + finished
         finishedReviews = finished
-        awaitingAuthor = active.filter(awaitsAuthor)
-        planning = sessions.filter { $0.isPlanning && $0.archivedAt == nil }
+        awaitingAuthor = activeReviews.filter(awaitsAuthor)
+        planning = active.filter { $0.isPlanning }
     }
 }

@@ -434,6 +434,11 @@ final class SessionStore {
     static let tabsKey = "sessionsTabs"
 
     private(set) var sessions: [UUID: CodeSession] = [:]
+    /// The IDs of `sessions` by org, split on `archivedAt`, so a list of one
+    /// kind doesn't scan every session. Write `sessions` only through
+    /// `put(_:for:)`, which keeps these in step.
+    private(set) var activeIDs: [String: Set<UUID>] = [:]
+    private(set) var archivedIDs: [String: Set<UUID>] = [:]
     /// The sessions window's tabs, in order, and the one showing.
     private(set) var tabs: [UUID] = []
     var selectedTab: UUID? {
@@ -745,7 +750,14 @@ final class SessionStore {
                 return (session.id, session)
             })
         }
-        for session in sessions.values { Self.noteFolder(of: session) }
+        for session in sessions.values {
+            Self.noteFolder(of: session)
+            if session.archivedAt == nil {
+                activeIDs[session.org, default: []].insert(session.id)
+            } else {
+                archivedIDs[session.org, default: []].insert(session.id)
+            }
+        }
         // What the local review owed an agent and hadn't sent (a round's
         // message, or that its round was stopped) when Gannin last stopped
         // stays in `LocalReviewRun.owed`; a ready claude is told it
@@ -939,8 +951,42 @@ final class SessionStore {
         defaults.set(tabs.filter { planningDrafts[$0] == nil }.map(\.uuidString), forKey: Self.tabsKey)
     }
 
+    /// Every session of the org, archived or not, newest first.
     func sessions(for org: String) -> [CodeSession] {
-        sessions.values.filter { $0.org == org }.sorted { $0.createdAt > $1.createdAt }
+        sessions(in: [activeIDs[org], archivedIDs[org]])
+    }
+
+    /// The org's sessions that aren't archived, newest first.
+    func activeSessions(for org: String) -> [CodeSession] {
+        sessions(in: [activeIDs[org]])
+    }
+
+    /// The org's archived sessions, newest first.
+    func archivedSessions(for org: String) -> [CodeSession] {
+        sessions(in: [archivedIDs[org]])
+    }
+
+    private func sessions(in idSets: [Set<UUID>?]) -> [CodeSession] {
+        idSets.flatMap { $0 ?? [] }.compactMap { sessions[$0] }.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    /// Sets or removes (nil) the session kept under `id`, and moves its ID
+    /// between `activeIDs` and `archivedIDs` when its org or `archivedAt`
+    /// changed. Every write to `sessions` goes through here.
+    private func put(_ session: CodeSession?, for id: UUID) {
+        let old = sessions[id]
+        sessions[id] = session
+        let oldKey = old.map { ($0.org, $0.archivedAt != nil) }
+        let newKey = session.map { ($0.org, $0.archivedAt != nil) }
+        guard oldKey?.0 != newKey?.0 || oldKey?.1 != newKey?.1 else { return }
+        if let (org, archived) = oldKey {
+            if archived { archivedIDs[org]?.remove(id) } else { activeIDs[org]?.remove(id) }
+            if archivedIDs[org]?.isEmpty == true { archivedIDs[org] = nil }
+            if activeIDs[org]?.isEmpty == true { activeIDs[org] = nil }
+        }
+        if let (org, archived) = newKey {
+            if archived { archivedIDs[org, default: []].insert(id) } else { activeIDs[org, default: []].insert(id) }
+        }
     }
 
     /// The issue's own session, not a helper's or a review's.
@@ -957,7 +1003,7 @@ final class SessionStore {
     func update(_ id: UUID, _ change: (inout CodeSession) -> Void) {
         guard var session = sessions[id] else { return }
         change(&session)
-        sessions[id] = session
+        put(session, for: id)
         sessionChanged?(id, session)
         save()
     }
@@ -967,7 +1013,7 @@ final class SessionStore {
         var session = session
         if session.provider == nil { session.provider = Self.provider }
         Self.noteFolder(of: session)
-        sessions[session.id] = session
+        put(session, for: session.id)
         noteSandboxedHarnesses()
         saveNow()
     }
@@ -1005,7 +1051,7 @@ final class SessionStore {
             self.applyWorkflow(.work, to: &made, org: issue.org, setup: harness, subject: subject ?? WorkflowSubject(repo: issue.repo), workflow: workflow)
             return made
         }()
-        sessions[session.id] = session
+        put(session, for: session.id)
         noteSandboxedHarnesses()
         saveNow()
         let directory = Self.directory(for: session.id)
@@ -1182,7 +1228,7 @@ final class SessionStore {
         localSeenTokens[id] = nil
         localQueued[id] = nil
         unflag(id)
-        sessions[id] = nil
+        put(nil, for: id)
         // After the session is gone, so ending the terminal doesn't stop the
         // sandbox `deleteSandbox` is deleting (`stopSandboxIfIdle` needs it).
         terminals[id]?.terminate()
@@ -2298,7 +2344,7 @@ extension SessionStore {
     /// tab, state, transcript and screen, with nothing started and nothing
     /// polled.
     func showFixture(_ session: CodeSession, state: SessionState, waitingSince: Date?, transcript: SessionTranscript, screen: @escaping (Int) -> String) {
-        sessions[session.id] = session
+        put(session, for: session.id)
         if !tabs.contains(session.id) { tabs.insert(session.id, at: insertionIndex(for: session.id, after: tabs.last)) }
         states[session.id] = state
         if let waitingSince { attention[session.id] = waitingSince }
