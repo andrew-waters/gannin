@@ -84,8 +84,9 @@ in `~/.gannin/state.json`. Headless checks: `--harness <org>` prints what the ha
   where Claude Code sessions would go; and a status bar. Panels resize by dragging. GPUI has none
   of this built in (Zed's docks, panes and tabs are in its GPL `workspace` crate), so it's our own.
 - **CI** (`src/page.rs`, `src/metrics.rs`, `src/charts.rs`): stat tiles, the three trend charts
-  with hover and the Repositories table, ported from `ActionsView` and `ActionsMetrics`. Charts are
-  drawn by hand: bars as divs, lines on a canvas with `PathBuilder`.
+  with hover and the Repositories table, ported from `ActionsView`. The numbers come from
+  `../ci-metrics`, which the Swift app uses too. Charts are drawn by hand: bars as divs, lines on a
+  canvas with `PathBuilder`.
 - **Issues** (`src/issues.rs`): one list, virtualised with `uniform_list`. The filter bar from
   `IssueFilterBar` (search, multi-select State, Assignee, Repository, Label, Board, Field,
   Milestone), the sub-issue tree with a drill-down into a parent, and columns each person chooses,

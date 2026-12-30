@@ -2958,6 +2958,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gannin-ci-metrics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+]
+
+[[package]]
 name = "gannin-gpui-pilot"
 version = "0.1.0"
 dependencies = [
@@ -2968,6 +2976,7 @@ dependencies = [
  "buffer_diff",
  "chrono",
  "editor",
+ "gannin-ci-metrics",
  "gpui",
  "gpui_platform",
  "grammars",

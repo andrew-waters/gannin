@@ -394,8 +394,7 @@ struct OutcomeTicks: View {
     }
 
     private var summary: String {
-        var counts = OutcomeCounts()
-        for outcome in outcomes { counts.add(outcome) }
+        let counts = OutcomeCounts(outcomes: outcomes)
         return "Last \(outcomes.count) runs, oldest first: \(counts.succeeded) succeeded, \(counts.failed) failed, \(counts.cancelled) cancelled"
             + (counts.skipped > 0 ? ", \(counts.skipped) skipped" : "")
     }

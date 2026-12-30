@@ -6,6 +6,10 @@ for Sparkle, publishes it to gannin.ai, and moves the Homebrew cask to it. Ganni
 already installed see it in their next update check, or straight away from Gannin › Check for
 Updates.
 
+The archive builds `ci-metrics/` with Rust for Apple silicon and Intel and links it into the app
+statically, so there's nothing more to sign. Archiving by hand needs both Rust targets (see the
+README).
+
 Every release has its section in [`CHANGELOG.md`](../CHANGELOG.md), which becomes its notes.
 
 1. **Changes go in as they're made.** Each pull request with a change someone using the app

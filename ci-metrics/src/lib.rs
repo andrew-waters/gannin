@@ -5,7 +5,7 @@
 //! Instants are seconds since the Unix epoch. Days and weeks are those of the
 //! time zone passed in, with weeks starting on Monday (ISO 8601).
 
-use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Utc};
 use std::collections::{BTreeMap, HashMap};
 
 #[cfg(feature = "ffi")]
@@ -255,10 +255,19 @@ pub fn start_of_day<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> f64 {
 }
 
 /// The same wall-clock time `days` calendar days before `instant`, which is
-/// not always `days` × 24 hours earlier.
+/// not always `days` × 24 hours earlier. Where that time happens twice, it is
+/// the one at `instant`'s offset from UTC, as Foundation counts.
 pub fn days_before<Tz: TimeZone>(instant: f64, days: u32, tz: &Tz) -> f64 {
-    let local = utc(instant).with_timezone(tz).naive_local();
-    resolve(local - Days::new(u64::from(days)), tz)
+    let start = utc(instant).with_timezone(tz);
+    let local = start.naive_local() - Days::new(u64::from(days));
+    let offset = start.offset().fix();
+    match tz.from_local_datetime(&local) {
+        LocalResult::Ambiguous(a, b) => {
+            let time = if b.offset().fix() == offset { b } else { a };
+            time.timestamp() as f64 + f64::from(time.timestamp_subsec_nanos()) / 1e9
+        }
+        _ => resolve(local, tz),
+    }
 }
 
 /// A day or week of runs.

@@ -1,7 +1,7 @@
 {
   "zones": ["UTC", "Europe/London", "America/Los_Angeles", "America/Santiago", "Asia/Kathmandu", "Pacific/Auckland", "Pacific/Kiritimati"],
-  "nows": ["2025-01-01T12:00:00Z", "2026-04-01T00:30:00Z", "2026-04-07T12:00:00Z", "2026-09-10T12:00:00Z"],
-  "days": [7, 30, 90],
+  "nows": ["2025-01-01T12:00:00Z", "2026-04-01T00:30:00Z", "2026-04-05T00:30:00Z", "2026-04-07T12:00:00Z", "2026-09-10T12:00:00Z", "2026-11-01T01:30:00Z"],
+  "days": [7, 90],
   "coveredFrom": { "acme/api": "2025-10-01T00:00:00Z", "acme/web": "2026-02-01T00:00:00Z", "acme/app": "2025-10-01T00:00:00Z" },
   "runs": [
     { "repo": "acme/api", "status": "completed", "conclusion": "success", "attempt": 1, "created": "2026-01-14T10:00:00Z", "started": "2026-01-14T10:00:00Z", "updated": "2026-01-14T10:04:00Z" },

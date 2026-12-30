@@ -3,6 +3,7 @@
 //! the fields the page uses are decoded; jobs are skipped.
 
 use chrono::{DateTime, Utc};
+use gannin_ci_metrics::Outcome;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,48 +39,28 @@ pub struct WorkflowRun {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Success,
-    Failure,
-    Cancelled,
-    Skipped,
-    Running,
-}
-
 impl WorkflowRun {
-    pub fn is_completed(&self) -> bool {
-        self.status == "completed"
-    }
-
-    pub fn outcome(&self) -> Outcome {
-        if !self.is_completed() {
-            return Outcome::Running;
-        }
-        match self.conclusion.as_deref() {
-            Some("success") => Outcome::Success,
-            Some("failure" | "timed_out" | "startup_failure") => Outcome::Failure,
-            Some("cancelled") => Outcome::Cancelled,
-            _ => Outcome::Skipped,
-        }
-    }
-
-    /// Wall-clock seconds of the latest attempt, for completed runs that ran.
-    pub fn duration(&self) -> Option<f64> {
-        if !self.is_completed() || self.outcome() == Outcome::Skipped {
-            return None;
-        }
-        let started = self.started_at?;
-        let seconds = (self.updated_at - started).num_milliseconds() as f64 / 1000.0;
-        (seconds >= 0.0).then_some(seconds)
-    }
-
-    pub fn passed_on_retry(&self) -> bool {
-        self.outcome() == Outcome::Success && self.attempt > 1
-    }
-
     pub fn short_name(&self) -> &str {
         self.repo.rsplit('/').next().unwrap_or(&self.repo)
+    }
+}
+
+impl gannin_ci_metrics::Run for WorkflowRun {
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+    fn outcome(&self) -> Outcome {
+        gannin_ci_metrics::outcome(&self.status, self.conclusion.as_deref())
+    }
+    fn attempt(&self) -> i64 {
+        self.attempt
+    }
+    fn created(&self) -> f64 {
+        crate::metrics::seconds(self.created_at)
+    }
+    fn duration(&self) -> Option<f64> {
+        let started = self.started_at.map(crate::metrics::seconds);
+        gannin_ci_metrics::duration(self.outcome(), started, crate::metrics::seconds(self.updated_at))
     }
 }
 

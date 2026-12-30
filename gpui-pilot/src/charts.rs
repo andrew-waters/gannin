@@ -362,8 +362,8 @@ pub fn spark_bars(values: &[f64], theme: &Theme) -> impl IntoElement {
 
 /// Durations in six buckets as small bars (`HistogramCell`).
 pub fn histogram_cell(histogram: &Histogram, theme: &Theme) -> impl IntoElement {
-    let top = histogram.counts.iter().copied().max().unwrap_or(1).max(1) as f32;
-    div().flex().flex_row().items_end().gap_0p5().h(px(22.)).children(histogram.counts.iter().zip(HISTOGRAM_LABELS).map(|(count, _)| {
+    let top = histogram.iter().copied().max().unwrap_or(1).max(1) as f32;
+    div().flex().flex_row().items_end().gap_0p5().h(px(22.)).children(histogram.iter().zip(HISTOGRAM_LABELS).map(|(count, _)| {
         let (height, color) =
             if *count == 0 { (1.0, theme.grid) } else { ((22.0 * *count as f32 / top).max(2.0), theme.blue()) };
         div().w(px(12.)).h(px(height)).rounded_sm().bg(color)
