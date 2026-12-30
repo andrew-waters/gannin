@@ -473,8 +473,9 @@ extension SessionStore {
     /// again, so a review it had written is read, and each unfinished run
     /// moves on.
     func resumeReviewRuns() {
-        for (lead, session) in sessions where session.reviewRun.map({ $0.finishedAt == nil }) ?? false {
+        for session in sessions.values where session.reviewRun.map({ $0.finishedAt == nil }) ?? false {
             guard var run = session.reviewRun else { continue }
+            let lead = session.id
             // `automaticRuns` isn't saved: before anything starts, so its
             // steps are capped and its review is posted as an automatic one.
             if run.automatic == true { automaticRuns.insert(lead) }

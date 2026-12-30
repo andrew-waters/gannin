@@ -70,6 +70,32 @@ struct SessionBucketsTests {
         #expect(sessions.archivedSessions(for: "acme").isEmpty)
     }
 
+    @Test func helperAndReviewIndexesFollowWritesAndReloading() {
+        defer { clean() }
+        let sessions = store()
+        let owner = session(1)
+        var helper = session(2)
+        helper.parentID = owner.id
+        var review = session(3)
+        review.reviewOf = PullRequestReference(org: "acme", id: "PR_3", number: 3, title: "PR 3", repo: "acme/app",
+                                               url: URL(string: "https://github.com/acme/app/pull/3")!)
+        for one in [owner, helper, review] { sessions.add(one) }
+        sessions.flushSave()
+
+        for store in [sessions, store()] {
+            #expect(store.parentID(of: helper.id) == owner.id)
+            #expect(store.helperIDs(of: owner.id) == [helper.id])
+            #expect(store.reviewIDs == [review.id])
+        }
+
+        sessions.remove(helper.id)
+        sessions.remove(review.id)
+
+        #expect(sessions.parentID(of: helper.id) == nil)
+        #expect(sessions.helperIDs(of: owner.id).isEmpty)
+        #expect(sessions.reviewIDs.isEmpty)
+    }
+
     @Test func sessionsForAnOrgListsBothNewestFirst() {
         defer { clean() }
         let sessions = store()
