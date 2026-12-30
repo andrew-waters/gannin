@@ -20,6 +20,7 @@ No body runs are counted, before or after, so the issue's counting criterion sta
 - [x] `SessionRecords`: by ID watches one record, `keys` watches add and remove, `values` watches everything
 - [x] Every write goes through `put`, including the five that changed a record in place
 - [x] Indexes of helpers and reviews beside `activeIDs`, so tabs and grouping don't read every record
+- [x] Indexes by issue ID and PR ID, so finding one session by either reads only that record
 
 ## Views
 
