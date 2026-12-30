@@ -184,7 +184,7 @@ enum IssueList: String, CaseIterable {
 /// What a drill-in page's `ActionsMetrics` is built from. The history is too
 /// large to compare, so its store's revision stands in for it, and the
 /// metrics read the current time, so the key moves on once an hour.
-private struct ActionsKey: Equatable {
+private nonisolated struct ActionsKey: Equatable, Sendable {
     var org: String
     var windowDays: Int
     var config: OrgConfig
@@ -193,7 +193,7 @@ private struct ActionsKey: Equatable {
 }
 
 /// `ActionsKey` plus the PR histories `PullRequestCIMetrics` also reads.
-private struct CIKey: Equatable {
+private nonisolated struct CIKey: Equatable, Sendable {
     var actions: ActionsKey
     var metricsRevision: Int
     var pullRequestsRevision: Int
@@ -781,9 +781,10 @@ private struct PageStack: View {
     /// New Issue, while its sheet is open.
     @State private var newIssue: NewIssueContext?
     @State private var stackID = UUID()
-    /// The drill-in pages' CI numbers, kept while their inputs are unchanged.
-    @State private var actionsMemo = Memo<ActionsKey, ActionsMetrics?>()
-    @State private var ciMemo = Memo<CIKey, PullRequestCIMetrics?>()
+    /// The drill-in pages' CI numbers, built in the background and only while
+    /// a page that reads them is open.
+    @State private var actions = BackgroundValue<ActionsKey, ActionsMetrics>()
+    @State private var pullRequestCI = BackgroundValue<CIKey, PullRequestCIMetrics>()
 
     var body: some View {
         Group {
@@ -820,6 +821,8 @@ private struct PageStack: View {
             }
         }
         .overlay(alignment: .trailing) { drawerOverlay }
+        .task(id: wantedActionsKey) { buildActions() }
+        .task(id: wantedCIKey) { buildPullRequestCI() }
         .environment(\.newIssue, newIssueAction)
         .focusedSceneValue(\.newIssue, newIssueAction)
         .sheet(item: $newIssue) { context in
@@ -1233,24 +1236,67 @@ private struct PageStack: View {
         )
     }
 
-    /// Built once per change of its key, not on every read: a drill-in page
-    /// reads this each time `MainView`'s body runs.
-    private var actions: ActionsMetrics? {
-        let key = actionsKey
-        return actionsMemo.value(for: key) {
-            actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: key.windowDays), config: key.config) }
+    private var ciKey: CIKey {
+        CIKey(actions: actionsKey, metricsRevision: metricsStore.revision, pullRequestsRevision: orgs.revision(for: org))
+    }
+
+    /// `actionsKey` while the open page reads `ActionsMetrics`.
+    private var wantedActionsKey: ActionsKey? {
+        switch path.last {
+        case .actionsRepository, .workflow, .workflowJob: actionsKey
+        default: nil
         }
     }
 
-    private var pullRequestCI: PullRequestCIMetrics? {
-        let key = CIKey(actions: actionsKey, metricsRevision: metricsStore.revision, pullRequestsRevision: orgs.revision(for: org))
-        return ciMemo.value(for: key) {
-            actionsStore.history(for: org).map {
-                PullRequestCIMetrics(
-                    history: $0, merged: metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? [],
-                    open: orgs.openPullRequests(for: org), window: MetricsWindow(code: key.actions.windowDays), config: key.actions.config
-                )
-            }
+    /// `ciKey` while the open page reads `PullRequestCIMetrics`.
+    private var wantedCIKey: CIKey? {
+        switch path.last {
+        case .pullRequestCI, .personCI: ciKey
+        default: nil
+        }
+    }
+
+    private func buildActions() {
+        guard let key = wantedActionsKey, let history = actionsStore.history(for: org) else { return }
+        actions.update(key) { ActionsMetrics(history: history, window: MetricsWindow(code: key.windowDays), config: key.config) }
+    }
+
+    private func buildPullRequestCI() {
+        guard let key = wantedCIKey, let history = actionsStore.history(for: org) else { return }
+        let merged = metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? []
+        let open = orgs.openPullRequests(for: org)
+        pullRequestCI.update(key) {
+            PullRequestCIMetrics(history: history, merged: merged, open: open, window: MetricsWindow(code: key.actions.windowDays), config: key.actions.config)
+        }
+    }
+
+    /// A drill-in page over `ActionsMetrics`, when they hold its `item`.
+    private func actionsPage<Item>(missing: String, item: (ActionsMetrics) -> Item?, @ViewBuilder page: (ActionsMetrics, Item) -> some View) -> some View {
+        // Runs cleared in Settings take the numbers built from them off the page.
+        let holds = actionsStore.history(for: org) != nil && actions.key.map { $0.org == org && $0.windowDays == windowDays } == true
+        let shown = holds ? actions.value : nil
+        return builtPage(shown, isCurrent: actions.key == actionsKey, missing: missing, item: item, page: page)
+    }
+
+    /// A drill-in page over `PullRequestCIMetrics`, when they hold its `item`.
+    private func pullRequestCIPage<Item>(missing: String, item: (PullRequestCIMetrics) -> Item?, @ViewBuilder page: (PullRequestCIMetrics, Item) -> some View) -> some View {
+        let holds = actionsStore.history(for: org) != nil && pullRequestCI.key.map { $0.actions.org == org && $0.actions.windowDays == windowDays } == true
+        let shown = holds ? pullRequestCI.value : nil
+        return builtPage(shown, isCurrent: pullRequestCI.key == ciKey, missing: missing, item: item, page: page)
+    }
+
+    /// `page` once `value` holds its item. An item missing from numbers that
+    /// aren't current may only not be in them yet, so only a current build,
+    /// or an org with no runs stored, says it's missing.
+    @ViewBuilder
+    private func builtPage<Value, Item>(_ value: Value?, isCurrent: Bool, missing: String, item: (Value) -> Item?, @ViewBuilder page: (Value, Item) -> some View) -> some View {
+        if let value, let found = item(value) {
+            page(value, found)
+        } else if !isCurrent, actionsStore.history(for: org) != nil {
+            ProgressView("Working out the numbers.")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            gone(missing)
         }
     }
 
@@ -1283,16 +1329,12 @@ private struct PageStack: View {
         case .metric(let drill):
             MetricColumn(drill: drill, workload: workload, metrics: metrics, selection: selection)
         case .actionsRepository(let name):
-            if let actions, let repo = actions.repo(name) {
-                ActionsRepositoryPage(org: org, repo: repo, metrics: actions, navigate: push.perform)
-            } else {
-                gone("No workflow runs in this repository in \(MetricsWindow(code: windowDays).span).")
+            actionsPage(missing: "No workflow runs in this repository in \(MetricsWindow(code: windowDays).span).", item: { $0.repo(name) }) { metrics, repo in
+                ActionsRepositoryPage(org: org, repo: repo, metrics: metrics, navigate: push.perform)
             }
         case .workflow(let key):
-            if let actions, let workflow = actions.workflow(key) {
-                WorkflowPage(org: org, workflow: workflow, windowStart: actions.windowStart, hasPrevious: actions.hasPrevious, navigate: push.perform)
-            } else {
-                gone("No runs of this workflow in \(MetricsWindow(code: windowDays).span).")
+            actionsPage(missing: "No runs of this workflow in \(MetricsWindow(code: windowDays).span).", item: { $0.workflow(key) }) { metrics, workflow in
+                WorkflowPage(org: org, workflow: workflow, windowStart: metrics.windowStart, build: metrics.build, hasPrevious: metrics.hasPrevious, navigate: push.perform)
             }
         case .workflowRun(let id):
             if let run = actionsStore.history(for: org)?.runs[id] {
@@ -1301,22 +1343,16 @@ private struct PageStack: View {
                 gone("This run is no longer stored.")
             }
         case .workflowJob(let key, let name):
-            if let workflow = actions?.workflow(key) {
-                JobPage(org: org, workflow: workflow, name: name, navigate: push.perform)
-            } else {
-                gone("No runs of this workflow in \(MetricsWindow(code: windowDays).span).")
+            actionsPage(missing: "No runs of this workflow in \(MetricsWindow(code: windowDays).span).", item: { $0.workflow(key) }) { metrics, workflow in
+                JobPage(org: org, workflow: workflow, build: metrics.build, name: name, navigate: push.perform)
             }
         case .pullRequestCI(let id):
-            if let ci = pullRequestCI, let pr = ci.pullRequest(id) {
+            pullRequestCIPage(missing: "No CI runs for this pull request in \(MetricsWindow(code: windowDays).span).", item: { $0.pullRequest(id) }) { ci, pr in
                 PullRequestCIPage(org: org, pr: pr, metrics: ci, navigate: push.perform)
-            } else {
-                gone("No CI runs for this pull request in \(MetricsWindow(code: windowDays).span).")
             }
         case .personCI(let login):
-            if let ci = pullRequestCI, let person = ci.person(login) {
+            pullRequestCIPage(missing: "No pull requests of theirs with CI runs in \(MetricsWindow(code: windowDays).span).", item: { $0.person(login) }) { ci, person in
                 PersonCIPage(org: org, person: person, metrics: ci, navigate: push.perform)
-            } else {
-                gone("No pull requests of theirs with CI runs in \(MetricsWindow(code: windowDays).span).")
             }
         case .harnessDocument(let path):
             HarnessDocumentPage(org: org, path: path)

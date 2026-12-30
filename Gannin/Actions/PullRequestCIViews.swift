@@ -661,7 +661,7 @@ struct PullRequestCIPage: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(String(group.sha.prefix(7))).font(.callout.monospaced()).textSelection(.enabled)
-                        Text(group.runs.reduce(0) { $0 + ($1.duration ?? 0) }.compactDuration).monospacedDigit()
+                        Text(group.runs.totalDuration.compactDuration).monospacedDigit()
                         Text(group.sha == latest ? "Latest" : "Replaced by a later push").foregroundStyle(.secondary)
                         Spacer(minLength: 8)
                         if let pushed = group.runs.last?.createdAt {

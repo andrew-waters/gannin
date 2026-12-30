@@ -1,4 +1,5 @@
 import Foundation
+import GanninCIMetrics
 
 /// Median, p75 and 90th percentile, as CI tools quote run times: the
 /// typical run and the slow tail people wait on.
@@ -9,19 +10,14 @@ nonisolated struct PercentileStat: Hashable {
     let count: Int
 
     init(_ values: [TimeInterval]) {
-        let sorted = values.sorted()
-        count = sorted.count
-        median = Self.percentile(sorted, 0.5)
-        p75 = Self.percentile(sorted, 0.75)
-        p90 = Self.percentile(sorted, 0.9)
+        self.init(ciPercentiles(values: values))
     }
 
-    static func percentile(_ sorted: [TimeInterval], _ p: Double) -> TimeInterval? {
-        guard !sorted.isEmpty else { return nil }
-        let rank = p * Double(sorted.count - 1)
-        let lower = Int(rank.rounded(.down))
-        let upper = Int(rank.rounded(.up))
-        return sorted[lower] + (sorted[upper] - sorted[lower]) * (rank - Double(lower))
+    init(_ percentiles: Percentiles) {
+        median = percentiles.median
+        p75 = percentiles.p75
+        p90 = percentiles.p90
+        count = Int(percentiles.count)
     }
 }
 
@@ -37,49 +33,52 @@ nonisolated struct OutcomeCounts: Hashable {
     init() {}
 
     init(_ runs: some Sequence<WorkflowRun>) {
-        for run in runs { add(run.outcome) }
+        self.init(outcomes: runs.map(\.outcome))
     }
 
-    mutating func add(_ outcome: RunOutcome) {
-        switch outcome {
-        case .success: succeeded += 1
-        case .failure: failed += 1
-        case .cancelled: cancelled += 1
-        case .skipped: skipped += 1
-        case .running: running += 1
-        }
+    init(outcomes: some Sequence<RunOutcome>) {
+        self.init(ciOutcomeCounts(outcomes: outcomes.map(\.library)))
+    }
+
+    init(_ counts: GanninCIMetrics.OutcomeCounts) {
+        succeeded = Int(counts.succeeded)
+        failed = Int(counts.failed)
+        cancelled = Int(counts.cancelled)
+        skipped = Int(counts.skipped)
+        running = Int(counts.running)
+    }
+
+    private var library: GanninCIMetrics.OutcomeCounts {
+        .init(succeeded: UInt32(succeeded), failed: UInt32(failed), cancelled: UInt32(cancelled), skipped: UInt32(skipped), running: UInt32(running))
     }
 
     /// Runs that did something: everything but skipped.
-    var ran: Int { succeeded + failed + cancelled + running }
+    var ran: Int { Int(ciRan(counts: library)) }
 
     /// Failed out of those that passed or failed.
-    var failureRate: Double? {
-        let decided = succeeded + failed
-        return decided == 0 ? nil : Double(failed) / Double(decided)
-    }
+    var failureRate: Double? { ciFailureRate(counts: library) }
 
-    var successRate: Double? { failureRate.map { 1 - $0 } }
+    var successRate: Double? { ciSuccessRate(counts: library) }
 }
 
 /// Durations bucketed as CI tools show them: up to a minute, 5, 10, 20 and
 /// 60 minutes, and longer.
 nonisolated struct DurationHistogram: Hashable {
-    static let bounds: [TimeInterval] = [60, 300, 600, 1200, 3600]
-    static let labels = ["60s", "5min", "10min", "20min", "60min", "60min+"]
+    static let bounds: [TimeInterval] = ciHistogramBounds()
+    static let labels = ciHistogramLabels()
 
     let counts: [Int]
 
     init(_ durations: [TimeInterval]) {
-        var counts = Array(repeating: 0, count: Self.labels.count)
-        for duration in durations {
-            counts[Self.bounds.firstIndex { duration <= $0 } ?? Self.bounds.count] += 1
-        }
-        self.counts = counts
+        self.init(counts: ciHistogram(durations: durations))
+    }
+
+    init(counts: [UInt32]) {
+        self.counts = counts.map(Int.init)
     }
 
     static func bucket(_ duration: TimeInterval) -> Int {
-        bounds.firstIndex { duration <= $0 } ?? bounds.count
+        Int(ciDurationBand(seconds: duration))
     }
 }
 
@@ -92,11 +91,14 @@ nonisolated struct PeriodSummary: Hashable {
     let duration: PercentileStat
 
     init(_ runs: some Collection<WorkflowRun>) {
-        let durations = runs.compactMap(\.duration)
-        self.runs = runs.count
-        runTime = durations.reduce(0, +)
-        counts = OutcomeCounts(runs)
-        duration = PercentileStat(durations)
+        self.init(ciPeriodSummary(runs: runs.map(\.ciRun)))
+    }
+
+    init(_ summary: GanninCIMetrics.PeriodSummary) {
+        runs = Int(summary.runs)
+        runTime = summary.runTime
+        counts = OutcomeCounts(summary.counts)
+        duration = PercentileStat(summary.duration)
     }
 }
 
@@ -189,18 +191,19 @@ nonisolated struct ActionsBucket: Identifiable, Hashable {
 
     var id: Date { start }
 
+    init(_ bucket: CiBucket) {
+        start = Date(timeIntervalSince1970: bucket.start)
+        counts = OutcomeCounts(bucket.counts)
+        duration = PercentileStat(bucket.duration)
+        runTime = bucket.runTime
+    }
+
     /// Runs by day, or by week from Mondays, across `[from, to]`.
     static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
-        let byStart = Dictionary(grouping: runs) { granularity.start(of: $0.createdAt) }
-        var buckets: [ActionsBucket] = []
-        var start = granularity.start(of: from)
-        while start <= to {
-            let runs = byStart[start] ?? []
-            let durations = runs.compactMap(\.duration)
-            buckets.append(ActionsBucket(start: start, counts: OutcomeCounts(runs), duration: PercentileStat(durations), runTime: durations.reduce(0, +)))
-            start = granularity.next(after: start)
-        }
-        return buckets
+        ciBuckets(
+            runs: runs.map(\.ciRun), granularity: granularity.library, from: from.timeIntervalSince1970, to: to.timeIntervalSince1970,
+            timeZone: nil
+        ).map(ActionsBucket.init)
     }
 }
 
@@ -229,7 +232,7 @@ nonisolated struct StackedRunTime: Hashable {
         let value: TimeInterval
     }
 
-    static let others = "Others"
+    static let others = ciOthers()
     /// Series in order, biggest first, Others last when there are any.
     let series: [String]
     let points: [Point]
@@ -237,16 +240,12 @@ nonisolated struct StackedRunTime: Hashable {
     /// `items` are (when, group, duration); at most `top` groups keep
     /// their own series.
     init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
-        let totals = Dictionary(grouping: items, by: \.group).mapValues { $0.reduce(0) { $0 + $1.duration } }
-        let ranked = totals.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
-        let kept = Set(ranked.prefix(top))
-        series = Array(ranked.prefix(top)) + (ranked.count > top ? [Self.others] : [])
-        var sums: [Date: [String: TimeInterval]] = [:]
-        for item in items {
-            let key = kept.contains(item.group) ? item.group : Self.others
-            sums[granularity.start(of: item.at), default: [:]][key, default: 0] += item.duration
-        }
-        points = sums.flatMap { start, values in values.map { Point(start: start, series: $0.key, value: $0.value) } }
+        let stacked = ciStacked(
+            items: items.map { CiStackedItem(at: $0.at.timeIntervalSince1970, group: $0.group, duration: $0.duration) },
+            granularity: granularity.library, top: UInt32(top), timeZone: nil
+        )
+        series = stacked.series
+        points = stacked.points.map { Point(start: Date(timeIntervalSince1970: $0.start), series: $0.series, value: $0.value) }
     }
 }
 
@@ -347,6 +346,10 @@ nonisolated struct ActionsMetrics: Sendable {
         return red
     }
 
+    /// Differs for every value built, so a page keys what it derives from one
+    /// on this: no input or date of a closed window's tells two apart.
+    let build = UUID()
+
     init(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) {
         self.window = window
         let interval = window.interval(now: now)
@@ -369,9 +372,9 @@ nonisolated struct ActionsMetrics: Sendable {
         for (key, all) in byWorkflow {
             let runs = all.filter { $0.createdAt >= windowStart && $0.createdAt < now }.sorted { $0.createdAt > $1.createdAt }
             guard let latest = runs.first else { continue }
-            let durations = runs.compactMap(\.duration)
-            let early = runs.filter { $0.createdAt < halfway }.compactMap(\.duration)
-            let late = runs.filter { $0.createdAt >= halfway }.compactMap(\.duration)
+            let durations = runs.durations
+            let early = runs.filter { $0.createdAt < halfway }.durations
+            let late = runs.filter { $0.createdAt >= halfway }.durations
             var change: Double?
             if early.count >= 5, late.count >= 5,
                let before = PercentileStat(early).median, let after = PercentileStat(late).median, before >= 30 {
@@ -393,8 +396,8 @@ nonisolated struct ActionsMetrics: Sendable {
                 counts: OutcomeCounts(runs),
                 duration: PercentileStat(durations),
                 runTime: durations.reduce(0, +),
-                retried: runs.filter { $0.attempt > 1 }.count,
-                passedOnRetry: runs.filter(\.passedOnRetry).count,
+                retried: Int(ciRetried(runs: runs.map(\.ciRun))),
+                passedOnRetry: Int(ciPassedOnRetries(runs: runs.map(\.ciRun))),
                 mixedCommits: mixed,
                 keptGoing: overtaken.keptGoing,
                 keptGoingTime: overtaken.time,
@@ -410,42 +413,40 @@ nonisolated struct ActionsMetrics: Sendable {
         self.workflows = workflows
 
         previous = PeriodSummary(before)
-        hasPrevious = !history.repositories.isEmpty && history.repositories.values.allSatisfy { $0.coveredFrom <= previousStart }
-        let beforeByRepo = Dictionary(grouping: before, by: \.repo)
-        let totalRunTime = inWindow.compactMap(\.duration).reduce(0, +)
-        repos = Dictionary(grouping: workflows, by: \.repo)
-            .map { repo, workflows in
-                let runs = workflows.flatMap(\.runs)
-                let current = PeriodSummary(runs)
-                return RepoStats(
-                    repo: repo,
-                    workflows: workflows,
-                    current: current,
-                    previous: PeriodSummary(beforeByRepo[repo] ?? []),
-                    histogram: DurationHistogram(runs.compactMap(\.duration)),
-                    weeks: ActionsBucket.buckets(runs, .week, from: windowStart, to: now),
-                    share: totalRunTime > 0 ? current.runTime / totalRunTime : 0
-                )
-            }
-            .sorted { ($0.current.runTime, $1.repo) > ($1.current.runTime, $0.repo) }
-        counts = OutcomeCounts(inWindow)
-        let durations = inWindow.compactMap(\.duration)
-        duration = PercentileStat(durations)
-        runTime = durations.reduce(0, +)
-        retried = inWindow.filter { $0.attempt > 1 }.count
-        passedOnRetry = inWindow.filter(\.passedOnRetry).count
-        var branchCounts = OutcomeCounts()
-        for workflow in workflows {
-            for run in workflow.defaultBranch?.recent ?? [] where run.createdAt >= windowStart { branchCounts.add(run.outcome) }
+        hasPrevious = ciHasPrevious(
+            coveredFrom: history.repositories.values.map(\.coveredFrom.timeIntervalSince1970),
+            previousStart: previousStart.timeIntervalSince1970
+        )
+        let packed = inWindow.map(\.ciRun)
+        let byRepo = Dictionary(grouping: workflows, by: \.repo)
+        repos = ciRepoSummaries(
+            current: packed, previous: before.map(\.ciRun), from: windowStart.timeIntervalSince1970,
+            to: now.timeIntervalSince1970, timeZone: nil
+        ).map { repo in
+            RepoStats(
+                repo: repo.repo,
+                workflows: byRepo[repo.repo] ?? [],
+                current: PeriodSummary(repo.current),
+                previous: PeriodSummary(repo.previous),
+                histogram: DurationHistogram(counts: repo.histogram),
+                weeks: repo.weeks.map(ActionsBucket.init),
+                share: repo.share
+            )
         }
-        defaultBranchCounts = branchCounts
+        let current = PeriodSummary(ciPeriodSummary(runs: packed))
+        counts = current.counts
+        duration = current.duration
+        runTime = current.runTime
+        retried = Int(ciRetried(runs: packed))
+        passedOnRetry = Int(ciPassedOnRetries(runs: packed))
+        defaultBranchCounts = OutcomeCounts(workflows.flatMap { $0.defaultBranch?.recent ?? [] }.filter { $0.createdAt >= windowStart })
         repoCount = Set(inWindow.map(\.repo)).count
         windowRuns = Array(inWindow)
         self.now = now
 
         events = Dictionary(grouping: inWindow, by: \.event)
             .map { event, runs in
-                let durations = runs.compactMap(\.duration)
+                let durations = runs.durations
                 return EventStats(event: event, counts: OutcomeCounts(runs), duration: PercentileStat(durations), runTime: durations.reduce(0, +))
             }
             .sorted { ($0.counts.ran, $1.event) > ($1.counts.ran, $0.event) }
@@ -464,13 +465,13 @@ nonisolated struct ActionsMetrics: Sendable {
 
     /// Run time per period by repo, across the org.
     func runTimeByRepo(_ granularity: IssueMetrics.Granularity) -> StackedRunTime {
-        StackedRunTime(windowRuns.compactMap { run in run.duration.map { (at: run.createdAt, group: run.shortName, duration: $0) } }, granularity: granularity)
+        StackedRunTime(windowRuns.timed.map { (at: $0.run.createdAt, group: $0.run.shortName, duration: $0.duration) }, granularity: granularity)
     }
 
     /// Run time per period by workflow, in one repo.
     func runTimeByWorkflow(_ granularity: IssueMetrics.Granularity, repo: String) -> StackedRunTime {
         let runs = windowRuns.filter { $0.repo == repo }
-        return StackedRunTime(runs.compactMap { run in run.duration.map { (at: run.createdAt, group: run.name, duration: $0) } }, granularity: granularity)
+        return StackedRunTime(runs.timed.map { (at: $0.run.createdAt, group: $0.run.name, duration: $0.duration) }, granularity: granularity)
     }
 
     /// The end of the window, for charts that run up to now.
@@ -584,7 +585,7 @@ nonisolated struct JobStats: Identifiable, Hashable {
 
     /// Latest-attempt jobs grouped by name (matrix values folded together),
     /// by run time, most first.
-    @MainActor static func stats(runs: [WorkflowRun], jobs: [Int: [WorkflowJob]], from: Date = .distantPast, to: Date = .now) -> [JobStats] {
+    static func stats(runs: [WorkflowRun], jobs: [Int: [WorkflowJob]], from: Date = .distantPast, to: Date = .now) -> [JobStats] {
         var latest: [String: [WorkflowJob]] = [:]
         var retried: [String: Int] = [:]
         for run in runs {
@@ -598,8 +599,7 @@ nonisolated struct JobStats: Identifiable, Hashable {
         }
         let weekStarts = from == .distantPast ? [] : MetricsStore.weeks(from: from, to: to)
         var stats = latest.map { name, jobs in
-            var counts = OutcomeCounts()
-            for job in jobs { counts.add(job.outcome) }
+            let counts = OutcomeCounts(outcomes: jobs.map(\.outcome))
             let durations = jobs.compactMap(\.duration)
             let byWeek = Dictionary(grouping: jobs) { Calendar.metrics.startOfWeek(for: $0.startedAt ?? $0.createdAt ?? .distantPast) }
             return JobStats(

@@ -440,8 +440,10 @@ struct NotesSheet: View {
     let message: String
     /// What Claude is asked to do with it.
     let rewrite: String
-    let build: () -> String
+    let build: () async -> String
     @State private var text = ""
+    /// Whether `build` has given `text`; editing and sending wait for it.
+    @State private var ready = false
     @State private var editing = false
     @State private var status: String?
     @State private var working = false
@@ -460,7 +462,10 @@ struct NotesSheet: View {
             }
             .padding(12)
             Divider()
-            if editing {
+            if !ready {
+                ProgressView("Working out the numbers.")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if editing {
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
             } else {
@@ -478,23 +483,28 @@ struct NotesSheet: View {
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Rewrite with Claude") { rewriteWithClaude() }
-                    .disabled(working)
+                    .disabled(working || !ready)
                     .help("Ask Claude to make it a short, readable update, keeping every fact")
                 Button("Copy") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                     status = "Copied"
                 }
+                .disabled(!ready)
                 if configs.config(for: org).harness != nil {
                     Button("Commit to Harness") { commit() }
-                        .disabled(working)
+                        .disabled(working || !ready)
                         .help("Commit it to the harness as \(path)")
                 }
             }
             .padding(12)
         }
         .frame(minWidth: 640, idealWidth: 760, minHeight: 560, idealHeight: 720)
-        .onAppear { text = build() }
+        .task {
+            guard !ready else { return }
+            text = await build()
+            ready = true
+        }
     }
 
     private func commit() {
@@ -551,12 +561,15 @@ struct DigestSheet: View {
         )
     }
 
-    private func build() -> String {
+    private func build() async -> String {
         guard let history = metricsStore.history(for: org) else { return "No metrics yet." }
         let members = orgs.members(for: org)
         let config = configs.config(for: org)
         let metrics = OrgMetrics(history: history, window: MetricsWindow(code: 7), team: team, members: members, hidden: hidden.keys, config: config)
-        let actions = actionsStore.history(for: org).map { ActionsMetrics(history: $0, window: MetricsWindow(code: 7), config: config) }
+        let runs = actionsStore.history(for: org)
+        let actions = await Task.detached(priority: .userInitiated) {
+            runs.map { ActionsMetrics(history: $0, window: MetricsWindow(code: 7), config: config) }
+        }.value
         return WeeklyDigest.markdown(
             org: orgs.org(login: org)?.displayName ?? org, metrics: metrics, issues: issueStore.history(for: org), config: config,
             actions: actions, people: peopleDates.all(in: org), members: members,

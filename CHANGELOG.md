@@ -19,12 +19,14 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 - Harness › Workflows offers **Rounds** for a reviewer step in a `local` stage, from 1 to 5, and its card shows them (three when the step sets none). A step set to 1 round keeps 1 instead of reading as unset, which means three. A finding holds the push only while some local reviewer has a round left after the current one, so a lone reviewer with 1 round sends the session its findings without holding the push
 
 ### Changed
-- The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page.
+- The Actions page works out its numbers in the background and only when something they depend on changes (a sync, the window, the org's settings), not on every redraw, so it no longer stalls the app while it does. The first time the page opens it shows "Working out the numbers." for a moment, then the page. The pages it opens (a repository, workflow, job, pull request or person), its charts, the Overview's red workflows and the weekly digest now work theirs out in the background too.
 - Changing an issue's labels, assignees, status or board fields now redraws only the pages showing that org's issues or that board, not every issue and board page, so the change shows straight away on large orgs.
 - Avatars are downloaded at the size they're shown (twice it, for Retina) instead of GitHub's 460px original, which cuts memory and network use on pages with many people.
 - Each window builds its workload and delivery metrics once and rebuilds them only when the synced data, window, team, hidden items, settings or the hour change, not when you select an item, open a drawer or hover. This cuts memory use and CPU on large orgs.
 
 ### Fixed
+- The day-by-day CI charts no longer show empty days after the clocks go forward at midnight, as they do in Chile and Cuba. Every day after it was left blank, whatever ran
+- The GPUI app's CI page counts its window in calendar days, as the Mac app does, so across a clock change its numbers can differ slightly from before
 - A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push (not `main` or `master`, and the newest four) and searches GitHub for each one.
 - A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included.
 - An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh

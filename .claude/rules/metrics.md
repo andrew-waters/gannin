@@ -3,6 +3,7 @@ paths:
   - "Gannin/Metrics/**"
   - "Gannin/Investments/**"
   - "Gannin/Actions/**"
+  - "ci-metrics/**"
 ---
 
 # Metrics, Investments, Actions
@@ -35,5 +36,12 @@ paths:
 - Never flag failures on PRs alone: that is CI doing its job. Never use colour alone for outcomes.
 - Match runs to PRs with `PullRequestCI.match` only: GitHub lists a run's PRs only while they're open and from the same repo, so merged PRs are matched by `MetricPullRequest.headRef`, and a refetched run keeps the numbers it was first listed with (`ActionsStore.sync`).
 
+## Shared CI calculations (`ci-metrics/`)
+- Put any CI calculation the Mac app and the GPUI pilot both make in `ci-metrics/`, never in either app: two copies show different numbers for the same runs.
+- Pass runs across in one call (`CiRun`), and read outcomes through `CIOutcomes`: each call into the library costs about a microsecond, and there are tens of thousands of runs.
+- Never work anything out from every run or job on the main actor, in a view's body included: it stalls the app. Build it with `BackgroundValue`, keyed on what it reads.
+- Pass `nil` as the library's time zone in the app: a zone name picks the data compiled into the library, which can be older than the system's and start days an hour off from the chart labels.
+- When a number is meant to change, rewrite `ci-metrics/fixtures/expected.json` (`UPDATE_EXPECTED=1 cargo test --features ffi`); `CIMetricsTests` reads it too.
+
 ## Testing
-- `PullRequestCITests` covers run matching, a PR's time split, the rank correlation, size bands and overtaken runs. `OrgMetricsTests` covers merged counts, cycle time, time to first review, unreviewed PRs, review outcomes, reviewers, people and the previous period, with excluded authors and reviewers, a team and hidden PRs; run it unedited after changing `OrgMetrics.init`. No tests cover `Scorecard`, the rest of `ActionsMetrics` or `InvestmentConfig` (only `SessionBriefGoalsTests.swift` touches goals). Check by hand against the glossary after changing a definition.
+- `PullRequestCITests` covers run matching, a PR's time split, the rank correlation, size bands and overtaken runs. `OrgMetricsTests` covers merged counts, cycle time, time to first review, unreviewed PRs, review outcomes, reviewers, people and the previous period, with excluded authors and reviewers, a team and hidden PRs; run it unedited after changing `OrgMetrics.init`. `CIMetricsTests` covers the library's results through its bindings and how `ActionsMetrics` reads them. No tests cover `Scorecard`, the rest of `ActionsMetrics` or `InvestmentConfig` (only `SessionBriefGoalsTests.swift` touches goals). Check by hand against the glossary after changing a definition.

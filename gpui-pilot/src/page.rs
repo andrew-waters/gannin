@@ -5,7 +5,7 @@ use crate::charts::{self, histogram_cell, legend, spark_bars, Scale, Theme};
 use crate::data::{self, History, CURRENT_VERSION};
 use crate::format::{compact_duration, duration_or_dash, percent, Change};
 use crate::state::CiSaved;
-use crate::metrics::{ActionsMetrics, Granularity, RepoStats, Stacked};
+use crate::metrics::{ActionsMetrics, Granularity, GranularityLabel as _, RepoStats, Stacked};
 use chrono::Utc;
 use gpui::{
     div, prelude::*, px, ClickEvent, Context, EventEmitter, FontWeight, Hsla, SharedString, Subscription, Window,

@@ -1,4 +1,5 @@
 import Foundation
+import GanninCIMetrics
 
 /// One GitHub Actions workflow run, as the runs list reports its latest
 /// attempt. Earlier attempts aren't listed, so a run that failed and was
@@ -39,29 +40,20 @@ nonisolated struct WorkflowRun: Codable, Hashable, Identifiable {
 
     var isCompleted: Bool { status == "completed" }
 
-    var outcome: RunOutcome {
-        guard isCompleted else { return .running }
-        switch conclusion {
-        case "success": return .success
-        case "failure", "timed_out", "startup_failure": return .failure
-        case "cancelled": return .cancelled
-        default: return .skipped
-        }
-    }
+    var outcome: RunOutcome { CIOutcomes.of(status: status, conclusion: conclusion) }
 
     /// Wall-clock time of the latest attempt, start to last update, for
-    /// completed runs that ran (not skipped).
+    /// completed runs that ran (not skipped). Each read calls the library, so
+    /// over many runs use `durations`, `timed` or `totalDuration`.
     var duration: TimeInterval? {
-        guard isCompleted, outcome != .skipped, let startedAt else { return nil }
-        let seconds = updatedAt.timeIntervalSince(startedAt)
-        return seconds >= 0 ? seconds : nil
+        ciDuration(outcome: outcome.library, started: startedAt?.timeIntervalSince1970, updated: updatedAt.timeIntervalSince1970)
     }
 
     /// When the latest attempt ended, for completed runs.
     var finishedAt: Date? { isCompleted ? updatedAt : nil }
 
     /// Passed only after being re-run, the usual sign of a flaky job.
-    var passedOnRetry: Bool { outcome == .success && attempt > 1 }
+    var passedOnRetry: Bool { ciPassedOnRetry(outcome: outcome.library, attempt: Int64(attempt)) }
 
     var shortName: String { repo.split(separator: "/").last.map(String.init) ?? repo }
 }
@@ -93,15 +85,7 @@ nonisolated struct WorkflowJob: Codable, Hashable, Identifiable {
     let steps: [WorkflowStep]
     let url: URL?
 
-    var outcome: RunOutcome {
-        guard status == "completed" else { return .running }
-        switch conclusion {
-        case "success": return .success
-        case "failure", "timed_out", "startup_failure": return .failure
-        case "cancelled": return .cancelled
-        default: return .skipped
-        }
-    }
+    var outcome: RunOutcome { CIOutcomes.of(status: status, conclusion: conclusion) }
 
     var duration: TimeInterval? {
         guard outcome != .skipped, let startedAt, let completedAt else { return nil }

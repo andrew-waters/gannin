@@ -1,0 +1,30 @@
+[package]
+name = "gannin-ci-metrics"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Gannin's CI (Actions) metric calculations, shared by the Mac app and the GPUI pilot"
+
+[lib]
+# staticlib is what the Mac app links.
+crate-type = ["lib", "staticlib"]
+
+[features]
+# The Swift bindings, for the Mac app. The pilot uses the Rust API.
+ffi = ["dep:uniffi", "dep:chrono-tz", "chrono/clock"]
+serde = ["dep:serde"]
+bindgen = ["ffi", "uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+required-features = ["bindgen"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+uniffi = { version = "0.33", optional = true }
+chrono-tz = { version = "0.10", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+chrono-tz = "0.10"
+serde_json = { version = "1", features = ["float_roundtrip"] }

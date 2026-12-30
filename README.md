@@ -32,7 +32,10 @@ brew install --cask andrew-waters/tap/gannin
 
 ## Running
 
-Requires Xcode 26 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+Requires Xcode 26 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and
+[Rust](https://rustup.rs): the app links the library in `ci-metrics/`, which Xcode builds with
+`cargo`. A build for both Apple silicon and Intel, as CI and releases make, also needs
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
 ```bash
 brew install xcodegen
@@ -55,6 +58,8 @@ Releases are tags; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Layout
 
+- `ci-metrics/`: the CI (Actions) metric calculations, a Rust library the app and the GPUI pilot
+  (`gpui-pilot/`) share. `cargo test --features ffi` there tests it.
 - `Gannin/`: the app, one folder per feature (`Sessions/`, `Harness/`, `Metrics/`, `Sandbox/`
   and so on). `GanninTests/` holds its unit tests (Swift Testing).
 - `docs-site/`: the user docs at [gannin.ai/docs](https://gannin.ai/docs), an Astro Starlight

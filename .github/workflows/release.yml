@@ -132,6 +132,10 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
+      # The archive links ci-metrics/ for both architectures.
+      - name: Add the Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - name: Install the Developer ID certificate
         env:
           CERTIFICATE_P12: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12 }}
