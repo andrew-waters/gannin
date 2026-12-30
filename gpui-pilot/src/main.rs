@@ -21,6 +21,7 @@ mod charts;
 mod check_detail;
 mod data;
 mod detail;
+mod dictate;
 mod folders;
 mod format;
 mod explain;

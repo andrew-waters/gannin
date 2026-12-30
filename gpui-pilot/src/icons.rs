@@ -23,11 +23,17 @@ pub const TABS_TOP: &str = "icons/gannin_tabs_top.svg";
 pub const NOTE: &str = "icons/file_text_outlined.svg";
 /// Security: a shield with a tick, in the same 1.2 stroke.
 pub const SHIELD: &str = "icons/gannin_shield.svg";
+/// Microphone for voice dictation, in the same 1.2 stroke.
+pub const MIC: &str = "icons/gannin_mic.svg";
 
 const OWN: &[(&str, &str)] = &[
     (
         SHIELD,
         r#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M8 2L3 4v3.6c0 3 2.1 5.4 5 6.4 2.9-1 5-3.4 5-6.4V4L8 2Z" stroke="black" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.8 8.1l1.6 1.6 2.9-3.1" stroke="black" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+    ),
+    (
+        MIC,
+        r#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" stroke="black" stroke-width="1.2"/><path d="M3.75 7.75a4.25 4.25 0 0 0 8.5 0M8 12v2M5.75 14h4.5" stroke="black" stroke-width="1.2" stroke-linecap="round"/></svg>"#,
     ),
     (
         COMMIT,

@@ -64,6 +64,7 @@ pub struct MarraView {
     docked: bool,
     focus: FocusHandle,
     composer: Entity<editor::Editor>,
+    dictation: crate::dictate::Dictation,
     /// The thread open: "main", "e:<id>" or "s:<window:id>".
     open: Option<String>,
     /// The org the window is narrowed to.
@@ -205,6 +206,7 @@ impl MarraView {
             docked,
             focus: cx.focus_handle(),
             composer,
+            dictation: crate::dictate::Dictation::new(),
             open: None,
             scope: None,
             unread_only: false,
@@ -595,7 +597,20 @@ impl MarraView {
         cx.notify();
     }
 
+    fn press_dictation_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hold = crate::dictate::prefs().hold_to_talk;
+        let editor = self.composer.clone();
+        self.dictation.trigger(editor, hold, window, cx, |this| &mut this.dictation, Self::send);
+    }
+
+    fn release_dictation_hold(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.release_hold() {
+            cx.notify();
+        }
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         let text = self.composer.read(cx).text(cx).trim().to_string();
         if text.is_empty() {
             return;
@@ -2940,6 +2955,30 @@ impl MarraView {
                         })),
                 )
             })
+            .when_some(self.dictation.error().map(str::to_string), |d, err| {
+                d.child(
+                    div()
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.orange())
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id("marra-dictate-err-dismiss")
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dictation.clear_error();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2950,7 +2989,7 @@ impl MarraView {
                     .py_2()
                     .rounded(px(18.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if self.dictation.is_active() { theme.critical() } else { theme.border })
                     .bg(theme.bg)
                     .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
@@ -2982,6 +3021,24 @@ impl MarraView {
                         }
                     }))
                     .child(div().flex_1().min_w_0().py_0p5().child(self.composer.clone()))
+                    .child({
+                        let hold = crate::dictate::prefs().hold_to_talk;
+                        crate::dictate::mic_button(
+                            "marra-dictate",
+                            self.dictation.is_active(),
+                            self.dictation.status(),
+                            self.dictation.level(),
+                            true,
+                            true,
+                            theme,
+                        )
+                        .when(hold, |b| {
+                            b.on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                this.press_dictation_key(window, cx);
+                            }))
+                        })
+                        .when(!hold, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press_dictation_key(window, cx))))
+                    })
                     .child(if busy {
                         div()
                             .id("stop")
@@ -3088,6 +3145,28 @@ impl Render for MarraView {
         div()
             .id("marra")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if composing && crate::dictate::is_trigger_key_down(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.press_dictation_key(window, cx);
+                    }
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_key_up(event) {
+                    cx.stop_propagation();
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.dictation.is_holding() && crate::dictate::is_trigger_modifier_released(&event.modifiers) {
+                    this.release_dictation_hold(cx);
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.release_dictation_hold(cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let k = &event.keystroke;
                 if k.modifiers.alt && !k.modifiers.platform {
