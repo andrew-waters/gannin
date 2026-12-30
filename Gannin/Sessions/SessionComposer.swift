@@ -264,10 +264,16 @@ struct SessionQuestionCard: View {
     /// A permission prompt just approved hides at once, before the hook
     /// that would otherwise confirm it (`SessionStore.confirmApproval`).
     static func isAsking(_ session: CodeSession, in sessions: SessionStore) -> Bool {
-        guard sessions.isRunning(session.id) else { return false }
-        if sessions.transcripts[session.id]?.question != nil { return true }
-        guard sessions.state(session.id) == .needsYou else { return false }
-        if let tool = sessions.transcripts[session.id]?.pendingTool, sessions.optimisticApprovals[session.id] == tool.id { return false }
+        isAsking(session.id, in: sessions)
+    }
+
+    /// `isAsking` by ID, for a list that picks sessions without reading
+    /// every record.
+    static func isAsking(_ id: UUID, in sessions: SessionStore) -> Bool {
+        guard sessions.isRunning(id) else { return false }
+        if sessions.transcripts[id]?.question != nil { return true }
+        guard sessions.state(id) == .needsYou else { return false }
+        if let tool = sessions.transcripts[id]?.pendingTool, sessions.optimisticApprovals[id] == tool.id { return false }
         return true
     }
     /// The options picked for each question, by its index.
