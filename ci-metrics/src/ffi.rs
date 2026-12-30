@@ -37,6 +37,9 @@ pub struct CiRun {
     pub updated: f64,
 }
 
+// Swift never calls these. The library's calculations take any `Run`, so this
+// is what lets the `ci_*` exports pass them the runs Swift sends, as the pilot
+// passes its own run type.
 impl crate::Run for CiRun {
     fn repo(&self) -> &str {
         &self.repo
