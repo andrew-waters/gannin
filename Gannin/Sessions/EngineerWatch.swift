@@ -339,7 +339,7 @@ struct EngineerMenu: View {
     private static let maxHeight: CGFloat = 560
 
     var body: some View {
-        let waiting = sessions.sessions.values.filter { sessions.attention[$0.id] != nil }
+        let waiting = sessions.sessions.keys.filter { sessions.attention[$0] != nil }.compactMap { sessions.sessions[$0] }
             .sorted { (sessions.attention[$0.id] ?? .now) < (sessions.attention[$1.id] ?? .now) }
         let needing = watch.myPullRequests.filter { $0.needs != nil }
         let others = watch.myPullRequests.filter { $0.needs == nil }

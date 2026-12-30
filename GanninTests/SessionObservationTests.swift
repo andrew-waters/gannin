@@ -71,6 +71,64 @@ struct SessionObservationTests {
         }
     }
 
+    private func pullRequest(_ number: Int) -> PullRequestReference {
+        PullRequestReference(org: "acme", id: "PR_\(number)", number: number, title: "PR \(number)", repo: "acme/app",
+                             url: URL(string: "https://github.com/acme/app/pull/\(number)")!)
+    }
+
+    private func plan(_ number: Int, about issueNumber: Int) -> CodeSession {
+        var plan = session(number)
+        plan.planning = PlanningInfo(topic: "Topic", documentPath: nil, slug: "topic", issue: session(issueNumber).issue)
+        return plan
+    }
+
+    /// The lookups behind a PR's and an issue's badges and buttons.
+    private func readLookups(_ number: Int, in live: SessionStore) {
+        _ = live.review(of: "PR_\(number)")
+        _ = live.isFinishedReview(of: "PR_\(number)", askedAt: nil)
+        _ = live.session(forIssue: "I_\(number)")
+        _ = live.planningSession(forIssue: "I_\(number)")
+    }
+
+    @Test func lookupsByPullRequestOrIssueIgnoreOtherSessions() {
+        defer { clean() }
+        let (live, _, two) = pair()
+        var review = session(3)
+        review.reviewOf = pullRequest(3)
+        live.add(review)
+        // 1 has a session, 9 has nothing to find.
+        for number in [1, 9] {
+            #expect(!fires(reading: { readLookups(number, in: live) }) { live.update(two.id) { $0.lastActiveAt = .now } })
+            #expect(!fires(reading: { readLookups(number, in: live) }) { live.renameTab(review.id, to: "Renamed \(number)") })
+        }
+        #expect(!fires(reading: { readLookups(9, in: live) }) {
+            var another = session(4)
+            another.reviewOf = pullRequest(4)
+            live.add(another)
+            live.add(session(5))
+            live.add(plan(6, about: 5))
+        })
+    }
+
+    @Test func lookupsFireWhenTheirSessionArrives() {
+        defer { clean() }
+        let live = store()
+        var review = session(1)
+        review.reviewOf = pullRequest(1)
+        #expect(fires(reading: { _ = live.review(of: "PR_1") }) { live.add(review) })
+        #expect(fires(reading: { _ = live.session(forIssue: "I_2") }) { live.add(session(2)) })
+        let planned = plan(3, about: 4)
+        #expect(fires(reading: { _ = live.planningSession(forIssue: "I_4") }) { live.add(planned) })
+        #expect(live.review(of: "PR_1")?.id == review.id)
+        #expect(live.planningSession(forIssue: "I_4")?.id == planned.id)
+        #expect(live.session(forIssue: "I_3") == nil)
+
+        live.update(planned.id) { $0.archivedAt = .now }
+        #expect(live.planningSession(forIssue: "I_4") == nil)
+        live.remove(review.id)
+        #expect(live.review(of: "PR_1") == nil)
+    }
+
     @Test func itsOwnRenameFires() {
         defer { clean() }
         let (live, one, _) = pair()

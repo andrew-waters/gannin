@@ -708,7 +708,7 @@ extension SessionStore {
     /// that is still going. With no request time to compare, it's taken as
     /// the one the review answered.
     func isFinishedReview(of pullRequestID: String, askedAt: Date?) -> Bool {
-        let reviews = sessions.values.filter { $0.reviewOf?.id == pullRequestID }
+        let reviews = reviews(of: pullRequestID)
         guard !reviews.isEmpty, reviews.allSatisfy({ $0.archivedAt != nil }),
               let finishedAt = reviews.compactMap(\.archivedAt).max() else { return false }
         guard let askedAt else { return true }

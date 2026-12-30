@@ -331,11 +331,6 @@ extension SessionStore {
             _ = submit(message, to: id)
         }
     }
-
-    /// The planning session for an issue, if it has one that isn't finished.
-    func planningSession(forIssue id: String) -> CodeSession? {
-        sessions.values.first { $0.planning?.issue?.id == id && $0.archivedAt == nil }
-    }
 }
 
 

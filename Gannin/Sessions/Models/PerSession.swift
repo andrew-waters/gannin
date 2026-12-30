@@ -23,10 +23,13 @@ final class SessionSlot<Value: Equatable> {
 /// Only a session's own value is observed. There is no way to read every
 /// session's value at once here; a view that needs that should walk the
 /// sessions it already observes and read each by ID.
-final class PerSession<Value: Equatable> {
-    private var slots: [UUID: SessionSlot<Value>] = [:]
+typealias PerSession<Value: Equatable> = PerKey<UUID, Value>
 
-    subscript(id: UUID) -> Value? {
+/// `PerSession` under any key: a value for each, observed per key.
+final class PerKey<Key: Hashable, Value: Equatable> {
+    private var slots: [Key: SessionSlot<Value>] = [:]
+
+    subscript(id: Key) -> Value? {
         get { slot(for: id).value }
         set {
             let slot = slot(for: id)
@@ -35,7 +38,7 @@ final class PerSession<Value: Equatable> {
         }
     }
 
-    private func slot(for id: UUID) -> SessionSlot<Value> {
+    private func slot(for id: Key) -> SessionSlot<Value> {
         if let existing = slots[id] { return existing }
         let made = SessionSlot<Value>()
         slots[id] = made

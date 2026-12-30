@@ -471,6 +471,12 @@ final class SessionStore {
     @ObservationIgnored private let helperSets = PerSession<Set<UUID>>()
     /// The reviews that aren't helpers, for grouping the tabs.
     private(set) var reviewIDs: Set<UUID> = []
+    /// Sessions by what they're about, so a view of one PR or issue reads only
+    /// its own: each issue's own sessions and its plans not yet ended by issue
+    /// ID, and each PR's reviews by PR ID. Observed per ID.
+    @ObservationIgnored private let issueSessions = PerKey<String, Set<UUID>>()
+    @ObservationIgnored private let issuePlans = PerKey<String, Set<UUID>>()
+    @ObservationIgnored private let pullRequestReviews = PerKey<String, Set<UUID>>()
 
     func parentID(of id: UUID) -> UUID? { parents[id] }
     func helperIDs(of id: UUID) -> Set<UUID> { helperSets[id] ?? [] }
@@ -1015,14 +1021,11 @@ final class SessionStore {
         let old = sessions[id]
         sessions.set(session, for: id)
 
-        if old?.parentID != session?.parentID {
-            if let parent = old?.parentID {
-                let rest = helperIDs(of: parent).subtracting([id])
-                helperSets[parent] = rest.isEmpty ? nil : rest
-            }
-            if let parent = session?.parentID { helperSets[parent] = helperIDs(of: parent).union([id]) }
-            parents[id] = session?.parentID
-        }
+        move(id, from: old?.parentID, to: session?.parentID, in: helperSets)
+        parents[id] = session?.parentID
+        move(id, from: old.flatMap(Self.ownIssueID), to: session.flatMap(Self.ownIssueID), in: issueSessions)
+        move(id, from: old.flatMap(Self.plannedIssueID), to: session.flatMap(Self.plannedIssueID), in: issuePlans)
+        move(id, from: old?.reviewOf?.id, to: session?.reviewOf?.id, in: pullRequestReviews)
         let isReview = session.map { $0.isPullRequestReview && !$0.isHelper } ?? false
         if reviewIDs.contains(id) != isReview {
             if isReview { reviewIDs.insert(id) } else { reviewIDs.remove(id) }
@@ -1041,14 +1044,43 @@ final class SessionStore {
         }
     }
 
-    /// The issue's own session, not a helper's or a review's.
-    func session(forIssue id: String) -> CodeSession? {
-        sessions.values.first { $0.issue.id == id && !$0.isHelper && !$0.isPullRequestReview && $0.planning == nil }
+    /// Moves `id` from one key's set to another's. An equal pair writes nothing.
+    private func move<Key: Hashable>(_ id: UUID, from old: Key?, to new: Key?, in index: PerKey<Key, Set<UUID>>) {
+        guard old != new else { return }
+        if let old {
+            let rest = (index[old] ?? []).subtracting([id])
+            index[old] = rest.isEmpty ? nil : rest
+        }
+        if let new { index[new] = (index[new] ?? []).union([id]) }
     }
 
+    /// The issue a session is the own session of: not a helper's, a review's
+    /// or a plan's.
+    private static func ownIssueID(_ session: CodeSession) -> String? {
+        session.isHelper || session.isPullRequestReview || session.planning != nil ? nil : session.issue.id
+    }
+
+    /// The issue a plan that hasn't ended is about.
+    private static func plannedIssueID(_ session: CodeSession) -> String? {
+        session.archivedAt == nil ? session.planning?.issue?.id : nil
+    }
+
+    private func newest(of ids: Set<UUID>?) -> CodeSession? {
+        (ids ?? []).compactMap { sessions[$0] }.max { $0.createdAt < $1.createdAt }
+    }
+
+    /// The issue's own session, not a helper's or a review's.
+    func session(forIssue id: String) -> CodeSession? { newest(of: issueSessions[id]) }
+
+    /// The issue's planning session, unless it has ended.
+    func planningSession(forIssue id: String) -> CodeSession? { newest(of: issuePlans[id]) }
+
     /// The review of a PR, by its node ID.
-    func review(of pullRequestID: String) -> CodeSession? {
-        sessions.values.first { $0.reviewOf?.id == pullRequestID }
+    func review(of pullRequestID: String) -> CodeSession? { newest(of: pullRequestReviews[pullRequestID]) }
+
+    /// Every review of a PR, finished ones too.
+    func reviews(of pullRequestID: String) -> [CodeSession] {
+        (pullRequestReviews[pullRequestID] ?? []).compactMap { sessions[$0] }
     }
 
     /// Changes a session as kept, and saves.
