@@ -26,6 +26,7 @@ Add your change under `## [Unreleased]` in the pull request that makes it, in an
 
 ### Fixed
 - The day-by-day CI charts no longer show empty days after the clocks go forward at midnight, as they do in Chile and Cuba. Every day after it was left blank, whatever ran
+- The GPUI app's CI page counts its window in calendar days, as the Mac app does, so across a clock change its numbers can differ slightly from before
 - A session's PRs pane now finds the PRs of a branch Claude made besides the session's own, once a push of that branch has reached the workflow's local review gate. Gannin keeps the branch checked out at each held push (not `main` or `master`, and the newest four) and searches GitHub for each one.
 - A session that already has four or more PRs asks GitHub for up to 20 PRs per branch instead of 5, so a PR no longer drops out of the pane when its branch has several, closed ones included.
 - An issue's timeline now shows which sub-issue a "Sub-issue added" entry was (its title and number) and opens that sub-issue when clicked. Issues already cached show the entry without the name until they are next fetched; open issues are refetched hourly, or use Full Refresh

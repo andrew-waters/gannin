@@ -54,6 +54,9 @@ targets:
     settings:
       base:
         PRODUCT_NAME: GanninCIMetrics
+        # Linked into the app; installed too, it would turn the release's
+        # archive into one that can't be exported.
+        SKIP_INSTALL: YES
         # The generated bindings are written for this, not the app's MainActor.
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         # cargo reads and writes outside the script's declared files.

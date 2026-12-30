@@ -30,10 +30,6 @@ pub fn seconds(time: DateTime<Utc>) -> f64 {
     time.timestamp_millis() as f64 / 1000.0
 }
 
-pub fn local_date(time: DateTime<Utc>) -> NaiveDate {
-    ci::local_date(seconds(time), &Local)
-}
-
 /// Run time per period by group: the biggest few by name, the rest as Others.
 #[derive(Clone, Default)]
 pub struct Stacked {
