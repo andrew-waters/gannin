@@ -25,8 +25,10 @@ paths:
 - Insert a tab only through `insertionIndex` and walk them through `displayedTabs`, never `tabs` directly: `tabs` is the one stored order, and the groups (work, then reviews) are derived from it by `tabGroups`, so a writer that skips the helper leaves reviews among work. `SessionTabBar` likewise renders from `tabGroups`, with the group divider only when both groups are non-empty.
 
 ## Per-session state
-- Keep a value that changes while a session works in a `PerSession` (`@ObservationIgnored let`), not a `[UUID: Value]` property: `@Observable` tracks the property, not the key, so one session's change re-runs every view that read any session's. `transcripts`, `states`, `attention`, `pullRequestInfo`, `pullRequestErrors`, `optimisticApprovals` and `changeCounts` are; `sessions` and the dictionaries written only by a user action still aren't.
+- Keep a value that changes while a session works in a `PerSession` (`@ObservationIgnored let`), not a `[UUID: Value]` property: `@Observable` tracks the property, not the key, so one session's change re-runs every view that read any session's. `sessions` (the records, a `SessionRecords`), `transcripts`, `states`, `attention`, `pullRequestInfo`, `pullRequestErrors`, `optimisticApprovals` and `changeCounts` are; the dictionaries written only by a user action, `reviewDrafts` among them, aren't.
 - Never iterate or filter a `PerSession`: it has no whole-collection read. Walk `sessions` and read each by ID.
+- In a view that shows some sessions, never read `sessions.values`, or filter or sort it: it reads every record, so any session's change re-runs the view. Start from `activeIDs`, `archivedIDs`, `helperIDs` or the tabs and read each by ID.
+- Write a record only through `put(_:for:)` (`update` and `amend` do): it keeps the ID indexes in step, and a write that skips it leaves a session out of its lists or tab group.
 
 ## Wrap-up on close (`WrapUp.swift`)
 - Measure unpushed commits against the upstream, else `origin/<branch>`: a sandbox records no upstream. Read it with its own `SessionChanges`, whatever mode the pane is in (`WorktreeChanges.notPushed`).

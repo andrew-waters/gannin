@@ -39,7 +39,8 @@ struct SessionsWindow: View {
     /// New Issue from this window, in the org of the session showing, and
     /// in its issue's repo when it has one. Nil with no session to go on.
     private var newIssueAction: NewIssueAction? {
-        let session = sessions.selectedTab.flatMap { sessions.sessions[$0] } ?? sessions.sessions.values.first
+        // Not `values.first`, which would read every session's record.
+        let session = sessions.selectedTab.flatMap { sessions.sessions[$0] } ?? sessions.sessions.keys.first.flatMap { sessions.sessions[$0] }
         guard let session else { return nil }
         return NewIssueAction(window: windowID) { context in
             newIssue = context ?? NewIssueContext(org: session.org, repo: session.hasNoIssue ? nil : session.issue.repo)
@@ -189,12 +190,11 @@ private struct SessionTabBar: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
                     let groups = sessions.tabGroups
-                    let helpers = sessions.helpersByParent()
-                    tabs(groups.work, helpers: helpers)
+                    tabs(groups.work)
                     if !groups.work.isEmpty && !groups.reviews.isEmpty {
                         TabGroupDivider()
                     }
-                    tabs(groups.reviews, helpers: helpers)
+                    tabs(groups.reviews)
                 }
             }
             .scrollIndicators(.never)
@@ -218,35 +218,8 @@ private struct SessionTabBar: View {
         .background(SessionTabColors.bar)
     }
 
-    @ViewBuilder
-    private func tabs(_ ids: [UUID], helpers: [UUID: [CodeSession]]) -> some View {
-        ForEach(ids, id: \.self) { id in
-            if let session = sessions.sessions[id] {
-                let own = helpers[id] ?? []
-                SessionTabItem(
-                    session: session, helpers: own, status: status(of: session, helpers: own),
-                    isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview
-                )
-                .equatable()
-                Divider()
-            } else if let draft = sessions.planningDrafts[id] {
-                DraftTabItem(id: id, draft: draft, isSelected: sessions.selectedTab == id && !sessions.showingOverview)
-                Divider()
-            }
-        }
-    }
-
-    /// What a tab shows that comes from the store's per-session dictionaries.
-    /// Read here, once for every tab, so a tab's own body reads none of
-    /// them and re-runs only when its own values change.
-    private func status(of session: CodeSession, helpers: [CodeSession]) -> SessionTabItem.Status {
-        SessionTabItem.Status(
-            state: sessions.state(session.id),
-            // A helper waiting on you marks its session's tab, where it shows.
-            waiting: ([session] + helpers).contains { sessions.attention[$0.id] != nil },
-            asksToWrapUp: sessions.asksToWrapUp(session.id, helpers: helpers),
-            hasReviewer: session.pairing?.reviewerID.map { sessions.sessions[$0] != nil } ?? false
-        )
+    private func tabs(_ ids: [UUID]) -> some View {
+        ForEach(ids, id: \.self) { SessionTabEntry(id: $0) }
     }
 
     /// Jumps to the session waiting on you longest.
@@ -383,8 +356,8 @@ private struct NewSessionPopover: View {
     /// Not in a tab, not archived, and not a helper (helpers show in their
     /// session's tab), newest first.
     private var closed: [CodeSession] {
-        sessions.sessions.values
-            .filter { !sessions.tabs.contains($0.id) && $0.archivedAt == nil && !$0.isHelper }
+        sessions.activeNonHelpers
+            .filter { !sessions.tabs.contains($0.id) }
             .sorted { sessions.lastActive($0) > sessions.lastActive($1) }
     }
 
@@ -429,7 +402,7 @@ private struct NewSessionPopover: View {
 
     @ViewBuilder
     private var quickActions: some View {
-        let org = sessions.selectedTab.flatMap { sessions.sessions[$0]?.org } ?? sessions.sessions.values.first?.org
+        let org = sessions.selectedTab.flatMap { sessions.sessions[$0]?.org } ?? sessions.sessions.keys.first.flatMap { sessions.sessions[$0]?.org }
         if let org {
             // In the harness of the session showing, when there is one.
             let harness = sessions.selectedTab.flatMap { sessions.sessions[$0]?.harnessRepo }
@@ -699,11 +672,45 @@ private struct DraftTabItem: View {
     }
 }
 
+/// A tab's place in the bar. It does the store reads for its tab, so a change
+/// to one session re-runs that session's entry, and neither the bar nor
+/// another's.
+private struct SessionTabEntry: View {
+    @Environment(SessionStore.self) private var sessions
+    let id: UUID
+
+    var body: some View {
+        if let session = sessions.sessions[id] {
+            let helpers = sessions.helpers(of: id)
+            SessionTabItem(
+                session: session, helpers: helpers, status: status(of: session, helpers: helpers),
+                isSelected: sessions.selectedTab.map(sessions.tabOwner) == id && !sessions.showingOverview
+            )
+            .equatable()
+            Divider()
+        } else if let draft = sessions.planningDrafts[id] {
+            DraftTabItem(id: id, draft: draft, isSelected: sessions.selectedTab == id && !sessions.showingOverview)
+            Divider()
+        }
+    }
+
+    /// What the tab shows that comes from the store's other per-session values.
+    private func status(of session: CodeSession, helpers: [CodeSession]) -> SessionTabItem.Status {
+        SessionTabItem.Status(
+            state: sessions.state(session.id),
+            // A helper waiting on you marks its session's tab, where it shows.
+            waiting: ([session] + helpers).contains { sessions.attention[$0.id] != nil },
+            asksToWrapUp: sessions.asksToWrapUp(session.id, helpers: helpers),
+            hasReviewer: session.pairing?.reviewerID.map { sessions.sessions[$0] != nil } ?? false
+        )
+    }
+}
+
 /// One session's tab. `Equatable`, and drawn with `.equatable()`, so it re-runs
 /// only when one of its inputs changes: it reads nothing from `sessions` in its
-/// body (the tab bar passes `helpers` and `status`), only in actions and the
-/// context menu, which run later. Anything new it shows from the store goes in
-/// `Status`, or the tab won't redraw when that changes.
+/// body (`SessionTabEntry` passes `helpers` and `status`), only in actions and
+/// the context menu, which run later. Anything new it shows from the store goes
+/// in `Status`, or the tab won't redraw when that changes.
 private struct SessionTabItem: View, Equatable {
     /// What the tab shows from the store's per-session dictionaries.
     struct Status: Equatable {
@@ -719,8 +726,7 @@ private struct SessionTabItem: View, Equatable {
     @Environment(SessionStore.self) private var sessions
     @Environment(\.openWindow) private var openWindow
     let session: CodeSession
-    /// `sessions.helpers(of: session.id)`, passed in: the tab bar works them
-    /// out for every tab in one pass.
+    /// `sessions.helpers(of: session.id)`.
     let helpers: [CodeSession]
     let status: Status
     let isSelected: Bool

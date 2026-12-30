@@ -301,6 +301,30 @@ enum SessionState: String {
     }
 }
 
+/// Every session's record by ID, observed per session: a view that reads one
+/// session's re-runs when that one changes and not when another does. `keys`
+/// and `isEmpty` change only when a session is added or removed. `values`
+/// reads every record, so any session's change re-runs a view that read it.
+@Observable
+final class SessionRecords {
+    private(set) var keys: Set<UUID> = []
+    @ObservationIgnored private let records = PerSession<CodeSession>()
+
+    subscript(id: UUID) -> CodeSession? { records[id] }
+    var values: [CodeSession] { keys.compactMap { records[$0] } }
+    var isEmpty: Bool { keys.isEmpty }
+
+    /// Sets or removes (nil) a record. Only the store writes them.
+    fileprivate func set(_ session: CodeSession?, for id: UUID) {
+        records[id] = session
+        if session == nil {
+            if keys.contains(id) { keys.remove(id) }
+        } else if !keys.contains(id) {
+            keys.insert(id)
+        }
+    }
+}
+
 /// Every Claude Code session, kept across launches so a session can be
 /// resumed (`claude --resume`) in its worktree. The terminals live here, not
 /// in the windows, so closing a session's window leaves claude running.
@@ -433,12 +457,18 @@ final class SessionStore {
     /// The open tabs, in order, kept across launches.
     static let tabsKey = "sessionsTabs"
 
-    private(set) var sessions: [UUID: CodeSession] = [:]
+    /// Every session's record, observed per session. Write one only through
+    /// `put(_:for:)`, which keeps the ID indexes below in step.
+    @ObservationIgnored let sessions = SessionRecords()
     /// The IDs of `sessions` by org, split on `archivedAt`, so a list of one
-    /// kind doesn't scan every session. Write `sessions` only through
-    /// `put(_:for:)`, which keeps these in step.
+    /// kind doesn't scan every session.
     private(set) var activeIDs: [String: Set<UUID>] = [:]
     private(set) var archivedIDs: [String: Set<UUID>] = [:]
+    /// The session each helper helps, each session's helpers, and the reviews
+    /// that aren't helpers, so tabs and grouping don't read every record.
+    private(set) var parentIDs: [UUID: UUID] = [:]
+    private(set) var helperIDs: [UUID: Set<UUID>] = [:]
+    private(set) var reviewIDs: Set<UUID> = []
     /// The sessions window's tabs, in order, and the one showing.
     private(set) var tabs: [UUID] = []
     var selectedTab: UUID? {
@@ -492,7 +522,7 @@ final class SessionStore {
         didSet {
             var changed = false
             for (id, draft) in reviewDrafts where sessions[id] != nil && sessions[id]?.reviewDraft != draft {
-                sessions[id]?.reviewDraft = draft
+                amend(id) { $0.reviewDraft = draft }
                 changed = true
             }
             if changed { save() }
@@ -724,8 +754,7 @@ final class SessionStore {
         var interruptedRounds: [(id: UUID, tags: [String])] = []
         if let data = try? Data(contentsOf: directory.appending(path: "Sessions.json")),
            let saved = try? JSONDecoder().decode([CodeSession].self, from: data) {
-            sessions = Dictionary(uniqueKeysWithValues: saved.map { session in
-                var session = session
+            for var session in saved {
                 _ = session.pairing?.abandonRunningExtras("Gannin quit while it was running.")
                 // Its round died with the app. The request it was started for
                 // is still on disk, and the agent is waiting on the round's
@@ -747,17 +776,10 @@ final class SessionStore {
                 if !session.isRemote, !session.hasNoIssue, let worktree = Self.worktree(for: session), !FileManager.default.fileExists(atPath: worktree.path) {
                     session.branch = Self.branchName(session.issue)
                 }
-                return (session.id, session)
-            })
-        }
-        for session in sessions.values {
-            Self.noteFolder(of: session)
-            if session.archivedAt == nil {
-                activeIDs[session.org, default: []].insert(session.id)
-            } else {
-                archivedIDs[session.org, default: []].insert(session.id)
+                put(session, for: session.id)
             }
         }
+        for session in sessions.values { Self.noteFolder(of: session) }
         // What the local review owed an agent and hadn't sent (a round's
         // message, or that its round was stopped) when Gannin last stopped
         // stays in `LocalReviewRun.owed`; a ready claude is told it
@@ -778,7 +800,7 @@ final class SessionStore {
         }
         SandboxCredentials.removeStoredSubscriptionToken()
         noteSandboxedHarnesses()
-        reviewDrafts = sessions.compactMapValues(\.reviewDraft)
+        reviewDrafts = Dictionary(uniqueKeysWithValues: sessions.values.compactMap { session in session.reviewDraft.map { (session.id, $0) } })
         // A helper's tab, saved before helpers were shown in their
         // session's, is its session's.
         var saved: [UUID] = []
@@ -802,15 +824,14 @@ final class SessionStore {
     /// The tab a session shows in: a helper's is the session it helps, so
     /// the work and its review are one tab.
     func tabOwner(_ id: UUID) -> UUID {
-        guard let parent = sessions[id]?.parentID, sessions[parent] != nil else { return id }
+        guard let parent = parentIDs[id], sessions.keys.contains(parent) else { return id }
         return parent
     }
 
     /// Whether the tab is a PR review's, not a helper's: a helper shows in
     /// its owner's tab, so it is in the owner's group. Drafts are work.
     func isReviewTab(_ tab: UUID) -> Bool {
-        guard let session = sessions[tabOwner(tab)] else { return false }
-        return session.isPullRequestReview && !session.isHelper
+        reviewIDs.contains(tabOwner(tab))
     }
 
     /// The latest result is posted, as comments, requested changes or an approval, so nothing is left for the reviewer to post.
@@ -966,16 +987,42 @@ final class SessionStore {
         sessions(in: [archivedIDs[org]])
     }
 
+    /// Every org's sessions that are neither archived nor helpers, in no order.
+    var activeNonHelpers: [CodeSession] {
+        activeIDs.values.joined().filter { parentIDs[$0] == nil }.compactMap { sessions[$0] }
+    }
+
     private func sessions(in idSets: [Set<UUID>?]) -> [CodeSession] {
         idSets.flatMap { $0 ?? [] }.compactMap { sessions[$0] }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    /// Sets or removes (nil) the session kept under `id`, and moves its ID
-    /// between `activeIDs` and `archivedIDs` when its org or `archivedAt`
-    /// changed. Every write to `sessions` goes through here.
+    /// Changes a session in place, without saving it.
+    private func amend(_ id: UUID, _ change: (inout CodeSession) -> Void) {
+        guard var session = sessions[id] else { return }
+        change(&session)
+        put(session, for: id)
+    }
+
+    /// Sets or removes (nil) the session kept under `id`, and keeps the ID
+    /// indexes in step. An index is written only when it changes, as a write
+    /// re-runs every view that read it.
     private func put(_ session: CodeSession?, for id: UUID) {
         let old = sessions[id]
-        sessions[id] = session
+        sessions.set(session, for: id)
+
+        if old?.parentID != session?.parentID {
+            if let parent = old?.parentID {
+                helperIDs[parent]?.remove(id)
+                if helperIDs[parent]?.isEmpty == true { helperIDs[parent] = nil }
+            }
+            if let parent = session?.parentID { helperIDs[parent, default: []].insert(id) }
+            parentIDs[id] = session?.parentID
+        }
+        let isReview = session.map { $0.isPullRequestReview && !$0.isHelper } ?? false
+        if reviewIDs.contains(id) != isReview {
+            if isReview { reviewIDs.insert(id) } else { reviewIDs.remove(id) }
+        }
+
         let oldKey = old.map { ($0.org, $0.archivedAt != nil) }
         let newKey = session.map { ($0.org, $0.archivedAt != nil) }
         guard oldKey?.0 != newKey?.0 || oldKey?.1 != newKey?.1 else { return }
@@ -1019,18 +1066,7 @@ final class SessionStore {
     }
 
     func helpers(of id: UUID) -> [CodeSession] {
-        sessions.values.filter { $0.parentID == id }.sorted { $0.createdAt < $1.createdAt }
-    }
-
-    /// Every session's helpers by the session they help, each list as
-    /// `helpers(of:)` gives it. For a view that needs many sessions' helpers:
-    /// one pass here replaces a filter and sort of all sessions per session.
-    func helpersByParent() -> [UUID: [CodeSession]] {
-        var byParent: [UUID: [CodeSession]] = [:]
-        for session in sessions.values {
-            if let parent = session.parentID { byParent[parent, default: []].append(session) }
-        }
-        return byParent.mapValues { $0.sorted { $0.createdAt < $1.createdAt } }
+        (helperIDs[id] ?? []).compactMap { sessions[$0] }.sorted { $0.createdAt < $1.createdAt }
     }
 
     func state(_ id: UUID) -> SessionState { states[id] ?? .stopped }
@@ -1096,7 +1132,7 @@ final class SessionStore {
                     files: ["\(folder)/brief.md": brief, "\(folder)/session.json": record.json]
                 )
             }
-            sessions[id]?.harnessFolder = folder
+            amend(id) { $0.harnessFolder = folder }
             recordErrors[id] = nil
             saveNow()
         } catch {
@@ -1494,7 +1530,7 @@ final class SessionStore {
         // be copied before it was, or before a relaunch.
         if old == nil || old == .starting, [.working, .idle, .needsYou].contains(state) { retryAttachments(id) }
         if [.needsYou, .idle, .exited].contains(state), sessions[id] != nil {
-            sessions[id]?.lastActiveAt = .now
+            amend(id) { $0.lastActiveAt = .now }
             save()
         }
         switch state {
@@ -1663,7 +1699,7 @@ final class SessionStore {
     /// Claude's `gh pr create`, spotted by a hook.
     private func opened(_ url: URL, for id: UUID) {
         guard sessions[id]?.pullRequests.contains(url) == false else { return }
-        sessions[id]?.pullRequests.append(url)
+        amend(id) { $0.pullRequests.append(url) }
         saveNow()
         recordPullRequest(url, for: id)
         runStepsAfter(url, for: id)
@@ -1892,7 +1928,7 @@ final class SessionStore {
     /// would show an already posted review as "Not Posted" again. Doesn't save.
     func setReviewResult(_ result: SessionTranscript.ReviewResult, for id: UUID) {
         let previous = sessions[id]?.reviewResult
-        sessions[id]?.reviewResult = result
+        amend(id) { $0.reviewResult = result }
         if previous?.postsSame(as: result) ?? false { return }
         reviewDrafts[id, default: sessions[id]?.reviewDraft ?? ReviewDraft()].resultAt = .now
     }

@@ -87,7 +87,7 @@ struct SessionTabGroupsTests {
         #expect(live.tabGroups.reviews.isEmpty)
     }
 
-    @Test func helpersByParentGivesEachSessionsHelpersAsHelpersOfDoes() {
+    @Test func helpersOfGivesEachSessionsHelpersOldestFirst() {
         defer { clean() }
         let live = store()
         let owners = [work(1), work(2), work(3)]
@@ -98,12 +98,9 @@ struct SessionTabGroupsTests {
                         harnessRepo: "acme/harness", harnessPath: "~/Code/acme/harness", parentID: owner.id)
         }
         for helper in helpers { live.add(helper) }
-        let byParent = live.helpersByParent()
-        for owner in owners {
-            #expect((byParent[owner.id] ?? []).map(\.id) == live.helpers(of: owner.id).map(\.id))
-        }
-        #expect(byParent[owners[0].id]?.map(\.branch) == ["b6", "b7", "b4"])
-        #expect(byParent[owners[2].id] == nil)
+        #expect(live.helpers(of: owners[0].id).map(\.branch) == ["b6", "b7", "b4"])
+        #expect(live.helpers(of: owners[1].id).map(\.branch) == ["b5"])
+        #expect(live.helpers(of: owners[2].id).isEmpty)
     }
 
     @Test func reviewOpenedWhileWorkIsSelectedLandsAtEndOfReviews() {
