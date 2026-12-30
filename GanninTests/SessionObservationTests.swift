@@ -93,7 +93,7 @@ struct SessionObservationTests {
     @Test func aNewHelperFiresForItsOwnerAlone() {
         defer { clean() }
         let (live, one, two) = pair()
-        #expect(!fires(reading: { _ = live.sessions[one.id] }) { live.add(session(3, parent: two.id)) })
+        #expect(!fires(reading: { readTab(one.id, in: live) }) { live.add(session(3, parent: two.id)) })
         #expect(fires(reading: { _ = live.helpers(of: one.id) }) { live.add(session(4, parent: one.id)) })
     }
 

@@ -83,16 +83,16 @@ struct SessionBucketsTests {
         sessions.flushSave()
 
         for store in [sessions, store()] {
-            #expect(store.parentIDs == [helper.id: owner.id])
-            #expect(store.helperIDs == [owner.id: [helper.id]])
+            #expect(store.parentID(of: helper.id) == owner.id)
+            #expect(store.helperIDs(of: owner.id) == [helper.id])
             #expect(store.reviewIDs == [review.id])
         }
 
         sessions.remove(helper.id)
         sessions.remove(review.id)
 
-        #expect(sessions.parentIDs.isEmpty)
-        #expect(sessions.helperIDs.isEmpty)
+        #expect(sessions.parentID(of: helper.id) == nil)
+        #expect(sessions.helperIDs(of: owner.id).isEmpty)
         #expect(sessions.reviewIDs.isEmpty)
     }
 

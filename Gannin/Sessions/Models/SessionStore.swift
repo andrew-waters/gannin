@@ -464,11 +464,16 @@ final class SessionStore {
     /// kind doesn't scan every session.
     private(set) var activeIDs: [String: Set<UUID>] = [:]
     private(set) var archivedIDs: [String: Set<UUID>] = [:]
-    /// The session each helper helps, each session's helpers, and the reviews
-    /// that aren't helpers, so tabs and grouping don't read every record.
-    private(set) var parentIDs: [UUID: UUID] = [:]
-    private(set) var helperIDs: [UUID: Set<UUID>] = [:]
+    /// The session each helper helps and each session's helpers, so tabs don't
+    /// read every record. Observed per session: one session gaining a helper
+    /// doesn't re-run another's tab.
+    @ObservationIgnored private let parents = PerSession<UUID>()
+    @ObservationIgnored private let helperSets = PerSession<Set<UUID>>()
+    /// The reviews that aren't helpers, for grouping the tabs.
     private(set) var reviewIDs: Set<UUID> = []
+
+    func parentID(of id: UUID) -> UUID? { parents[id] }
+    func helperIDs(of id: UUID) -> Set<UUID> { helperSets[id] ?? [] }
     /// The sessions window's tabs, in order, and the one showing.
     private(set) var tabs: [UUID] = []
     var selectedTab: UUID? {
@@ -824,7 +829,7 @@ final class SessionStore {
     /// The tab a session shows in: a helper's is the session it helps, so
     /// the work and its review are one tab.
     func tabOwner(_ id: UUID) -> UUID {
-        guard let parent = parentIDs[id], sessions.keys.contains(parent) else { return id }
+        guard let parent = parentID(of: id), sessions.keys.contains(parent) else { return id }
         return parent
     }
 
@@ -989,7 +994,7 @@ final class SessionStore {
 
     /// Every org's sessions that are neither archived nor helpers, in no order.
     var activeNonHelpers: [CodeSession] {
-        activeIDs.values.joined().filter { parentIDs[$0] == nil }.compactMap { sessions[$0] }
+        activeIDs.values.joined().filter { parentID(of: $0) == nil }.compactMap { sessions[$0] }
     }
 
     private func sessions(in idSets: [Set<UUID>?]) -> [CodeSession] {
@@ -1012,11 +1017,11 @@ final class SessionStore {
 
         if old?.parentID != session?.parentID {
             if let parent = old?.parentID {
-                helperIDs[parent]?.remove(id)
-                if helperIDs[parent]?.isEmpty == true { helperIDs[parent] = nil }
+                let rest = helperIDs(of: parent).subtracting([id])
+                helperSets[parent] = rest.isEmpty ? nil : rest
             }
-            if let parent = session?.parentID { helperIDs[parent, default: []].insert(id) }
-            parentIDs[id] = session?.parentID
+            if let parent = session?.parentID { helperSets[parent] = helperIDs(of: parent).union([id]) }
+            parents[id] = session?.parentID
         }
         let isReview = session.map { $0.isPullRequestReview && !$0.isHelper } ?? false
         if reviewIDs.contains(id) != isReview {
@@ -1066,7 +1071,7 @@ final class SessionStore {
     }
 
     func helpers(of id: UUID) -> [CodeSession] {
-        (helperIDs[id] ?? []).compactMap { sessions[$0] }.sorted { $0.createdAt < $1.createdAt }
+        helperIDs(of: id).compactMap { sessions[$0] }.sorted { $0.createdAt < $1.createdAt }
     }
 
     func state(_ id: UUID) -> SessionState { states[id] ?? .stopped }
