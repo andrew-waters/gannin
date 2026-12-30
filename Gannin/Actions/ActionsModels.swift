@@ -43,7 +43,8 @@ nonisolated struct WorkflowRun: Codable, Hashable, Identifiable {
     var outcome: RunOutcome { CIOutcomes.of(status: status, conclusion: conclusion) }
 
     /// Wall-clock time of the latest attempt, start to last update, for
-    /// completed runs that ran (not skipped). Over many runs, use `durations`.
+    /// completed runs that ran (not skipped). Each read calls the library, so
+    /// over many runs use `durations`, `timed` or `totalDuration`.
     var duration: TimeInterval? {
         ciDuration(outcome: outcome.library, started: startedAt?.timeIntervalSince1970, updated: updatedAt.timeIntervalSince1970)
     }

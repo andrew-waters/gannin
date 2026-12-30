@@ -11,7 +11,7 @@ crate-type = ["lib", "staticlib"]
 
 [features]
 # The Swift bindings, for the Mac app. The pilot uses the Rust API.
-ffi = ["dep:uniffi", "dep:chrono-tz"]
+ffi = ["dep:uniffi", "dep:chrono-tz", "chrono/clock"]
 serde = ["dep:serde"]
 bindgen = ["ffi", "uniffi/cli"]
 

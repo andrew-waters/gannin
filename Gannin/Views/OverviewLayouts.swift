@@ -56,6 +56,25 @@ struct AttentionOverview: View {
     let workload: Workload
     let scorecard: [ScorecardHeadline]
     @Binding var selection: DetailSelection?
+    /// Built in the background: it reads every stored run.
+    @State private var red = BackgroundValue<RedKey, [RedWorkflow]>()
+
+    private nonisolated struct RedKey: Equatable, Sendable {
+        var org: String
+        var config: OrgConfig
+        var hour: Int
+        var revision: Int
+    }
+
+    private var redKey: RedKey {
+        RedKey(org: org, config: configs.config(for: org), hour: WindowModel.Inputs.hour(), revision: actionsStore.revision)
+    }
+
+    private func findRed() {
+        guard let history = actionsStore.history(for: org) else { return }
+        let key = redKey
+        red.update(key) { ActionsMetrics.redWorkflows(history: history, window: MetricsWindow(code: 30), config: key.config) }
+    }
 
     enum Severity: Int, Comparable {
         case critical, warning, notice
@@ -102,7 +121,10 @@ struct AttentionOverview: View {
     var body: some View {
         let items = items()
         VStack(alignment: .leading, spacing: 24) {
-            if items.isEmpty {
+            // Not "nothing" while the default branches are still unread.
+            if items.isEmpty, actionsStore.history(for: org) != nil, red.key?.org != org {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            } else if items.isEmpty {
                 ContentUnavailableView("Nothing needs attention", systemImage: "checkmark.seal", description: Text("Main is green, goals are on track and nothing's waiting too long."))
             }
             // Two columns: the groups side by side, so short rows don't
@@ -131,6 +153,7 @@ struct AttentionOverview: View {
                 }
             }
         }
+        .task(id: redKey) { findRed() }
     }
 
     private func row(_ item: Item) -> some View {
@@ -168,8 +191,8 @@ struct AttentionOverview: View {
         func name(_ login: String) -> String { names[login] ?? login }
 
         // Main broken.
-        if let history = actionsStore.history(for: org) {
-            for workflow in ActionsMetrics.redWorkflows(history: history, window: MetricsWindow(code: 30), config: config) {
+        if red.key?.org == org {
+            for workflow in red.value ?? [] {
                 let since = workflow.redSince
                 items.append(Item(
                     id: "red \(workflow.id)", severity: .critical, symbol: "xmark.octagon",

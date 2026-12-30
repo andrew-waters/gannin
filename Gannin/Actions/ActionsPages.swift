@@ -14,8 +14,39 @@ struct WorkflowPage: View {
     let org: String
     let workflow: WorkflowStats
     let windowStart: Date
+    /// When the `ActionsMetrics` holding `workflow` were built.
+    let builtAt: Date
     let hasPrevious: Bool
     let navigate: (DetailSelection) -> Void
+    @State private var built = BackgroundValue<Key, Built>()
+
+    private nonisolated struct Key: Equatable, Sendable {
+        var workflow: String
+        var builtAt: Date
+        var revision: Int
+        var jobRunLimit: Int
+    }
+
+    /// What the page works out from every run and job.
+    private nonisolated struct Built: Sendable {
+        /// Timed runs that passed or failed, for the scatter.
+        var scatter: [TimedRun]
+        var picks: [Pick]
+        var jobs: [JobStats]
+        /// Runs whose jobs have been fetched.
+        var fetched: Int
+        var distribution: Distribution
+    }
+
+    private nonisolated struct Pick: Identifiable, Sendable {
+        let title: String
+        let run: TimedRun
+        var id: String { title }
+    }
+
+    private var key: Key {
+        Key(workflow: workflow.id, builtAt: builtAt, revision: store.revision, jobRunLimit: jobRunLimit)
+    }
 
     var body: some View {
         ScrollView {
@@ -25,8 +56,12 @@ struct WorkflowPage: View {
                 if workflow.duration.count > 1 {
                     PercentileTrendChart(title: "Typical run time", buckets: workflow.weeks, granularity: .week)
                     ActionsSection("Every run") {
-                        DurationScatter(runs: workflow.runs, median: workflow.duration.median) { navigate(.workflowRun($0.id)) }
-                        exemplars
+                        if let value = built.value {
+                            DurationScatter(runs: value.scatter, median: workflow.duration.median) { navigate(.workflowRun($0.id)) }
+                            exemplars(value.picks)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
                     }
                 }
                 if let health = workflow.defaultBranch {
@@ -43,6 +78,43 @@ struct WorkflowPage: View {
         .task(id: "\(workflow.id) \(windowStart) \(jobRunLimit)") {
             await store.loadJobs(org: org, workflowKey: workflow.id, since: windowStart)
         }
+        .task(id: key) { rebuild() }
+    }
+
+    private func rebuild() {
+        let runs = workflow.runs
+        let median = workflow.duration.median
+        let p90 = workflow.duration.p90
+        let jobs = store.history(for: org)?.jobs ?? [:]
+        let limit = jobRunLimit
+        let from = windowStart
+        built.update(key) { Self.build(runs: runs, median: median, p90: p90, jobs: jobs, jobRunLimit: limit, from: from) }
+    }
+
+    private nonisolated static func build(
+        runs: [WorkflowRun], median: TimeInterval?, p90: TimeInterval?, jobs: [Int: [WorkflowJob]], jobRunLimit: Int, from: Date
+    ) -> Built {
+        let timed = TimedRun.all(runs)
+        func nearest(_ value: TimeInterval?) -> TimedRun? {
+            guard let value else { return nil }
+            return timed.min { abs($0.duration - value) < abs($1.duration - value) }
+        }
+        let picks = [("Typical", nearest(median)), ("Slow (p90)", nearest(p90)), ("Slowest", timed.max { $0.duration < $1.duration })]
+        // The runs whose jobs count: completed ones that ran, all of the
+        // window or the latest up to the limit in Settings.
+        let ran = runs.filter { $0.isCompleted && $0.outcome != .skipped }
+        let jobRuns = jobRunLimit > 0 ? Array(ran.prefix(jobRunLimit)) : ran
+        return Built(
+            scatter: timed.filter { $0.run.outcome == .success || $0.run.outcome == .failure },
+            picks: picks.compactMap { title, run in run.map { Pick(title: title, run: $0) } },
+            jobs: JobStats.stats(runs: jobRuns, jobs: jobs, from: from),
+            fetched: jobRuns.filter { jobs[$0.id] != nil }.count,
+            distribution: Distribution(jobRuns.flatMap { run in
+                (jobs[run.id] ?? [])
+                    .filter { $0.runAttempt == run.attempt }
+                    .compactMap { job in job.duration.map { (group: job.baseName, duration: $0) } }
+            })
+        )
     }
 
     private var header: some View {
@@ -83,38 +155,26 @@ struct WorkflowPage: View {
 
     /// A real run near the median, near p90 and the slowest, to open and see
     /// what a typical and a slow run look like.
-    private var exemplars: some View {
-        let timed = workflow.runs.filter { $0.duration != nil }
-        let picks: [(String, WorkflowRun?)] = [
-            ("Typical", nearest(timed, to: workflow.duration.median)),
-            ("Slow (p90)", nearest(timed, to: workflow.duration.p90)),
-            ("Slowest", timed.max { ($0.duration ?? 0) < ($1.duration ?? 0) }),
-        ]
-        return HStack(spacing: 18) {
-            ForEach(picks, id: \.0) { title, run in
-                if let run {
-                    Button {
-                        navigate(.workflowRun(run.id))
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(title).foregroundStyle(.secondary)
-                            Text("#\(run.runNumber)").foregroundStyle(.link)
-                            Text(run.duration?.compactDuration ?? "-").monospacedDigit()
-                        }
-                        .contentShape(Rectangle())
+    private func exemplars(_ picks: [Pick]) -> some View {
+        HStack(spacing: 18) {
+            ForEach(picks) { pick in
+                let run = pick.run.run
+                Button {
+                    navigate(.workflowRun(run.id))
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(pick.title).foregroundStyle(.secondary)
+                        Text("#\(run.runNumber)").foregroundStyle(.link)
+                        Text(pick.run.duration.compactDuration).monospacedDigit()
                     }
-                    .buttonStyle(.plain)
-                    .help("Open run #\(run.runNumber) on \(run.branch ?? "?")")
-                    .opensElsewhere(.workflowRun(run.id))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Open run #\(run.runNumber) on \(run.branch ?? "?")")
+                .opensElsewhere(.workflowRun(run.id))
             }
         }
         .font(.callout)
-    }
-
-    private func nearest(_ runs: [WorkflowRun], to value: TimeInterval?) -> WorkflowRun? {
-        guard let value else { return nil }
-        return runs.min { abs(($0.duration ?? 0) - value) < abs(($1.duration ?? 0) - value) }
     }
 
     // MARK: Default branch
@@ -149,19 +209,7 @@ struct WorkflowPage: View {
 
     // MARK: Jobs
 
-    /// The runs whose jobs count: completed ones that ran, all of the
-    /// window or the latest up to the limit in Settings.
-    private var jobRuns: [WorkflowRun] {
-        let runs = workflow.runs.filter { $0.isCompleted && $0.outcome != .skipped }
-        return jobRunLimit > 0 ? Array(runs.prefix(jobRunLimit)) : runs
-    }
-
-    @ViewBuilder
     private var jobs: some View {
-        let runs = jobRuns
-        let allJobs = store.history(for: org)?.jobs ?? [:]
-        let stats = JobStats.stats(runs: runs, jobs: allJobs, from: windowStart)
-        let fetched = runs.filter { allJobs[$0.id] != nil }.count
         VStack(alignment: .leading, spacing: 14) {
             if let progress = store.jobProgress[workflow.id] {
                 HStack(spacing: 8) {
@@ -174,35 +222,31 @@ struct WorkflowPage: View {
             if let notice = store.jobNotices[workflow.id] {
                 Banner(message: notice, systemImage: "gauge.with.dots.needle.33percent", tint: .orange)
             }
-            if stats.isEmpty {
-                if store.jobProgress[workflow.id] == nil {
-                    Text("No jobs fetched.").font(.callout).foregroundStyle(.secondary)
-                }
-            } else {
+            if let value = built.value, !value.jobs.isEmpty {
+                let stats = value.jobs
                 let jobRunCount = stats.reduce(0) { $0 + $1.counts.ran }
                 let jobCounts = stats.reduce(into: OutcomeCounts()) { total, stat in
                     total.succeeded += stat.counts.succeeded
                     total.failed += stat.counts.failed
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], alignment: .leading, spacing: 12) {
-                    StatTile(title: "Job runs", value: "\(jobRunCount)", detail: "From \(fetched) of \(workflow.runs.count) runs")
+                    StatTile(title: "Job runs", value: "\(jobRunCount)", detail: "From \(value.fetched) of \(workflow.runs.count) runs")
                     StatTile(title: "Job failure rate", value: ActionsView.percent(jobCounts.failureRate), detail: "\(jobCounts.failed) failed")
                     StatTile(title: "Job time", value: stats.reduce(0) { $0 + $1.runTime }.compactDuration, detail: "Summed over jobs")
                 }
-                DistributionChart(
-                    title: "Job run time distribution",
-                    items: runs.flatMap { run in
-                        (allJobs[run.id] ?? [])
-                            .filter { $0.runAttempt == run.attempt }
-                            .compactMap { job in job.duration.map { (group: job.baseName, duration: $0) } }
-                    }
-                )
+                DistributionChart(title: "Job run time distribution", data: value.distribution)
                 Text(jobRunLimit > 0
                      ? "Jobs of the latest \(jobRunLimit) runs, as set in Settings. Queue is the wait for a runner. Click a job for its runs and steps."
                      : "Jobs of every run in the window. Queue is the wait for a runner. Click a job for its runs and steps.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 JobsTable(jobs: stats, open: { navigate(.workflowJob(workflow: workflow.id, name: $0.name)) }, destination: { .workflowJob(workflow: workflow.id, name: $0.name) })
+            } else if store.jobProgress[workflow.id] == nil {
+                if built.key == key {
+                    Text("No jobs fetched.").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ProgressView("Working out the numbers.").controlSize(.small)
+                }
             }
         }
     }
@@ -316,6 +360,34 @@ struct ActionsRepositoryPage: View {
     let repo: RepoStats
     let metrics: ActionsMetrics
     let navigate: (DetailSelection) -> Void
+    @State private var built = BackgroundValue<Key, Built>()
+
+    private nonisolated struct Key: Equatable, Sendable {
+        var repo: String
+        var builtAt: Date
+    }
+
+    private nonisolated struct Built: Sendable {
+        /// Both granularities, so the picker only chooses between them.
+        var runTime: [IssueMetrics.Granularity: StackedRunTime]
+        var distribution: Distribution
+    }
+
+    private var key: Key { Key(repo: repo.repo, builtAt: metrics.end) }
+
+    private func rebuild() {
+        let metrics = metrics
+        let repo = repo
+        built.update(key) {
+            let runTime = [IssueMetrics.Granularity.day, .week].map { ($0, metrics.runTimeByWorkflow($0, repo: repo.repo)) }
+            return Built(
+                runTime: Dictionary(uniqueKeysWithValues: runTime),
+                distribution: Distribution(repo.workflows.flatMap { workflow in
+                    workflow.runs.durations.map { (group: workflow.name, duration: $0) }
+                })
+            )
+        }
+    }
 
     var body: some View {
         let previous = metrics.hasPrevious ? repo.previous : nil
@@ -368,17 +440,25 @@ struct ActionsRepositoryPage: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: key) { rebuild() }
     }
 
+    @ViewBuilder
     private var runTimeChart: some View {
-        StackedRunTimeChart(title: "Run time by workflow", data: metrics.runTimeByWorkflow(granularity, repo: repo.repo), granularity: granularity)
+        if let data = built.value?.runTime[granularity] {
+            StackedRunTimeChart(title: "Run time by workflow", data: data, granularity: granularity)
+        } else {
+            ProgressView().controlSize(.small)
+        }
     }
 
+    @ViewBuilder
     private var distributionChart: some View {
-        DistributionChart(
-            title: "Run time distribution",
-            items: repo.workflows.flatMap { workflow in workflow.runs.compactMap { run in run.duration.map { (group: workflow.name, duration: $0) } } }
-        )
+        if let data = built.value?.distribution {
+            DistributionChart(title: "Run time distribution", data: data)
+        } else {
+            ProgressView().controlSize(.small)
+        }
     }
 }
 
@@ -614,30 +694,68 @@ struct JobPage: View {
     @Environment(ActionsStore.self) private var store
     let org: String
     let workflow: WorkflowStats
+    /// When the `ActionsMetrics` holding `workflow` were built.
+    let builtAt: Date
     let name: String
     let navigate: (DetailSelection) -> Void
+    @State private var built = BackgroundValue<Key, Built>()
 
-    private struct Instance: Identifiable {
+    private nonisolated struct Key: Equatable, Sendable {
+        var workflow: String
+        var name: String
+        var builtAt: Date
+        var revision: Int
+    }
+
+    private nonisolated struct Built: Sendable {
+        var instances: [Instance]
+        var stats: JobStats?
+        var steps: [StepSummary]
+    }
+
+    private nonisolated struct Instance: Identifiable, Sendable {
         let run: WorkflowRun
         let job: WorkflowJob
         var id: Int { job.id }
     }
 
-    private struct StepSummary: Identifiable {
+    private nonisolated struct StepSummary: Identifiable, Sendable {
         let name: String
         let duration: PercentileStat
         let failed: Int
         var id: String { name }
     }
 
-    var body: some View {
+    private var key: Key {
+        Key(workflow: workflow.id, name: name, builtAt: builtAt, revision: store.revision)
+    }
+
+    private func rebuild() {
+        let runs = workflow.runs
         let jobs = store.history(for: org)?.jobs ?? [:]
-        let instances = workflow.runs.flatMap { run in
+        let name = name
+        built.update(key) { Self.build(runs: runs, jobs: jobs, name: name) }
+    }
+
+    private nonisolated static func build(runs: [WorkflowRun], jobs: [Int: [WorkflowJob]], name: String) -> Built {
+        let instances = runs.flatMap { run in
             (jobs[run.id] ?? [])
                 .filter { $0.runAttempt == run.attempt && $0.baseName == name }
                 .map { Instance(run: run, job: $0) }
         }
-        let stats = JobStats.stats(runs: workflow.runs, jobs: jobs).first { $0.name == name }
+        let steps = Dictionary(grouping: instances.flatMap(\.job.steps), by: \.name)
+            .map { name, steps in
+                StepSummary(name: name, duration: PercentileStat(steps.compactMap(\.duration)), failed: steps.filter { $0.conclusion == "failure" }.count)
+            }
+            .sorted { ($0.duration.median ?? 0) > ($1.duration.median ?? 0) }
+        return Built(
+            instances: instances,
+            stats: JobStats.stats(runs: runs, jobs: jobs).first { $0.name == name },
+            steps: Array(steps.prefix(12))
+        )
+    }
+
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -648,7 +766,7 @@ struct JobPage: View {
                     }
                     .font(.callout)
                 }
-                if let stats {
+                if let stats = built.value?.stats {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], alignment: .leading, spacing: 12) {
                         StatTile(title: "Runs", value: "\(stats.counts.ran)", detail: "\(stats.counts.failed) failed")
                         StatTile(title: "Duration", value: stats.duration.median?.compactDuration ?? "-", detail: stats.duration.p90.map { "Median · p90 \($0.compactDuration)" })
@@ -656,21 +774,20 @@ struct JobPage: View {
                         StatTile(title: "Re-run", value: "\(stats.passedOnRetry)", detail: "Failed, then passed")
                     }
                 }
-                ActionsSection("Slowest steps") { steps(instances) }
-                ActionsSection("Runs") { instanceList(instances) }
+                if let value = built.value {
+                    ActionsSection("Slowest steps") { steps(value.steps) }
+                    ActionsSection("Runs") { instanceList(value.instances) }
+                } else {
+                    ProgressView("Working out the numbers.").controlSize(.small)
+                }
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: key) { rebuild() }
     }
 
-    private func steps(_ instances: [Instance]) -> some View {
-        let byName = Dictionary(grouping: instances.flatMap(\.job.steps), by: \.name)
-        let summaries = byName.map { name, steps in
-            StepSummary(name: name, duration: PercentileStat(steps.compactMap(\.duration)), failed: steps.filter { $0.conclusion == "failure" }.count)
-        }
-        .sorted { ($0.duration.median ?? 0) > ($1.duration.median ?? 0) }
-        .prefix(12)
+    private func steps(_ summaries: [StepSummary]) -> some View {
         let longest = summaries.compactMap(\.duration.median).max() ?? 1
         return Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
             GridRow {
@@ -799,22 +916,34 @@ struct RunList: View {
     }
 }
 
+/// A run with its duration, worked out once: hovering a chart reads every one.
+nonisolated struct TimedRun: Identifiable, Sendable {
+    let run: WorkflowRun
+    let duration: TimeInterval
+
+    var id: Int { run.id }
+
+    static func all(_ runs: [WorkflowRun]) -> [TimedRun] {
+        runs.timed.map { TimedRun(run: $0.run, duration: $0.duration) }
+    }
+}
+
 /// Every timed run as a dot, when it started against how long it took, with
 /// the median as a line. Failures are crosses, so they read without colour.
 struct DurationScatter: View {
-    let runs: [WorkflowRun]
+    let runs: [TimedRun]
     let median: TimeInterval?
     let onOpen: (WorkflowRun) -> Void
-    @State private var hovered: WorkflowRun?
+    @State private var hovered: TimedRun?
 
     var body: some View {
-        let timed = runs.filter { $0.duration != nil && ($0.outcome == .success || $0.outcome == .failure) }
         VStack(alignment: .leading, spacing: 6) {
             Chart {
-                ForEach(timed) { run in
+                ForEach(runs) { timed in
+                    let run = timed.run
                     PointMark(
                         x: .value("Started", run.createdAt),
-                        y: .value("Minutes", (run.duration ?? 0) / 60)
+                        y: .value("Minutes", timed.duration / 60)
                     )
                     .foregroundStyle(by: .value("Outcome", run.outcome.rawValue))
                     .symbol(by: .value("Outcome", run.outcome.rawValue))
@@ -843,18 +972,18 @@ struct DurationScatter: View {
                         .contentShape(Rectangle())
                         .onContinuousHover { phase in
                             switch phase {
-                            case .active(let location): hovered = nearest(location, proxy: proxy, geometry: geometry, runs: timed)
+                            case .active(let location): hovered = nearest(location, proxy: proxy, geometry: geometry)
                             case .ended: hovered = nil
                             }
                         }
                         .onTapGesture { location in
-                            if let run = nearest(location, proxy: proxy, geometry: geometry, runs: timed) { onOpen(run) }
+                            if let timed = nearest(location, proxy: proxy, geometry: geometry) { onOpen(timed.run) }
                         }
                 }
             }
             .frame(height: 180)
             if let hovered {
-                Text("#\(hovered.runNumber) on \(hovered.branch ?? "?"), \(hovered.createdAt.formatted(date: .abbreviated, time: .shortened)): \(hovered.duration?.compactDuration ?? "-"), \(hovered.outcome.rawValue.lowercased())")
+                Text("#\(hovered.run.runNumber) on \(hovered.run.branch ?? "?"), \(hovered.run.createdAt.formatted(date: .abbreviated, time: .shortened)): \(hovered.duration.compactDuration), \(hovered.run.outcome.rawValue.lowercased())")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -867,15 +996,15 @@ struct DurationScatter: View {
     }
 
     /// The run whose dot is closest to the pointer, within 20 points.
-    private func nearest(_ location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy, runs: [WorkflowRun]) -> WorkflowRun? {
+    private func nearest(_ location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> TimedRun? {
         guard let plotFrame = proxy.plotFrame else { return nil }
         let origin = geometry[plotFrame].origin
         let point = CGPoint(x: location.x - origin.x, y: location.y - origin.y)
-        var best: (WorkflowRun, CGFloat)?
-        for run in runs {
-            guard let x = proxy.position(forX: run.createdAt), let y = proxy.position(forY: (run.duration ?? 0) / 60) else { continue }
+        var best: (TimedRun, CGFloat)?
+        for timed in runs {
+            guard let x = proxy.position(forX: timed.run.createdAt), let y = proxy.position(forY: timed.duration / 60) else { continue }
             let distance = hypot(x - point.x, y - point.y)
-            if distance < (best?.1 ?? 20) { best = (run, distance) }
+            if distance < (best?.1 ?? 20) { best = (timed, distance) }
         }
         return best?.0
     }

@@ -202,7 +202,7 @@ nonisolated struct ActionsBucket: Identifiable, Hashable {
     static func buckets(_ runs: some Sequence<WorkflowRun>, _ granularity: IssueMetrics.Granularity, from: Date, to: Date) -> [ActionsBucket] {
         ciBuckets(
             runs: runs.map(\.ciRun), granularity: granularity.library, from: from.timeIntervalSince1970, to: to.timeIntervalSince1970,
-            timeZone: TimeZone.current.identifier
+            timeZone: nil
         ).map(ActionsBucket.init)
     }
 }
@@ -242,7 +242,7 @@ nonisolated struct StackedRunTime: Hashable {
     init(_ items: [(at: Date, group: String, duration: TimeInterval)], granularity: IssueMetrics.Granularity, top: Int = 7) {
         let stacked = ciStacked(
             items: items.map { CiStackedItem(at: $0.at.timeIntervalSince1970, group: $0.group, duration: $0.duration) },
-            granularity: granularity.library, top: UInt32(top), timeZone: TimeZone.current.identifier
+            granularity: granularity.library, top: UInt32(top), timeZone: nil
         )
         series = stacked.series
         points = stacked.points.map { Point(start: Date(timeIntervalSince1970: $0.start), series: $0.series, value: $0.value) }
@@ -417,7 +417,7 @@ nonisolated struct ActionsMetrics: Sendable {
         let byRepo = Dictionary(grouping: workflows, by: \.repo)
         repos = ciRepoSummaries(
             current: packed, previous: before.map(\.ciRun), from: windowStart.timeIntervalSince1970,
-            to: now.timeIntervalSince1970, timeZone: TimeZone.current.identifier
+            to: now.timeIntervalSince1970, timeZone: nil
         ).map { repo in
             RepoStats(
                 repo: repo.repo,
@@ -461,13 +461,13 @@ nonisolated struct ActionsMetrics: Sendable {
 
     /// Run time per period by repo, across the org.
     func runTimeByRepo(_ granularity: IssueMetrics.Granularity) -> StackedRunTime {
-        StackedRunTime(windowRuns.compactMap { run in run.duration.map { (at: run.createdAt, group: run.shortName, duration: $0) } }, granularity: granularity)
+        StackedRunTime(windowRuns.timed.map { (at: $0.run.createdAt, group: $0.run.shortName, duration: $0.duration) }, granularity: granularity)
     }
 
     /// Run time per period by workflow, in one repo.
     func runTimeByWorkflow(_ granularity: IssueMetrics.Granularity, repo: String) -> StackedRunTime {
         let runs = windowRuns.filter { $0.repo == repo }
-        return StackedRunTime(runs.compactMap { run in run.duration.map { (at: run.createdAt, group: run.name, duration: $0) } }, granularity: granularity)
+        return StackedRunTime(runs.timed.map { (at: $0.run.createdAt, group: $0.run.name, duration: $0.duration) }, granularity: granularity)
     }
 
     /// The end of the window, for charts that run up to now.
@@ -581,7 +581,7 @@ nonisolated struct JobStats: Identifiable, Hashable {
 
     /// Latest-attempt jobs grouped by name (matrix values folded together),
     /// by run time, most first.
-    @MainActor static func stats(runs: [WorkflowRun], jobs: [Int: [WorkflowJob]], from: Date = .distantPast, to: Date = .now) -> [JobStats] {
+    static func stats(runs: [WorkflowRun], jobs: [Int: [WorkflowJob]], from: Date = .distantPast, to: Date = .now) -> [JobStats] {
         var latest: [String: [WorkflowJob]] = [:]
         var retried: [String: Int] = [:]
         for run in runs {

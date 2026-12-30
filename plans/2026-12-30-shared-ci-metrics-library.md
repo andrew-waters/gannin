@@ -24,6 +24,10 @@ so a change to one could leave the two showing different numbers for the same ru
 - **A static library:** nothing extra to embed or sign.
 - **The generated Swift has its own `nonisolated` target:** the app's `MainActor` default would
   otherwise apply to it ([uniffi-rs #2818](https://github.com/mozilla/uniffi-rs/issues/2818)).
+- **Days and weeks are cut with the system's zone data** (`chrono::Local`) in both apps, so they
+  agree with each other and with the dates Foundation labels them with.
+- **The Mac app works CI numbers out off the main actor,** in the drill-in pages, charts, the
+  Overview's red workflows and the weekly digest too. Scorecards still don't.
 - **Each app keeps its window, repo filtering, fetching and caching.**
 - **Days skipped by a clock change are counted:** after a skipped midnight (Chile, Cuba) the old
   Swift day buckets were empty.

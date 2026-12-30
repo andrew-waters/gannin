@@ -22,7 +22,7 @@ struct ActionsView: View {
     /// What the page's numbers are built from. The histories are too large to
     /// compare, so their stores' revisions stand in for them. The metrics read
     /// the current time, so the key moves on once an hour.
-    private struct MetricsKey: Equatable, Sendable {
+    private nonisolated struct MetricsKey: Equatable, Sendable {
         var org: String
         var windowDays: Int
         var config: OrgConfig
@@ -32,14 +32,20 @@ struct ActionsView: View {
         var pullRequestsRevision: Int
     }
 
-    private struct Built: Sendable {
-        let key: MetricsKey
+    private nonisolated struct Built: Sendable {
         let metrics: ActionsMetrics
         let ci: PullRequestCIMetrics
+        /// Both granularities, so the picker only chooses between them.
+        let trends: [IssueMetrics.Granularity: Trend]
+    }
+
+    private nonisolated struct Trend: Sendable {
+        let buckets: [ActionsBucket]
+        let runTime: StackedRunTime
     }
 
     /// The last numbers built, kept on show while the next are worked out.
-    @State private var built: Built?
+    @State private var built = BackgroundValue<MetricsKey, Built>()
 
     private var metricsKey: MetricsKey {
         MetricsKey(
@@ -53,32 +59,29 @@ struct ActionsView: View {
             .syncOffNotice(.actions)
             .outsideReposNotice(org: org)
             .task(id: "\(org) \(windowDays)") { await sync(force: false) }
-            .task(id: metricsKey) { await rebuild(metricsKey) }
+            .task(id: metricsKey) { rebuild(metricsKey) }
     }
 
     /// Builds the page's metrics off the main actor. The inputs are read here,
     /// on it, and handed over as values, so the stores aren't touched from the
     /// background.
-    private func rebuild(_ key: MetricsKey) async {
-        guard let history = store.history(for: org) else {
-            built = nil
-            return
-        }
+    private func rebuild(_ key: MetricsKey) {
+        guard let history = store.history(for: org) else { return }
         let merged = metricsStore.history(for: org).map { Array($0.pullRequests.values) } ?? []
         let open = orgs.openPullRequests(for: org)
         let window = MetricsWindow(code: key.windowDays)
         let config = key.config
-        let result = await Task.detached(priority: .userInitiated) {
-            Built(
-                key: key,
-                metrics: ActionsMetrics(history: history, window: window, config: config),
-                ci: PullRequestCIMetrics(history: history, merged: merged, open: open, window: window, config: config)
+        built.update(key) {
+            let metrics = ActionsMetrics(history: history, window: window, config: config)
+            let trends = [IssueMetrics.Granularity.day, .week].map { granularity in
+                (granularity, Trend(buckets: metrics.buckets(granularity), runTime: metrics.runTimeByRepo(granularity)))
+            }
+            return Built(
+                metrics: metrics,
+                ci: PullRequestCIMetrics(history: history, merged: merged, open: open, window: window, config: config),
+                trends: Dictionary(uniqueKeysWithValues: trends)
             )
-        }.value
-        // A newer key restarts this task, but a detached build isn't
-        // cancelled with it, so a stale one mustn't replace a newer result.
-        guard !Task.isCancelled else { return }
-        built = result
+        }
     }
 
     private func navigate(_ route: DetailSelection) {
@@ -88,8 +91,8 @@ struct ActionsView: View {
     private var dashboard: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if let built, built.key.org == org {
-                    content(built.metrics, ci: built.ci)
+                if store.history(for: org) != nil, built.key?.org == org, let value = built.value {
+                    content(value)
                 } else if store.history(for: org) != nil {
                     Section {
                         HStack(spacing: 8) {
@@ -144,7 +147,9 @@ struct ActionsView: View {
     }
 
     @ViewBuilder
-    private func content(_ metrics: ActionsMetrics, ci: PullRequestCIMetrics) -> some View {
+    private func content(_ built: Built) -> some View {
+        let metrics = built.metrics
+        let ci = built.ci
         Section {
             VStack(alignment: .leading, spacing: 16) {
                 if let error = store.errors[org] {
@@ -169,11 +174,12 @@ struct ActionsView: View {
                 PinnedHeader { SectionHeader(title: "Needs attention", count: metrics.attention.count) }
             }
             Section {
-                let buckets = metrics.buckets(granularity)
                 VStack(alignment: .leading, spacing: 24) {
-                    StackedRunTimeChart(title: "Run time by repository", data: metrics.runTimeByRepo(granularity), granularity: granularity)
-                    RunsChart(buckets: buckets, granularity: granularity)
-                    DurationChart(buckets: buckets, granularity: granularity)
+                    if let trend = built.trends[granularity] {
+                        StackedRunTimeChart(title: "Run time by repository", data: trend.runTime, granularity: granularity)
+                        RunsChart(buckets: trend.buckets, granularity: granularity)
+                        DurationChart(buckets: trend.buckets, granularity: granularity)
+                    }
                 }
                 .sectionContent()
             } header: {

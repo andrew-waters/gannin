@@ -179,35 +179,48 @@ struct StackedRunTimeChart: View {
     }
 }
 
-/// How many runs took how long, in the six buckets, stacked by group.
-struct DistributionChart: View {
-    let title: String
-    /// (group, duration) per run or job.
-    let items: [(group: String, duration: TimeInterval)]
-
-    private struct Point: Hashable {
+/// How many runs took how long, counted by group, for `DistributionChart`.
+/// Every item is read to make one, so make it off the main actor.
+nonisolated struct Distribution: Sendable {
+    struct Point: Hashable {
         let bucket: String
         let series: String
         let count: Int
     }
 
-    var body: some View {
+    /// The groups with the most time first, as `StackedRunTime` keeps them.
+    let series: [String]
+    let points: [Point]
+
+    /// `items` are (group, duration) per run or job.
+    init(_ items: [(group: String, duration: TimeInterval)]) {
         let stacked = StackedRunTime(items.map { (at: Date.distantPast, group: $0.group, duration: $0.duration) }, granularity: .day)
         let kept = Set(stacked.series)
+        let labels = DurationHistogram.labels
         var counts: [String: [String: Int]] = [:]
         for item in items {
-            let series = kept.contains(item.group) ? item.group : StackedRunTime.others
-            counts[DurationHistogram.labels[DurationHistogram.bucket(item.duration)], default: [:]][series, default: 0] += 1
+            let group = kept.contains(item.group) ? item.group : StackedRunTime.others
+            counts[labels[DurationHistogram.bucket(item.duration)], default: [:]][group, default: 0] += 1
         }
-        let points = counts.flatMap { bucket, values in values.map { Point(bucket: bucket, series: $0.key, count: $0.value) } }
-        return VStack(alignment: .leading, spacing: 8) {
+        series = stacked.series
+        points = counts.flatMap { bucket, values in values.map { Point(bucket: bucket, series: $0.key, count: $0.value) } }
+    }
+}
+
+/// How many runs took how long, in the six buckets, stacked by group.
+struct DistributionChart: View {
+    let title: String
+    let data: Distribution
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline)
-            Chart(points, id: \.self) { point in
+            Chart(data.points, id: \.self) { point in
                 BarMark(x: .value("Took", point.bucket), y: .value("Runs", point.count))
                     .foregroundStyle(by: .value("Series", point.series))
             }
             .chartXScale(domain: DurationHistogram.labels)
-            .chartForegroundStyleScale(domain: stacked.series, range: seriesColors(stacked.series))
+            .chartForegroundStyleScale(domain: data.series, range: seriesColors(data.series))
             .chartLegend(position: .bottom, alignment: .leading)
             .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in AxisGridLine().foregroundStyle(.quaternary); AxisValueLabel() } }
             .frame(height: 200)

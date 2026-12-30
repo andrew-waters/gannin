@@ -129,10 +129,11 @@ nonisolated struct PullRequestCI: Identifiable, Hashable, Sendable {
         let runs = runs.sorted { $0.createdAt > $1.createdAt }
         let first = runs[0]
         let latest = first.headSha
-        func time(_ runs: some Sequence<WorkflowRun>) -> TimeInterval { runs.reduce(0) { $0 + ($1.duration ?? 0) } }
+        func time(_ runs: some Sequence<WorkflowRun>) -> TimeInterval { runs.totalDuration }
 
-        var workflowTimes: [String: TimeInterval] = [:]
-        for run in runs { workflowTimes[run.name, default: 0] += run.duration ?? 0 }
+        // A workflow whose runs have no duration is still listed, at zero.
+        var workflowTimes = Dictionary(runs.map { ($0.name, TimeInterval(0)) }, uniquingKeysWith: +)
+        for (run, duration) in runs.timed { workflowTimes[run.name, default: 0] += duration }
 
         // Who pushed most often to it, when the PR itself isn't known.
         let actors = Dictionary(grouping: runs.compactMap(\.actor), by: { $0 }).max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }?.key
@@ -375,8 +376,9 @@ nonisolated struct PullRequestCIMetrics: Sendable {
         func lines(_ from: Date, _ to: Date) -> Int {
             mergedPeople.filter { $0.mergedAt >= from && $0.mergedAt < to }.reduce(0) { $0 + $1.size }
         }
+        let personTimes = personRuns.timed
         func time(_ from: Date, _ to: Date) -> TimeInterval {
-            personRuns.filter { $0.createdAt >= from && $0.createdAt < to }.reduce(0) { $0 + ($1.duration ?? 0) }
+            personTimes.filter { $0.run.createdAt >= from && $0.run.createdAt < to }.reduce(0) { $0 + $1.duration }
         }
         func ratio(_ from: Date, _ to: Date) -> Double? {
             let changed = lines(from, to)
@@ -405,6 +407,6 @@ nonisolated struct PullRequestCIMetrics: Sendable {
                     && $0.createdAt >= interval.start && $0.createdAt < end
                     && !config.repoExclusion.contains($0.repo) && !matchedIDs.contains($0.id)
             }
-            .reduce(0) { $0 + ($1.duration ?? 0) }
+            .totalDuration
     }
 }

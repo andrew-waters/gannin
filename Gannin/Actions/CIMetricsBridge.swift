@@ -59,7 +59,15 @@ nonisolated extension WorkflowRun {
 
 nonisolated extension Sequence<WorkflowRun> {
     /// The durations of the runs that have one.
-    var durations: [TimeInterval] { ciDurations(runs: map(\.ciRun)) }
+    var durations: [TimeInterval] { ciDurations(runs: map(\.ciRun)).compactMap { $0 } }
+
+    var totalDuration: TimeInterval { durations.reduce(0, +) }
+
+    /// The runs that have a duration, each with it.
+    var timed: [(run: WorkflowRun, duration: TimeInterval)] {
+        let runs = Array(self)
+        return zip(runs, ciDurations(runs: runs.map(\.ciRun))).compactMap { run, duration in duration.map { (run, $0) } }
+    }
 }
 
 nonisolated extension IssueMetrics.Granularity {

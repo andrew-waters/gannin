@@ -97,7 +97,7 @@ struct CIMetricsTests {
             expect(ciPeriodSummary(runs: previous), expected.previous, label)
             #expect(ciHasPrevious(coveredFrom: input.coveredFrom.values.map(\.timeIntervalSince1970), previousStart: expected.previousFrom) == expected.hasPrevious, "\(label)")
             #expect(Int(ciRetried(runs: current)) == expected.retried && Int(ciPassedOnRetries(runs: current)) == expected.passedOnRetry, "\(label)")
-            #expect(ciHistogram(durations: ciDurations(runs: current)).map(Int.init) == expected.histogram, "\(label)")
+            #expect(ciHistogram(durations: ciDurations(runs: current).compactMap { $0 }).map(Int.init) == expected.histogram, "\(label)")
 
             for (granularity, periods) in [(Granularity.day, expected.byDay), (.week, expected.byWeek)] {
                 let buckets = ciBuckets(runs: current, granularity: granularity, from: expected.from, to: to, timeZone: expected.zone)
@@ -143,6 +143,9 @@ struct CIMetricsTests {
         #expect(repo.share == 1 && repo.histogram.counts == [0, 1, 1, 0, 0, 0] && repo.workflows.count == 1)
         #expect(repo.weeks.map(\.runTime).reduce(0, +) == 500)
         #expect(metrics.buckets(.day).count >= 8 && metrics.buckets(.day).map(\.runTime).reduce(0, +) == 500)
+        // Days and weeks start where Foundation, which labels them, has them.
+        #expect(metrics.buckets(.day).allSatisfy { Calendar.metrics.startOfDay(for: $0.start) == $0.start })
+        #expect(metrics.buckets(.week).allSatisfy { Calendar.metrics.startOfWeek(for: $0.start) == $0.start })
         #expect(metrics.runTimeByRepo(.week).series == ["api"] && metrics.runTimeByRepo(.week).points.map(\.value).reduce(0, +) == 500)
         #expect(DurationHistogram.labels.count == 6 && DurationHistogram.bucket(60) == 0 && DurationHistogram.bucket(61) == 1)
     }

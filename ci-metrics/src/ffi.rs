@@ -1,40 +1,25 @@
 //! The Swift face of the library: the same calculations over owned values, with
-//! time zones by IANA name and period starts as instants.
+//! period starts as instants.
+//!
+//! A `time_zone` of `None` is the system's zone, read from the system's zone
+//! data, so days and weeks start where the rest of the app puts them. A name
+//! picks a zone from the data compiled in here, for tests that need one that
+//! isn't the machine's.
 
 use crate::{Granularity, Outcome, OutcomeCounts, Percentiles, PeriodSummary};
-use chrono::{FixedOffset, NaiveDate, TimeZone};
+use chrono::{Local, NaiveDate, TimeZone};
 use chrono_tz::Tz;
 
-/// A named zone, or a fixed offset such as Foundation's `GMT+0530`. Anything
-/// else is read as UTC.
-#[derive(Clone, Copy)]
-enum Zone {
-    Named(Tz),
-    Fixed(FixedOffset),
-}
-
-impl Zone {
-    fn new(name: &str) -> Self {
-        if let Ok(tz) = name.parse::<Tz>() {
-            return Zone::Named(tz);
-        }
-        let offset = name.strip_prefix("GMT").and_then(|rest| {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let digits = rest.get(1..)?;
-            let hours: i32 = digits.get(..2)?.parse().ok()?;
-            let minutes: i32 = digits.get(2..4)?.parse().ok()?;
-            FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
-        });
-        offset.map(Zone::Fixed).unwrap_or(Zone::Named(Tz::UTC))
-    }
-}
-
-/// Runs `$body` with `$tz` bound to the zone's concrete `TimeZone`.
+/// Runs `$body` with `$tz` bound to the zone's concrete `TimeZone`. A name
+/// that isn't known is the system's zone too.
 macro_rules! in_zone {
     ($name:expr, $tz:ident => $body:expr) => {
-        match Zone::new(&$name) {
-            Zone::Named($tz) => $body,
-            Zone::Fixed($tz) => $body,
+        match $name.as_deref().and_then(|name| name.parse::<Tz>().ok()) {
+            Some($tz) => $body,
+            None => {
+                let $tz = Local;
+                $body
+            }
         }
     };
 }
@@ -70,10 +55,10 @@ impl crate::Run for CiRun {
     }
 }
 
-/// The durations of the runs that have one, in the order given.
+/// Each run's duration, in the order given, where it has one.
 #[uniffi::export]
-fn ci_durations(runs: Vec<CiRun>) -> Vec<f64> {
-    runs.iter().filter_map(crate::Run::duration).collect()
+fn ci_durations(runs: Vec<CiRun>) -> Vec<Option<f64>> {
+    runs.iter().map(crate::Run::duration).collect()
 }
 
 #[derive(uniffi::Record)]
@@ -190,7 +175,7 @@ fn ci_period_summary(runs: Vec<CiRun>) -> PeriodSummary {
 }
 
 #[uniffi::export]
-fn ci_buckets(runs: Vec<CiRun>, granularity: Granularity, from: f64, to: f64, time_zone: String) -> Vec<CiBucket> {
+fn ci_buckets(runs: Vec<CiRun>, granularity: Granularity, from: f64, to: f64, time_zone: Option<String>) -> Vec<CiBucket> {
     in_zone!(time_zone, tz => crate::buckets(&runs, granularity, from, to, &tz).into_iter().map(|b| bucket(b, &tz)).collect())
 }
 
@@ -200,7 +185,7 @@ fn ci_others() -> String {
 }
 
 #[uniffi::export]
-fn ci_stacked(items: Vec<CiStackedItem>, granularity: Granularity, top: u32, time_zone: String) -> CiStacked {
+fn ci_stacked(items: Vec<CiStackedItem>, granularity: Granularity, top: u32, time_zone: Option<String>) -> CiStacked {
     let items: Vec<(f64, String, f64)> = items.into_iter().map(|item| (item.at, item.group, item.duration)).collect();
     in_zone!(time_zone, tz => {
         let stacked = crate::Stacked::new(&items, granularity, top as usize, &tz);
@@ -218,7 +203,7 @@ fn ci_stacked(items: Vec<CiStackedItem>, granularity: Granularity, top: u32, tim
 }
 
 #[uniffi::export]
-fn ci_repo_summaries(current: Vec<CiRun>, previous: Vec<CiRun>, from: f64, to: f64, time_zone: String) -> Vec<CiRepo> {
+fn ci_repo_summaries(current: Vec<CiRun>, previous: Vec<CiRun>, from: f64, to: f64, time_zone: Option<String>) -> Vec<CiRepo> {
     in_zone!(time_zone, tz => crate::repo_summaries(&current, &previous, from, to, &tz)
         .into_iter()
         .map(|repo| CiRepo {

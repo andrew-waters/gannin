@@ -1,3 +1,4 @@
+import GanninCIMetrics
 import SwiftUI
 
 // MARK: - Model
@@ -589,7 +590,7 @@ enum Scorecard {
             case .flakyRuns:
                 guard let runs, let runsFrom, runsFrom <= period.start else { return nil }
                 let inPeriod = runs.filter { $0.createdAt >= period.start && $0.createdAt < period.end && (repo == nil || $0.repo == repo) }
-                let retried = inPeriod.filter(\.passedOnRetry).count
+                let retried = Int(ciPassedOnRetries(runs: inPeriod.map(\.ciRun)))
                 let decided = inPeriod.filter { $0.outcome == .success || $0.outcome == .failure }
                 let mixed = Dictionary(grouping: decided) { "\($0.workflowKey) \($0.headSha)" }.values.filter { group in
                     group.contains { $0.outcome == .failure } && group.contains { $0.outcome == .success }

@@ -38,7 +38,9 @@ paths:
 
 ## Shared CI calculations (`ci-metrics/`)
 - Put any CI calculation the Mac app and the GPUI pilot both make in `ci-metrics/`, never in either app: two copies show different numbers for the same runs.
-- Pass runs across in one call (`CiRun`), and read outcomes through `CIOutcomes`: each call into the library costs about a microsecond, and pages read every stored run on a redraw.
+- Pass runs across in one call (`CiRun`), and read outcomes through `CIOutcomes`: each call into the library costs about a microsecond, and there are tens of thousands of runs.
+- Never work anything out from every run or job on the main actor, in a view's body included: it stalls the app. Build it with `BackgroundValue`, keyed on what it reads.
+- Pass `nil` as the library's time zone in the app: a zone name picks the data compiled into the library, which can be older than the system's and start days an hour off from the chart labels.
 - When a number is meant to change, rewrite `ci-metrics/fixtures/expected.json` (`UPDATE_EXPECTED=1 cargo test --features ffi`); `CIMetricsTests` reads it too.
 
 ## Testing
