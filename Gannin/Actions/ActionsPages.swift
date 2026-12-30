@@ -14,15 +14,15 @@ struct WorkflowPage: View {
     let org: String
     let workflow: WorkflowStats
     let windowStart: Date
-    /// When the `ActionsMetrics` holding `workflow` were built.
-    let builtAt: Date
+    /// `ActionsMetrics.build` of the value holding `workflow`.
+    let build: UUID
     let hasPrevious: Bool
     let navigate: (DetailSelection) -> Void
     @State private var built = BackgroundValue<Key, Built>()
 
     private nonisolated struct Key: Equatable, Sendable {
         var workflow: String
-        var builtAt: Date
+        var build: UUID
         var revision: Int
         var jobRunLimit: Int
     }
@@ -45,7 +45,7 @@ struct WorkflowPage: View {
     }
 
     private var key: Key {
-        Key(workflow: workflow.id, builtAt: builtAt, revision: store.revision, jobRunLimit: jobRunLimit)
+        Key(workflow: workflow.id, build: build, revision: store.revision, jobRunLimit: jobRunLimit)
     }
 
     var body: some View {
@@ -364,7 +364,7 @@ struct ActionsRepositoryPage: View {
 
     private nonisolated struct Key: Equatable, Sendable {
         var repo: String
-        var builtAt: Date
+        var build: UUID
     }
 
     private nonisolated struct Built: Sendable {
@@ -373,7 +373,7 @@ struct ActionsRepositoryPage: View {
         var distribution: Distribution
     }
 
-    private var key: Key { Key(repo: repo.repo, builtAt: metrics.end) }
+    private var key: Key { Key(repo: repo.repo, build: metrics.build) }
 
     private func rebuild() {
         let metrics = metrics
@@ -694,8 +694,8 @@ struct JobPage: View {
     @Environment(ActionsStore.self) private var store
     let org: String
     let workflow: WorkflowStats
-    /// When the `ActionsMetrics` holding `workflow` were built.
-    let builtAt: Date
+    /// `ActionsMetrics.build` of the value holding `workflow`.
+    let build: UUID
     let name: String
     let navigate: (DetailSelection) -> Void
     @State private var built = BackgroundValue<Key, Built>()
@@ -703,7 +703,7 @@ struct JobPage: View {
     private nonisolated struct Key: Equatable, Sendable {
         var workflow: String
         var name: String
-        var builtAt: Date
+        var build: UUID
         var revision: Int
     }
 
@@ -727,7 +727,7 @@ struct JobPage: View {
     }
 
     private var key: Key {
-        Key(workflow: workflow.id, name: name, builtAt: builtAt, revision: store.revision)
+        Key(workflow: workflow.id, name: name, build: build, revision: store.revision)
     }
 
     private func rebuild() {

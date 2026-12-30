@@ -1272,13 +1272,16 @@ private struct PageStack: View {
 
     /// A drill-in page over `ActionsMetrics`, when they hold its `item`.
     private func actionsPage<Item>(missing: String, item: (ActionsMetrics) -> Item?, @ViewBuilder page: (ActionsMetrics, Item) -> some View) -> some View {
-        let shown = actions.key.map { $0.org == org && $0.windowDays == windowDays } == true ? actions.value : nil
+        // Runs cleared in Settings take the numbers built from them off the page.
+        let holds = actionsStore.history(for: org) != nil && actions.key.map { $0.org == org && $0.windowDays == windowDays } == true
+        let shown = holds ? actions.value : nil
         return builtPage(shown, isCurrent: actions.key == actionsKey, missing: missing, item: item, page: page)
     }
 
     /// A drill-in page over `PullRequestCIMetrics`, when they hold its `item`.
     private func pullRequestCIPage<Item>(missing: String, item: (PullRequestCIMetrics) -> Item?, @ViewBuilder page: (PullRequestCIMetrics, Item) -> some View) -> some View {
-        let shown = pullRequestCI.key.map { $0.actions.org == org && $0.actions.windowDays == windowDays } == true ? pullRequestCI.value : nil
+        let holds = actionsStore.history(for: org) != nil && pullRequestCI.key.map { $0.actions.org == org && $0.actions.windowDays == windowDays } == true
+        let shown = holds ? pullRequestCI.value : nil
         return builtPage(shown, isCurrent: pullRequestCI.key == ciKey, missing: missing, item: item, page: page)
     }
 
@@ -1331,7 +1334,7 @@ private struct PageStack: View {
             }
         case .workflow(let key):
             actionsPage(missing: "No runs of this workflow in \(MetricsWindow(code: windowDays).span).", item: { $0.workflow(key) }) { metrics, workflow in
-                WorkflowPage(org: org, workflow: workflow, windowStart: metrics.windowStart, builtAt: metrics.end, hasPrevious: metrics.hasPrevious, navigate: push.perform)
+                WorkflowPage(org: org, workflow: workflow, windowStart: metrics.windowStart, build: metrics.build, hasPrevious: metrics.hasPrevious, navigate: push.perform)
             }
         case .workflowRun(let id):
             if let run = actionsStore.history(for: org)?.runs[id] {
@@ -1341,7 +1344,7 @@ private struct PageStack: View {
             }
         case .workflowJob(let key, let name):
             actionsPage(missing: "No runs of this workflow in \(MetricsWindow(code: windowDays).span).", item: { $0.workflow(key) }) { metrics, workflow in
-                JobPage(org: org, workflow: workflow, builtAt: metrics.end, name: name, navigate: push.perform)
+                JobPage(org: org, workflow: workflow, build: metrics.build, name: name, navigate: push.perform)
             }
         case .pullRequestCI(let id):
             pullRequestCIPage(missing: "No CI runs for this pull request in \(MetricsWindow(code: windowDays).span).", item: { $0.pullRequest(id) }) { ci, pr in

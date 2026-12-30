@@ -191,7 +191,7 @@ struct AttentionOverview: View {
         func name(_ login: String) -> String { names[login] ?? login }
 
         // Main broken.
-        if red.key?.org == org {
+        if actionsStore.history(for: org) != nil, red.key?.org == org {
             for workflow in red.value ?? [] {
                 let since = workflow.redSince
                 items.append(Item(

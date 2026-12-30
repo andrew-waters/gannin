@@ -346,6 +346,10 @@ nonisolated struct ActionsMetrics: Sendable {
         return red
     }
 
+    /// Differs for every value built, so a page keys what it derives from one
+    /// on this: no input or date of a closed window's tells two apart.
+    let build = UUID()
+
     init(history: ActionsHistory, window: MetricsWindow, config: OrgConfig, now: Date = .now) {
         self.window = window
         let interval = window.interval(now: now)
