@@ -685,13 +685,20 @@ extension SessionStore {
         Task { await recordFinished(session) }
     }
 
-    /// Finishes a review but keeps it, in the history: claude is ended and
-    /// its worktree removed (best effort), and its result, your decisions
-    /// and comments stay, to read again or resume. The record of it is
-    /// written to the harness in the background, as it takes several GitHub
-    /// requests; that write is best effort, same as `finish`'s.
+    /// Finishes a review but keeps it, in the history: claude and its
+    /// helpers (a workflow's steps) are ended and its worktree removed (best
+    /// effort), and its result, your decisions and comments stay, to read
+    /// again or resume. The record of it is written to the harness in the
+    /// background, as it takes several GitHub requests; that write is best
+    /// effort, same as `finish`'s.
     func archiveReview(_ id: UUID) async {
         guard let session = sessions[id] else { return }
+        // An unfinished workflow run is ended first: a step's session ending
+        // moves the run on (`stepEnded`), which would start the next steps.
+        if session.reviewRun.map({ $0.finishedAt == nil }) ?? false {
+            update(id) { $0.reviewRun?.finishedAt = .now }
+        }
+        for helper in helpers(of: id) { end(helper.id) }
         end(id)
         try? await removeWorktrees(session)
         update(id) { $0.archivedAt = .now }

@@ -635,6 +635,18 @@ final class SessionStore {
     /// The signed-in login, so a session's own feedback on a PR it isn't
     /// the author of (reviewing someone else's) doesn't notify; set by the app.
     @ObservationIgnored var viewerLogin: () -> String? = { nil }
+    /// Called once a review is on GitHub, with its PR and kind (`APPROVE`, `REQUEST_CHANGES`,
+    /// `COMMENT`), so the workload drops the viewer from the PR's requested reviewers; set by the app.
+    @ObservationIgnored var onReviewPosted: (PullRequestReference, String) -> Void = { _, _ in }
+    /// Reviews being posted (`submitReview`), so a second post of the same one waits its turn
+    /// and finds the first on GitHub instead of posting it twice.
+    @ObservationIgnored var postingReviews: Set<UUID> = []
+    /// Sessions a phone is finishing (`remoteFinish(_:as:)`). Removing worktrees takes a while,
+    /// and a second finish meanwhile would remove them again under the first.
+    @ObservationIgnored var remoteFinishing: Set<UUID> = []
+    /// The PR as fetched for a phone's preview of posting (`reviewPostPlan`), so dismissing a
+    /// finding rebuilds the preview without fetching again. Posting always fetches afresh.
+    @ObservationIgnored var reviewPostFetches: [UUID: ReviewPostFetch] = [:]
     /// The extra pair reviewers turned on for a session's project; set by
     /// the app, from the user's own settings.
     @ObservationIgnored var extraReviewers: (CodeSession) -> [ExtraReviewer] = { _ in [] }
@@ -1321,6 +1333,7 @@ final class SessionStore {
         transcriptFiles[id] = nil
         pullRequestInfo[id] = nil
         lastPullRequestRead[id] = nil
+        reviewPostFetches[id] = nil
         // A Design and Refine page and its web content process.
         RefinePages.forget(id)
         if besideTab == id { besideTab = nil }

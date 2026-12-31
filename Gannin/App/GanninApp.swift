@@ -26,6 +26,7 @@ struct GanninApp: App {
     @State private var sessions: SessionStore
     @State private var routines: RoutineStore
     @State private var scheduler: RoutineScheduler
+    @State private var remote: RemoteHost
     @NSApplicationDelegateAdaptor private var appDelegate: GanninAppDelegate
     @AppStorage(EngineerWatch.menuBarKey) private var showsMenuBar = true
 
@@ -108,6 +109,21 @@ struct GanninApp: App {
         EditorFontStore.shared.onChange = { [weak sessions] font in sessions?.applyEditorFont(font) }
         sessions.api = { [weak auth] in auth?.api }
         sessions.viewerLogin = { [weak auth] in auth?.viewer?.login }
+        // GitHub drops you from a PR's requested reviewers once you review it. The workload's
+        // copy says so now, and review requests are fetched again, so the Inbox doesn't keep
+        // the PR as waiting on you until the next refresh.
+        sessions.onReviewPosted = { [weak auth, weak orgs] reference, event in
+            if let me = auth?.viewer?.login {
+                let state = ["APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"][event] ?? "COMMENTED"
+                orgs?.updatePullRequest(reference.id, org: reference.org) { pr in
+                    pr.requestedReviewers.removeAll { $0.login == me }
+                    pr.reviewRequestedAt[me] = nil
+                    pr.reviewStates = (pr.reviewStates ?? [:]).merging([me: state]) { _, new in new }
+                    pr.reviewedAt = (pr.reviewedAt ?? [:]).merging([me: .now]) { _, new in new }
+                }
+            }
+            Task { await EngineerWatch.shared.check() }
+        }
         sessions.extraReviewers = { [weak orgConfigs] session in
             guard let repo = session.harnessRepo else { return [] }
             return orgConfigs?.harnesses(for: session.org).first { $0.repo == repo }?.enabledExtraReviewers ?? []
@@ -138,13 +154,12 @@ struct GanninApp: App {
         // Review with Claude from the menu bar or a notification: in the
         // harness of the project with the PR's repo, else the PR on GitHub.
         watch.startReview = { [weak sessions, weak orgConfigs] reference in
-            guard let sessions, let setup = orgConfigs?.baseConfig(for: reference.org).harness(covering: [reference.repo]),
-                  let path = SessionStore.harnessPath(org: reference.org, repo: setup.repo) else {
+            guard let sessions, let orgConfigs, let place = SessionStore.requestedReviewHarness(of: reference, configs: orgConfigs) else {
                 NSWorkspace.shared.open(reference.url)
                 return
             }
             Task {
-                let session = await sessions.startReview(of: reference, harness: setup, harnessPath: path)
+                let session = await sessions.startReview(of: reference, harness: place.setup, harnessPath: place.path)
                 if let openWindow = GanninAppDelegate.openWindow { sessions.show(session.id, with: openWindow) }
             }
         }
@@ -218,6 +233,16 @@ struct GanninApp: App {
             return await sessions.startQueuedReview(review, configs: orgConfigs, requested: requested)
         }
         if !demo { scheduler.begin() }
+        // iPhones that can see and answer sessions, when Settings › Remote has it on.
+        let remote = RemoteHost(
+            store: sessions,
+            reviewRequests: .live(store: sessions, watch: watch, configs: orgConfigs),
+            ownPullRequests: RemoteOwnPullRequests(orgs: orgs, hidden: hidden, configs: orgConfigs, details: details, auth: auth),
+            ownIssues: RemoteOwnIssues(orgs: orgs, issues: issues, configs: orgConfigs, sessions: sessions, details: details, harness: harness, auth: auth),
+            security: KeychainTransportSecurity()
+        )
+        _remote = State(initialValue: remote)
+        if !demo { remote.apply() }
         TabMenuRename.shared.install()
     }
 
@@ -413,6 +438,7 @@ struct GanninApp: App {
                 .environment(hidden)
                 .environment(database)
                 .environment(sessions)
+                .environment(remote)
         }
     }
 }

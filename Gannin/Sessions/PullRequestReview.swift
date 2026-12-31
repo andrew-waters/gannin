@@ -168,6 +168,16 @@ extension SessionStore {
         return session
     }
 
+    /// Where Review with Claude runs the review of a PR your review is asked on, from the menu
+    /// bar, a notification or the phone: the harness of the project covering its repo, and that
+    /// harness's checkout. Nil when no project covers the repo, or its checkout on the server
+    /// isn't set.
+    static func requestedReviewHarness(of pr: PullRequestReference, configs: OrgConfigStore) -> (setup: HarnessConfig, path: String)? {
+        guard let setup = configs.baseConfig(for: pr.org).harness(covering: [pr.repo]),
+              let path = harnessPath(org: pr.org, repo: setup.repo) else { return nil }
+        return (setup, path)
+    }
+
     /// The harness's learnings covering the PR's current files: fetched
     /// afresh each time, since what covers the PR when the review starts
     /// may fall short once its diff grows, and `Review Again` and the
@@ -581,9 +591,10 @@ extension GitHubAPI {
     /// With `lenientComments`, failing to fetch the PR's existing review
     /// comments doesn't fail the fetch: `existingCommentsError` says so instead.
     func reviewedPullRequest(repo: String, number: Int, lenientComments: Bool = false) async throws -> ReviewedPullRequest {
-        struct Pull: Decodable {
-            struct User: Decodable { let login: String }
-            struct Ref: Decodable { let sha: String }
+        // Nonisolated so decoding can run in the `async let` below, off the main actor.
+        nonisolated struct Pull: Decodable {
+            nonisolated struct User: Decodable { let login: String }
+            nonisolated struct Ref: Decodable { let sha: String }
             let title: String
             let body: String?
             let user: User?
@@ -600,13 +611,30 @@ extension GitHubAPI {
             let deletions: Int
             let patch: String?
         }
-        let pull: Pull = try await rest("repos/\(repo)/pulls/\(number)")
-        var batches: [File] = []
-        for page in 1...30 {
-            let batch: [File] = try await rest("repos/\(repo)/pulls/\(number)/files", query: ["per_page": "100", "page": "\(page)"])
-            batches += batch
-            if batch.count < 100 { break }
+        func fileBatches() async throws -> [File] {
+            var batches: [File] = []
+            for page in 1...30 {
+                let batch: [File] = try await rest("repos/\(repo)/pulls/\(number)/files", query: ["per_page": "100", "page": "\(page)"])
+                batches += batch
+                if batch.count < 100 { break }
+            }
+            return batches
         }
+        func discussion() async -> Result<([ReviewedPullRequest.ExistingComment], [PostedReview]), any Error> {
+            async let commentsRead = existingComments(repo: repo, number: number)
+            async let reviewsRead = reviews(repo: repo, number: number)
+            do {
+                return .success((try await commentsRead, try await reviewsRead))
+            } catch {
+                return .failure(error)
+            }
+        }
+        // Read at once rather than in turn: each is at least one round trip to GitHub, and
+        // opening a review and Post Review (on the Mac and the phone) wait for all of them.
+        async let pullRead: Pull = rest("repos/\(repo)/pulls/\(number)")
+        async let filesRead = fileBatches()
+        async let saidRead = discussion()
+        let batches = try await filesRead
         // Each file's own patch is enough for almost every PR, so the whole
         // diff is only fetched when something needs it: a binary file or
         // one with too many changes, which GitHub leaves `patch` out for
@@ -617,13 +645,14 @@ extension GitHubAPI {
             let diff = file.patch ?? sections[file.filename] ?? ""
             return ReviewedPullRequest.File(path: file.filename, status: file.status, additions: file.additions, deletions: file.deletions, lines: GitDiff.lines(of: diff).0)
         }
+        let pull = try await pullRead
         var existing: [ReviewedPullRequest.ExistingComment] = []
         var earlier: [PostedReview] = []
         var existingError: String?
-        do {
-            existing = try await existingComments(repo: repo, number: number)
-            earlier = try await reviews(repo: repo, number: number)
-        } catch {
+        switch await saidRead {
+        case .success(let read):
+            (existing, earlier) = read
+        case .failure(let error):
             if !lenientComments { throw error }
             existingError = error.localizedDescription
         }
@@ -1388,24 +1417,11 @@ struct PullRequestReviewView: View {
                 refreshedWithoutWatch = false
                 Task {
                     defer { reviewingAgain = false }
-                    // The diff may cover more of the repo than it did
-                    // when the review started, so the learnings fixed
-                    // into its first prompt may now fall short.
-                    let learnings = await sessions.reviewLearnings(org: reference.org, harnessRepo: session.harnessRepo, repo: reference.repo, number: reference.number)
-                    let learned = HarnessLearning.reviewInstructions(learnings).map { "\n\n\($0)" } ?? ""
-                    sessions.submit("The PR may have changed. Fetch it again, review it afresh, and end the same way with the JSON block, listing in `resolved` the threads now dealt with.\(learned)", to: session.id)
-                    // It's looking at what changed, so the watch needn't.
-                    sessions.update(session.id) { session in
-                        session.watch?.hasNewCommits = false
-                        session.watch?.newComments = 0
-                        session.watch?.changedAt = nil
-                        // Its last check described what's now being reviewed.
-                        session.watch?.lastCheckedAt = nil
-                    }
+                    await sessions.reviewAgainByHand(session.id)
                     await load()
                 }
             }
-            .disabled(!sessions.isRunning(session.id) || state == .working || reviewingAgain)
+            .disabled(!sessions.canReviewAgain(session.id) || reviewingAgain)
             .help("Ask claude to review the PR again, as it is now")
             if let posted = draft.posted, draft.postedLatest {
                 Link(destination: posted) {
@@ -2531,7 +2547,6 @@ private struct ReviewCommentEditor: View {
 private struct PostReviewSheet: View {
     @Environment(SessionStore.self) private var sessions
     @Environment(AuthStore.self) private var auth
-    @Environment(OrgStore.self) private var orgs
     @Environment(\.dismiss) private var dismiss
     let session: CodeSession
     let pullRequest: ReviewedPullRequest
@@ -2566,14 +2581,7 @@ private struct PostReviewSheet: View {
 
     private var reference: PullRequestReference { session.reviewOf! }
 
-    /// Why the review may not match the PR now, if Gannin knows: what the
-    /// watch has seen since it ran, or Claude still working in the session
-    /// (Review Again clears the watch's counts as it starts, and nothing
-    /// tells a re-review from any other prompt).
-    private var changesSinceReview: String? {
-        if let changes = sessions.sessions[session.id]?.watch?.changes { return changes }
-        return sessions.state(session.id) == .working ? "Claude is still working on this review" : nil
-    }
+    private var changesSinceReview: String? { sessions.reviewChangesSincePost(session.id) }
 
     /// The PR with the latest comments and reviews in place of the ones it
     /// was opened with. Only those change: the review is posted against the
@@ -2589,10 +2597,7 @@ private struct PostReviewSheet: View {
     }
 
     /// GitHub won't take an approval or a change request on your own PR.
-    private var isOwn: Bool {
-        guard let me = auth.viewer?.login, let author = pullRequest.author else { return false }
-        return me.caseInsensitiveCompare(author) == .orderedSame
-    }
+    private var isOwn: Bool { sessions.isOwnPullRequest(pullRequest) }
 
     var body: some View {
         let (inline, general, omitted) = comments()
@@ -2721,13 +2726,7 @@ private struct PostReviewSheet: View {
             }
         }
         .onAppear {
-            // Not an approval of commits the review hasn't seen.
-            let isStale = sessions.sessions[session.id]?.watch?.hasNewCommits == true
-            event = switch isOwn || isStale ? nil : review?.verdict {
-            case "approve": "APPROVE"
-            case "request_changes": "REQUEST_CHANGES"
-            default: "COMMENT"
-            }
+            event = sessions.suggestedReviewEvent(session.id, pull: pullRequest)
             bodyText = ReviewedPullRequest.body(summary: review?.summary ?? "", general: general)
             builtBody = bodyText
         }
@@ -2736,30 +2735,13 @@ private struct PostReviewSheet: View {
     /// The inline comments GitHub will take, the findings it won't, and the
     /// findings left out because their line already has the same comment.
     private func comments() -> ([[String: Any]], [SessionTranscript.Finding], [ReviewedPullRequest.Omitted]) {
-        current.comments(for: review, draft: sessions.reviewDrafts[session.id] ?? ReviewDraft())
+        current.comments(for: review, draft: sessions.reviewDraft(for: session.id))
     }
 
     private func loadThreads() async {
         guard let api = auth.api, let ids = review?.resolved, !ids.isEmpty else { return }
         threads = (try? await api.resolvableThreads(ids, pullRequest: reference.id)) ?? []
         resolving = Set(threads.map(\.id))
-    }
-
-    /// GitHub drops you from the PR's requested reviewers once you review it.
-    /// The workload's copy says so now, and the review requests are fetched
-    /// again, so the Inbox doesn't keep the PR as waiting on you until the
-    /// next refresh.
-    private func markReviewed(event: String) {
-        if let me = auth.viewer?.login {
-            let state = ["APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"][event] ?? "COMMENTED"
-            orgs.updatePullRequest(reference.id, org: reference.org) { pr in
-                pr.requestedReviewers.removeAll { $0.login == me }
-                pr.reviewRequestedAt[me] = nil
-                pr.reviewStates = (pr.reviewStates ?? [:]).merging([me: state]) { _, new in new }
-                pr.reviewedAt = (pr.reviewedAt ?? [:]).merging([me: .now]) { _, new in new }
-            }
-        }
-        Task { await EngineerWatch.shared.check() }
     }
 
     private func post() {
@@ -2810,53 +2792,44 @@ private struct PostReviewSheet: View {
                     sending = false
                     return
                 }
-                // A failed lookup doesn't block posting, as with the comment check.
-                if let mine = try? await api.myReviews(repo: reference.repo, number: reference.number),
-                   let same = PostedReview.repeated(in: mine, event: event, commit: pullRequest.headSHA, body: body) {
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].posted = same.url ?? reference.url
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].postedAt = same.submittedAt
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].postedEvent = event
+                switch await sessions.submitReview(session.id, event: event, body: body, inline: comments().0, commit: pullRequest.headSHA, threads: toResolve) {
+                case .alreadyPosted:
                     isPosted = true
                     sending = false
                     notice = "You've already posted this review to GitHub, so it wasn't sent again."
                     return
-                }
-                let inline = comments().0
-                do {
-                    let url = try await api.postReview(repo: reference.repo, number: reference.number, commit: pullRequest.headSHA, event: event, body: body, comments: inline)
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].posted = url ?? reference.url
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].postedAt = .now
-                    sessions.reviewDrafts[session.id, default: ReviewDraft()].postedEvent = event
-                    isPosted = true
-                    markReviewed(event: event)
-                } catch {
-                    self.error = "GitHub didn't take it: \(error.localizedDescription)"
+                case .busy:
+                    sending = false
+                    notice = "This review is being posted already, from Gannin Remote. Wait for it to finish."
+                    return
+                case .failed(let message):
+                    self.error = message
                     sending = false
                     return
+                case .posted(_, let unresolved):
+                    isPosted = true
+                    finish(failed: unresolved)
                 }
-            }
-            // The review's posted; threads GitHub won't resolve are named
-            // and the sheet stays open, the rest still go.
-            var failed: [ReviewThread] = []
-            for thread in toResolve {
-                do {
-                    try await api.resolveReviewThread(thread.id)
-                } catch {
-                    failed.append(thread)
-                }
-            }
-            sending = false
-            if recordsReview {
+            } else {
+                // Posted already: only the threads GitHub didn't resolve are tried again, and
+                // the record notes how they went.
+                finish(failed: await sessions.resolveReviewThreads(toResolve))
                 let id = session.id
                 Task { await sessions.recordReview(id, posting: true) }
             }
-            if failed.isEmpty {
-                dismiss()
-            } else {
-                threads = failed
-                resolving = Set(failed.map(\.id))
-                self.error = "The review is posted, but GitHub didn't resolve \(failed.count == 1 ? "this thread" : "these threads"). Try again, or resolve \(failed.count == 1 ? "it" : "them") on GitHub."
-            }
+        }
+    }
+
+    /// Closes the sheet once everything has gone. Threads GitHub won't resolve are named and
+    /// the sheet stays open to try them again.
+    private func finish(failed: [ReviewThread]) {
+        sending = false
+        if failed.isEmpty {
+            dismiss()
+        } else {
+            threads = failed
+            resolving = Set(failed.map(\.id))
+            self.error = "The review is posted, but GitHub didn't resolve \(failed.count == 1 ? "this thread" : "these threads"). Try again, or resolve \(failed.count == 1 ? "it" : "them") on GitHub."
         }
     }
 }
